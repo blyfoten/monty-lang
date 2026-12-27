@@ -1,0 +1,1407 @@
+"""CLI entrypoint for running Monty language experiments locally or on GCP."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Annotated, Literal
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from monty_lang.envs.curriculum_500 import build_scaled_monty_brain
+from monty_lang.envs.wordnet_10k import build_real_10k_monty_brain
+from monty_lang.eval.analogy import run_analogy_transfer_benchmark
+from monty_lang.eval.benchmarks import (
+    run_active_disambiguation_benchmark,
+    run_context_wipe_benchmark,
+    run_contradiction_benchmark,
+)
+from monty_lang.eval.brain_forking import run_brain_fork_study
+from monty_lang.eval.hierarchy_eval import run_hierarchy_benchmark
+from monty_lang.eval.multihop_eval import run_multihop_benchmark
+from monty_lang.eval.scale_50k import run_scale_50k_benchmark
+from monty_lang.eval.scale_stress import (
+    run_continual_retention_test,
+    run_role_reversal_shootout,
+    run_scale_shootout,
+)
+from monty_lang.eval.sweep import run_parallel_sweep
+from monty_lang.learning.sleep import run_sleep_experiment
+from monty_lang.llm_bridge.client import LLMBridge
+from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.pipelines.audio_htm_monty import run_audio_benchmark
+from monty_lang.pipelines.broca_wernicke import (
+    BrocaWernickeSystem,
+    run_broca_wernicke_benchmark,
+)
+from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
+from monty_lang.pipelines.htm_monty import run_htm_monty_hybrid_benchmark
+from monty_lang.pipelines.interactive_tutor import InteractiveTutorLoop
+from monty_lang.pipelines.motor_math_agent import run_motor_solve_experiment
+from monty_lang.web.server import PlaygroundSession, start_playground_server
+
+app = typer.Typer(help="Run TBP Monty + LLM + HTM language-learning experiments.")
+console = Console()
+
+BackendType = Literal["vertex", "gemini", "openai_compat", "mock"]
+
+
+def _make_bridge(
+    backend: BackendType,
+    project: str,
+    location: str,
+    chat_model: str,
+    embedding_model: str,
+    base_url: str,
+) -> LLMBridge:
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        base_url=base_url,
+    )
+    return LLMBridge(cfg)
+
+
+@app.command("check-bridge")
+def check_bridge(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+) -> None:
+    """Quick connectivity test for the configured LLM + embedding bridge."""
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    reply = bridge.generate_text("Reply with exactly 3 words: Monty bridge online.")
+    vecs = bridge.embed(["ceramic mug", "brass foghorn"])
+    console.print(f"[green]Chat OK:[/green] {reply}")
+    console.print(f"[green]Embed OK:[/green] shape={vecs.shape}, cosine={float(vecs[0] @ vecs[1]):.3f}")
+
+
+@app.command("run-all")
+def run_all(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "mock",
+    project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    llm_paraphrase: Annotated[
+        bool,
+        typer.Option(help="Use LLM to dynamically paraphrase clues (when backend != mock)."),
+    ] = True,
+    num_lms: Annotated[
+        int,
+        typer.Option(help="Number of parallel EvidenceGraphLMs with lateral voting."),
+    ] = 2,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for JSON reports & checkpoints."),
+    ] = Path("runs/latest"),
+) -> None:
+    """Run all six Monty + HTM + LLM language benchmarks and save JSON metrics + LTM checkpoints."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+
+    console.rule(f"[bold cyan]monty-lang Full Suite (backend={backend}, model={chat_model}, LMs={num_lms})")
+
+    # 1) Context-Wipe Novel Concept Acquisition (Experiment B)
+    cw = run_context_wipe_benchmark(
+        bridge,
+        checkpoint_dir=output_dir / "checkpoints",
+        use_llm_paraphrasing=llm_paraphrase,
+        num_lms=num_lms,
+    )
+    t1 = Table(title="1. Context-Wipe Novel Concept Recognition (Experiment B)")
+    t1.add_column("Concept")
+    t1.add_column("Predicted")
+    t1.add_column("Correct")
+    t1.add_column("Top Evidence", justify="right")
+    t1.add_column("Margin", justify="right")
+    for tr in cw.trials:
+        t1.add_row(
+            tr.concept,
+            str(tr.predicted),
+            "[green]YES[/green]" if tr.correct else "[red]NO[/red]",
+            f"{tr.top_evidence:.2f}",
+            f"{tr.margin:.2f}",
+        )
+    console.print(t1)
+    console.print(f"Accuracy: [bold]{cw.accuracy*100:.1f}%[/bold] | Mean Margin: {cw.mean_margin:.2f}\n")
+
+    # 2) Cross-Domain Structural Analogy Transfer (Experiment B2)
+    an = run_analogy_transfer_benchmark(bridge)
+    t_an = Table(title="2. Cross-Domain Structural Analogy (Content-Only vs. Dual-Stream)")
+    t_an.add_column("Schema")
+    t_an.add_column("Domain Transfer")
+    t_an.add_column("Content-Only")
+    t_an.add_column("Dual-Stream (Content+Struct)")
+    t_an.add_column("Dual Margin", justify="right")
+    for row in an.per_schema:
+        c_lbl = f"[green]{row['content_only_pred']}[/green]" if row["content_only_ok"] else f"[red]{row['content_only_pred']}[/red]"
+        d_lbl = f"[green]{row['dual_stream_pred']}[/green]" if row["dual_stream_ok"] else f"[red]{row['dual_stream_pred']}[/red]"
+        t_an.add_row(row["schema"], row["transfer"], c_lbl, d_lbl, f"{row['dual_stream_margin']:.2f}")
+    console.print(t_an)
+    console.print(
+        f"Content-Only Acc: [bold]{an.content_only_accuracy*100:.1f}%[/bold] vs "
+        f"Dual-Stream Acc: [bold]{an.dual_stream_accuracy*100:.1f}%[/bold] "
+        f"(margin +{an.dual_stream_margin:.2f})\n"
+    )
+
+    # 3) Active Socratic Disambiguation (Experiment C)
+    ad = run_active_disambiguation_benchmark(
+        bridge,
+        use_llm_responses=llm_paraphrase,
+        num_lms=num_lms,
+    )
+    t2 = Table(title="3. Calibrated Active Disambiguation vs. Random Questions (Experiment C)")
+    t2.add_column("Scenario")
+    t2.add_column("Active Pred")
+    t2.add_column("Active Turns", justify="right")
+    t2.add_column("Random Pred")
+    t2.add_column("Random Turns", justify="right")
+    for row in ad.per_scenario:
+        t2.add_row(
+            row["scenario"],
+            str(row["active_pred"]),
+            str(row["active_turns"]),
+            str(row["random_pred"]),
+            str(row["random_turns"]),
+        )
+    console.print(t2)
+    console.print(
+        f"Active Acc: [bold]{ad.active_accuracy*100:.1f}%[/bold] ({ad.active_mean_turns:.2f} turns) vs "
+        f"Random Acc: [bold]{ad.random_accuracy*100:.1f}%[/bold] ({ad.random_mean_turns:.2f} turns)\n"
+    )
+
+    # 4) Contradiction Detection
+    cd = run_contradiction_benchmark(bridge, num_lms=num_lms)
+    t3 = Table(title="4. Reference-Frame Contradiction Detection")
+    t3.add_column("Concept")
+    t3.add_column("Consistent Ev", justify="right")
+    t3.add_column("Contradiction Ev", justify="right")
+    t3.add_column("Gap", justify="right")
+    t3.add_column("Detected")
+    for d in cd.details:
+        t3.add_row(
+            d["concept"],
+            f"{d['consistent_evidence']:.2f}",
+            f"{d['contradiction_evidence']:.2f}",
+            f"{d['gap']:.2f}",
+            "[green]YES[/green]" if d["detected"] else "[red]NO[/red]",
+        )
+    console.print(t3)
+    console.print(
+        f"Detection Accuracy: [bold]{cd.detection_accuracy*100:.1f}%[/bold] | Mean Gap: {cd.separation_gap:.2f}\n"
+    )
+
+    # 5) Hybrid HTM Temporal Memory + Monty Anomaly Gating (Experiment D)
+    hm = run_htm_monty_hybrid_benchmark(bridge, num_lms=num_lms)
+    t4 = Table(title="5. Hybrid HTM Temporal Memory + Monty Anomaly Gating (Experiment D)")
+    t4.add_column("Concept")
+    t4.add_column("HTM-Gated Pred")
+    t4.add_column("Gated Steps", justify="right")
+    t4.add_column("Ungated Pred")
+    t4.add_column("Ungated Steps", justify="right")
+    for row in hm.per_concept:
+        t4.add_row(
+            row["concept"],
+            str(row["gated_pred"]),
+            str(row["gated_steps"]),
+            str(row["ungated_pred"]),
+            str(row["ungated_steps"]),
+        )
+    console.print(t4)
+    console.print(
+        f"HTM Boilerplate Anomaly: {hm.boilerplate_initial_anomaly:.2f} -> [bold]{hm.boilerplate_learned_anomaly:.2f}[/bold] | "
+        f"Gated Acc: [bold]{hm.gated_accuracy*100:.1f}%[/bold] ({hm.step_reduction_pct:.1f}% fewer LM steps)\n"
+    )
+
+    # 6) Broca/Wernicke Continual World Model (Experiment E)
+    bw = run_broca_wernicke_benchmark(
+        bridge,
+        checkpoint_dir=output_dir / "checkpoints",
+        num_lms=num_lms,
+    )
+    console.print(
+        f"[bold]6. Broca/Wernicke Continual World Model (Experiment E):[/bold]\n"
+        f"   Taught & reloaded LTM concepts: {bw.taught_concepts}\n"
+        f"   Blind Identify Acc: [bold]{bw.identify_accuracy*100:.1f}%[/bold] | "
+        f"Consistent Accept: [bold]{bw.consistent_accept_rate*100:.1f}%[/bold] | "
+        f"Contradiction Reject: [bold]{bw.contradiction_reject_rate*100:.1f}%[/bold]\n"
+    )
+
+    summary = {
+        "backend": backend,
+        "chat_model": chat_model,
+        "embedding_model": embedding_model,
+        "num_lms": num_lms,
+        "bridge_stats": {
+            "chat_calls": bridge.stats.chat_calls,
+            "embed_calls": bridge.stats.embed_calls,
+            "embedded_texts": bridge.stats.embedded_texts,
+            "total_chat_seconds": round(bridge.stats.total_chat_seconds, 3),
+            "total_embed_seconds": round(bridge.stats.total_embed_seconds, 3),
+        },
+        "context_wipe": cw.to_dict(),
+        "analogy_transfer": an.to_dict(),
+        "active_disambiguation": ad.to_dict(),
+        "contradiction": cd.to_dict(),
+        "htm_monty_hybrid": hm.to_dict(),
+        "broca_wernicke": bw.to_dict(),
+    }
+    report_path = output_dir / "report.json"
+    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved full 6-benchmark report to {report_path}[/dim]")
+
+
+@app.command("sweep")
+def sweep(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "mock",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    workers: Annotated[int, typer.Option(help="Parallel worker threads.")] = 4,
+    output: Annotated[Path, typer.Option(help="Path to write JSON sweep table.")] = Path("runs/sweep.json"),
+) -> None:
+    """Run a parallel multi-LM and 3D-translation-invariance ablation sweep."""
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    rows = run_parallel_sweep(bridge, max_workers=workers)
+
+    tbl = Table(title=f"Parallel Monty Architecture Sweep (backend={backend})")
+    tbl.add_column("LMs", justify="right")
+    tbl.add_column("3D Shift")
+    tbl.add_column("Context-Wipe Acc", justify="right")
+    tbl.add_column("Margin", justify="right")
+    tbl.add_column("Active Acc / Turns", justify="right")
+    tbl.add_column("Contradict Acc / Gap", justify="right")
+    for r in rows:
+        tbl.add_row(
+            str(r.num_lms),
+            "random" if r.random_translation else "aligned",
+            f"{r.context_wipe_acc*100:.0f}%",
+            f"{r.context_wipe_margin:.2f}",
+            f"{r.active_acc*100:.0f}% ({r.active_turns:.2f})",
+            f"{r.contradiction_acc*100:.0f}% (+{r.contradiction_gap:.2f})",
+        )
+    console.print(tbl)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps([r.to_dict() for r in rows], indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved sweep to {output}[/dim]")
+
+
+@app.command("chat")
+def chat(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    memory_file: Annotated[
+        Path,
+        typer.Option(help="Path to Monty persistent LTM world-model checkpoint."),
+    ] = Path("runs/chat_world_model.pkl"),
+    lm_backend: Annotated[
+        Literal["relational", "monty3d"],
+        typer.Option(help="Monty LM backend: N-D relational (default, fast) or stock monty3d."),
+    ] = "relational",
+) -> None:
+    """Interactive Broca/Wernicke REPL backed by Monty's persistent Long-Term Memory."""
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    system = BrocaWernickeSystem(bridge, lm_backend=lm_backend)
+    if memory_file.exists():
+        system.load(memory_file)
+        console.print(
+            f"[green]Loaded Monty LTM ({lm_backend}, {len(system.known_concepts)} concepts):[/green] "
+            f"{system.known_concepts}"
+        )
+    else:
+        console.print(f"[cyan]Started fresh Monty LTM ({lm_backend}). Try teaching a concept, e.g.:[/cyan]")
+        console.print("  Teach krell: A floating quartz prism that turns winter moonlight into warm cabin heat.")
+
+    console.print("[dim]Type 'quit' or 'exit' to save Monty's LTM and exit.[/dim]\n")
+    while True:
+        try:
+            user_text = console.input("[bold yellow]You>[/bold yellow] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_text or user_text.lower() in {"quit", "exit"}:
+            break
+        outcome = system.handle_turn(user_text)
+        console.print(f"[bold green]Monty>[/bold green] {outcome.reply}")
+        console.print(
+            f"[dim]  intent={outcome.intent} pred={outcome.predicted_concept} "
+            f"ev={outcome.top_evidence:.2f} margin={outcome.margin:.2f} "
+            f"contradiction={outcome.contradiction_detected}[/dim]"
+        )
+        if outcome.intent == "teach":
+            system.save(memory_file)
+
+    system.save(memory_file)
+    console.print(f"\n[green]Saved Monty LTM to {memory_file}[/green]")
+
+
+@app.command("stress-test")
+def stress_test(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory to write stress-test JSON results."),
+    ] = Path("runs/stress_test"),
+) -> None:
+    """Run the 64-concept scale shootout, role-reversal minimal pairs, and continual retention test."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    console.rule(
+        f"[bold magenta]Stress Test: Stock 3D Monty vs. N-D RelationalGraphLM (backend={backend}, emb={embedding_model})"
+    )
+
+    # 1) 8 -> 16 -> 32 -> 64 Confusable-Concept Scale Shootout
+    scale_rows = run_scale_shootout(bridge, scale_points=[8, 16, 32, 64])
+    t_scale = Table(title="1. Scale Shootout: Stock 3D Monty vs. N-D RelationalGraphLM (8 -> 64 Confusable Concepts)")
+    t_scale.add_column("N", justify="right")
+    t_scale.add_column("3D Monty Acc", justify="right")
+    t_scale.add_column("3D Margin", justify="right")
+    t_scale.add_column("3D ms/eval", justify="right")
+    t_scale.add_column("N-D Rel Acc", justify="right")
+    t_scale.add_column("N-D Margin", justify="right")
+    t_scale.add_column("N-D ms/eval", justify="right")
+    t_scale.add_column("N-D Active (Acc / Turns)", justify="right")
+    for r in scale_rows:
+        t_scale.add_row(
+            str(r.num_concepts),
+            f"{r.monty3d_acc*100:.1f}%",
+            f"{r.monty3d_margin:.2f}",
+            f"{r.monty3d_ms_per_eval:.1f}",
+            f"[bold green]{r.relational_acc*100:.1f}%[/bold green]",
+            f"{r.relational_margin:.2f}",
+            f"{r.relational_ms_per_eval:.2f}",
+            f"{r.relational_active_acc*100:.1f}% ({r.relational_active_turns:.2f})",
+        )
+    console.print(t_scale)
+
+    # 2) Compositional Role-Reversal Minimal Pairs
+    rr = run_role_reversal_shootout(bridge)
+    t_rr = Table(title="2. Compositional Role-Reversal ('wolf chased rabbit' vs 'rabbit chased wolf')")
+    t_rr.add_column("System")
+    t_rr.add_column("Top-1 Acc", justify="right")
+    t_rr.add_column("Swapped-Twin Flip Rate", justify="right")
+    t_rr.add_column("Mean Margin Over Swapped Twin", justify="right")
+    t_rr.add_row(
+        "Flat Sentence-RAG (Baseline)",
+        f"{rr.flat_rag_acc*100:.1f}%",
+        f"{rr.flat_rag_twin_flip_rate*100:.1f}%",
+        f"{rr.flat_rag_twin_margin:+.4f}",
+    )
+    t_rr.add_row(
+        "Stock 3D tbp.monty EvidenceGraphLM",
+        f"{rr.monty3d_acc*100:.1f}%",
+        f"{rr.monty3d_twin_flip_rate*100:.1f}%",
+        f"{rr.monty3d_twin_margin:+.4f}",
+    )
+    t_rr.add_row(
+        "[bold]N-D RelationalGraphLM (VSA + Edges)[/bold]",
+        f"[bold green]{rr.relational_acc*100:.1f}%[/bold green]",
+        f"[bold]{rr.relational_twin_flip_rate*100:.1f}%[/bold]",
+        f"[bold]{rr.relational_twin_margin:+.4f}[/bold]",
+    )
+    console.print(t_rr)
+
+    # 3) Continual Learning Retention Curve (zero replay)
+    ret_rows = run_continual_retention_test(bridge, batch_size=16)
+    t_ret = Table(title="3. Continual Online Learning Retention (Zero Replay: 16 -> 64 Concepts)")
+    t_ret.add_column("Total Concepts in LTM", justify="right")
+    t_ret.add_column("Batch-1 Retention Acc", justify="right")
+    t_ret.add_column("Batch-1 Margin", justify="right")
+    t_ret.add_column("All-Seen Acc", justify="right")
+    for pt in ret_rows:
+        t_ret.add_row(
+            str(pt.total_concepts),
+            f"{pt.batch1_retention_acc*100:.1f}%",
+            f"{pt.batch1_margin:.2f}",
+            f"{pt.all_seen_acc*100:.1f}%",
+        )
+    console.print(t_ret)
+
+    payload = {
+        "backend": backend,
+        "embedding_model": embedding_model,
+        "bridge_stats": {
+            "embed_calls": bridge.stats.embed_calls,
+            "embedded_texts": bridge.stats.embedded_texts,
+            "total_embed_seconds": round(bridge.stats.total_embed_seconds, 3),
+        },
+        "scale_shootout": [r.to_dict() for r in scale_rows],
+        "role_reversal": rr.to_dict(),
+        "continual_retention": [p.to_dict() for p in ret_rows],
+    }
+    out_file = output_dir / "stress_report.json"
+    out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved stress-test report to {out_file}[/dim]")
+
+
+@app.command("hierarchy-eval")
+def hierarchy_eval(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for hierarchical LTM checkpoints & JSON report."),
+    ] = Path("runs/hierarchy_eval"),
+) -> None:
+    """Evaluate 2-level Hierarchical Monty (L1 events -> L2 causal stories + top-down prediction)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    console.rule(
+        f"[bold cyan]2-Level Hierarchical Compositional Monty Eval (backend={backend}, emb={embedding_model})"
+    )
+
+    rep = run_hierarchy_benchmark(bridge, checkpoint_dir=output_dir / "checkpoints")
+    tbl = Table(title="Multi-Hop Causal Stories: Level 1 -> Level 2 + Top-Down Outcome Prediction")
+    tbl.add_column("Story")
+    tbl.add_column("L1 Clauses", justify="right")
+    tbl.add_column("L2 Pred")
+    tbl.add_column("L2 Margin", justify="right")
+    tbl.add_column("Top-Down Step-3 Pred")
+    tbl.add_column("Flat Story RAG")
+    for row in rep.per_story:
+        l2_str = f"[green]{row['l2_pred']}[/green]" if row["l2_ok"] else f"[red]{row['l2_pred']}[/red]"
+        td_str = (
+            f"[green]{row['predicted_step3']}[/green]"
+            if row["outcome_pred_ok"]
+            else f"[red]{row['predicted_step3']} (true: {row['true_step3']})[/red]"
+        )
+        fr_str = (
+            f"[green]{row['flat_rag_pred']}[/green]"
+            if row["flat_rag_ok"]
+            else f"[red]{row['flat_rag_pred']}[/red]"
+        )
+        tbl.add_row(
+            row["story_id"],
+            row["l1_clause_hits"],
+            l2_str,
+            f"{row['l2_margin']:.2f}",
+            td_str,
+            fr_str,
+        )
+    console.print(tbl)
+    console.print(
+        f"L1 Atomic Clause Acc: [bold]{rep.l1_atomic_accuracy*100:.1f}%[/bold] | "
+        f"L2 Story Acc: [bold green]{rep.l2_story_accuracy*100:.1f}%[/bold green] (margin +{rep.l2_mean_margin:.2f}) | "
+        f"Top-Down Step-3 Prediction Acc: [bold]{rep.top_down_outcome_prediction_accuracy*100:.1f}%[/bold]\n"
+        f"Flat Story-RAG Baseline: [bold]{rep.flat_story_rag_accuracy*100:.1f}%[/bold] "
+        f"(margin +{rep.flat_story_rag_margin:.4f}) | Checkpoint Verified: {rep.checkpoint_verified}"
+    )
+
+    out_file = output_dir / "hierarchy_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved report to {out_file}[/dim]")
+
+
+@app.command("self-play")
+def self_play(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for self-play LTM checkpoints & JSON report."),
+    ] = Path("runs/self_play"),
+) -> None:
+    """Run closed-loop conversational touch (Monty <-> LLM + SymPy) and measure Before vs After."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold magenta]Closed-Loop Conversational Touch: Monty <-> {chat_model} + SymPy (backend={backend}, d=256)"
+    )
+
+    loop = InteractiveTutorLoop(bridge, num_lms=3)
+    rep = loop.run(checkpoint_dir=output_dir / "checkpoints")
+
+    t_curve = Table(title="Held-Out Unseen Counterfactual Evaluation: Before vs. After Conversational Touch")
+    t_curve.add_column("Law")
+    t_curve.add_column("Domain")
+    t_curve.add_column("Before Touch")
+    t_curve.add_column("Pre Margin", justify="right")
+    t_curve.add_column("After Touch")
+    t_curve.add_column("Post Margin", justify="right")
+    t_curve.add_column("Gain", justify="right")
+    for row in rep.per_law:
+        pre_s = "[green]PASS[/green]" if row["pre_ok"] else "[red]WRONG[/red]"
+        post_s = "[bold green]PASS[/bold green]" if row["post_ok"] else "[red]WRONG[/red]"
+        t_curve.add_row(
+            row["law_id"],
+            row["domain"],
+            pre_s,
+            f"{row['pre_margin']:+.2f}",
+            post_s,
+            f"{row['post_margin']:+.2f}",
+            f"[cyan]{row['margin_gain']:+.2f}[/cyan]",
+        )
+    console.print(t_curve)
+    console.print(
+        f"Held-Out Counterfactual Accuracy: [bold red]{rep.pre_touch_accuracy*100:.1f}%[/bold red] -> "
+        f"[bold green]{rep.post_touch_accuracy*100:.1f}%[/bold green] "
+        f"(mean margin {rep.pre_touch_mean_margin:+.2f} -> {rep.post_touch_mean_margin:+.2f})\n"
+        f"Forward Prediction Error (Surprise): [bold]{rep.round1_mean_pred_error:.3f}[/bold] -> "
+        f"[bold green]{rep.final_round_mean_pred_error:.3f}[/bold green] | "
+        f"Turns: {rep.total_turns} | Tactile Walls Corrected: {rep.rejections_corrected} | "
+        f"SymPy Checks: {rep.sympy_checks_run} | Checkpoint Verified: {rep.checkpoint_verified}"
+    )
+
+    out_file = output_dir / "self_play_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved self-play transcript & metrics to {out_file}[/dim]")
+
+
+@app.command("fork-study")
+def fork_study(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    workers: Annotated[int, typer.Option(help="Parallel worker threads for forked brains.")] = 4,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory to persist base_brain.pkl, all forked brains, and JSON report."),
+    ] = Path("runs/brain_fork_study"),
+) -> None:
+    """Prelearn one Base Brain, fork into Similar vs. Different cohorts, and compare on Early Knowledge."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold cyan]Brain-Forking Study: Base -> Similar vs. Different Cohorts (backend={backend}, d=256)"
+    )
+
+    rep = run_brain_fork_study(
+        bridge, output_dir=output_dir, num_lms=3, max_workers=workers
+    )
+
+    tbl = Table(title="Forked Brains Compared on Identical Early-Knowledge Exam")
+    tbl.add_column("Brain ID")
+    tbl.add_column("Cohort")
+    tbl.add_column("LTM Size", justify="right")
+    tbl.add_column("Early Concept Acc", justify="right")
+    tbl.add_column("Early Margin", justify="right")
+    tbl.add_column("Early SymPy Law Acc", justify="right")
+    tbl.add_column("Law Margin", justify="right")
+    tbl.add_column("New Domain Acc", justify="right")
+    for b in rep.brains:
+        tbl.add_row(
+            b.brain_id,
+            b.cohort,
+            str(b.total_concepts_in_ltm),
+            f"[bold]{b.early_concept_acc*100:.1f}%[/bold]",
+            f"{b.early_concept_margin:.2f}",
+            f"{b.early_law_acc*100:.1f}%",
+            f"{b.early_law_margin:+.2f}",
+            f"{b.post_fork_domain_acc*100:.1f}%",
+        )
+    console.print(tbl)
+
+    t_coh = Table(title="Cohort Averages (Retroactive Interference Check)")
+    t_coh.add_column("Cohort")
+    t_coh.add_column("Early Concept Acc", justify="right")
+    t_coh.add_column("Early Concept Margin", justify="right")
+    t_coh.add_column("Early Law Acc", justify="right")
+    t_coh.add_column("Early Law Margin", justify="right")
+    for cname, stats in rep.cohort_summary.items():
+        t_coh.add_row(
+            cname,
+            f"{stats['mean_early_concept_acc']*100:.1f}%",
+            f"{stats['mean_early_concept_margin']:.2f}",
+            f"{stats['mean_early_law_acc']*100:.1f}%",
+            f"{stats['mean_early_law_margin']:+.2f}",
+        )
+    console.print(t_coh)
+    console.print(
+        f"Federated Multi-Brain Vote (all 7 diverged forks voting together on early exam): "
+        f"[bold green]{rep.federated_vote_early_acc*100:.1f}%[/bold green] "
+        f"(mean margin +{rep.federated_vote_early_margin:.2f})"
+    )
+
+    out_file = output_dir / "fork_study_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved base + 8 forked .pkl brains and report to {out_file}[/dim]")
+
+
+@app.command("sleep")
+def sleep(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    brain_path: Annotated[
+        Path | None,
+        typer.Option(help="Optional daytime brain .pkl to consolidate (e.g. runs/vertex_fork_study/brain_mixed_generalist_44.pkl)."),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for morning_consolidated_brain.pkl and JSON report."),
+    ] = Path("runs/sleep_study"),
+) -> None:
+    """Run offline NREM (sorting/downscaling) + REM (dreaming) sleep and compare Before vs. After."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold magenta]Monty Offline Sleep & Dreaming Study (backend={backend}, d=256)"
+    )
+
+    rep = run_sleep_experiment(
+        bridge,
+        source_brain_path=brain_path,
+        output_dir=output_dir,
+        num_lms=3,
+    )
+
+    tbl = Table(title="Before Sleep vs. After NREM vs. After Full NREM+REM Sleep (Strict Held-Out Exam)")
+    tbl.add_column("Stage")
+    tbl.add_column("Early 1-Step", justify="right")
+    tbl.add_column("Early 4-Step (Margin)", justify="right")
+    tbl.add_column("All-56 1-Step", justify="right")
+    tbl.add_column("All-56 2-Step", justify="right")
+    tbl.add_column("All-56 4-Step (Margin)", justify="right")
+    tbl.add_column("SymPy Up (Margin)", justify="right")
+    tbl.add_column("SymPy Inv-REM (Margin)", justify="right")
+    for label, snap in [
+        ("Before Sleep (Tired Daytime Brain)", rep.before_sleep),
+        ("After NREM (0 LLM, Internal Sort)", rep.after_nrem),
+        ("[bold green]After Full Sleep (NREM + REM)[/bold green]", rep.after_full_sleep),
+    ]:
+        tbl.add_row(
+            label,
+            f"{snap.early_1step_acc*100:.1f}%",
+            f"{snap.early_4step_acc*100:.1f}% ({snap.early_4step_margin:+.2f})",
+            f"{snap.all_1step_acc*100:.1f}%",
+            f"{snap.all_2step_acc*100:.1f}%",
+            f"{snap.all_4step_acc*100:.1f}% ({snap.all_4step_margin:+.2f})",
+            f"{snap.sympy_law_acc*100:.1f}% ({snap.sympy_law_margin:+.2f})",
+            f"{snap.sympy_inverse_acc*100:.1f}% ({snap.sympy_inverse_margin:+.2f})",
+        )
+    console.print(tbl)
+
+    t_dream = Table(title="Emergent Cross-Domain REM Dream Links (Discovered Unsupervised in LTM)")
+    t_dream.add_column("Concept A (Domain)")
+    t_dream.add_column("Concept B (Domain)")
+    t_dream.add_column("Causal Edge Similarity", justify="right")
+    for dl in rep.sleep_stats.dream_links:
+        t_dream.add_row(
+            f"{dl.concept_a} ({dl.family_a})",
+            f"{dl.concept_b} ({dl.family_b})",
+            f"{dl.structural_similarity:+.3f}",
+        )
+    console.print(t_dream)
+    console.print(
+        f"Sleep Work: {rep.sleep_stats.nrem_roles_centered} roles downscaled | "
+        f"{rep.sleep_stats.nrem_sibling_planes_built} NREM sibling planes | "
+        f"{rep.sleep_stats.rem_tactile_planes_stabilized} action-conditioned REM tactile planes"
+    )
+
+    out_file = output_dir / "sleep_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved morning brain & report to {out_file}[/dim]")
+
+
+@app.command("motor-solve")
+def motor_solve(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused at test time).")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for motor_solver_brain.pkl and JSON report."),
+    ] = Path("runs/motor_solve"),
+) -> None:
+    """Goal-directed SymPy symbolic & mechanical problem solving ('Thinking by Acting', 0 LLM chat calls)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold green]Goal-Directed Symbolic Motor Solver: Monty + SymPy (backend={backend}, 0 LLM chat calls)"
+    )
+
+    rep = run_motor_solve_experiment(bridge, output_dir=output_dir, num_lms=3)
+
+    tbl = Table(title="Zero-LLM Blind Evaluation on 12 Completely Unseen Math & Physics Equations")
+    tbl.add_column("Policy")
+    tbl.add_column("Strict 1st-Try Solve", justify="right")
+    tbl.add_column("Tactile-Guided Solve", justify="right")
+    tbl.add_column("1st-Try Step Acc", justify="right")
+    tbl.add_column("Mean Steps", justify="right")
+    tbl.add_column("Mean Walls", justify="right")
+    for summary in [
+        rep.random_baseline,
+        rep.untrained_monty,
+        rep.trained_daytime_monty,
+        rep.trained_morning_monty,
+    ]:
+        tbl.add_row(
+            summary.policy_name,
+            f"{summary.strict_solve_rate*100:.1f}% ({summary.solved_count_strict}/{summary.total_problems})",
+            f"{summary.tactile_solve_rate*100:.1f}% ({summary.solved_count_tactile}/{summary.total_problems})",
+            f"{summary.first_try_step_acc*100:.1f}%",
+            f"{summary.mean_steps:.2f}",
+            f"{summary.mean_walls:.2f}",
+        )
+    console.print(tbl)
+
+    t_prob = Table(title="Per-Problem Blind Traces (Morning NREM-Consolidated Monty)")
+    t_prob.add_column("Problem")
+    t_prob.add_column("Equation")
+    t_prob.add_column("Strict", justify="center")
+    t_prob.add_column("Steps / Min", justify="right")
+    t_prob.add_column("Motor Action Sequence")
+    t_prob.add_column("SymPy Result")
+    for tr in rep.trained_morning_monty.traces:
+        st_badge = "[bold green]PASS[/bold green]" if tr.solved_strict else (
+            "[yellow]TACTILE[/yellow]" if tr.solved_tactile else "[red]FAIL[/red]"
+        )
+        t_prob.add_row(
+            tr.problem_id,
+            tr.description,
+            st_badge,
+            f"{tr.steps_taken}/{tr.min_steps}",
+            " -> ".join(tr.action_sequence),
+            tr.final_equation,
+        )
+    console.print(t_prob)
+
+    console.print(
+        f"Training Tactile Walls: Epoch 1 = [bold]{rep.epoch1_train_walls}[/bold] -> "
+        f"Epoch 2 = [bold green]{rep.epoch2_train_walls}[/bold green] | "
+        f"NREM: {rep.nrem_roles_centered} roles centered, {rep.nrem_sibling_planes_built} sibling planes | "
+        f"LLM Chat Calls at Test: {rep.llm_chat_calls_at_test} | Checkpoint Verified: {rep.checkpoint_verified}"
+    )
+
+    out_file = output_dir / "motor_solve_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved motor solver brain & report to {out_file}[/dim]")
+
+
+@app.command("build-brain")
+def build_brain(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    count: Annotated[int, typer.Option(help="Target number of concepts in Monty LTM (e.g. 500 or 1000).")] = 500,
+    output: Annotated[
+        Path,
+        typer.Option(help="Output path for unified Monty Brain Bundle .pkl."),
+    ] = Path("runs/brains/monty_500_brain.pkl"),
+    workers: Annotated[int, typer.Option(help="Parallel LLM workers for curriculum generation.")] = 6,
+) -> None:
+    """Build, sleep-consolidate, benchmark, and save a scaled Monty Brain Bundle (500-1,000+ concepts)."""
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold cyan]Building Scaled Monty Brain Bundle (target={count} concepts, backend={backend}, d=256)"
+    )
+
+    rep = build_scaled_monty_brain(
+        bridge,
+        target_count=count,
+        output_path=output,
+        num_lms=3,
+        max_workers=workers,
+    )
+
+    tbl = Table(title="Scaled Monty Brain Build Summary")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    tbl.add_row("Total Concepts in LTM", f"[bold green]{rep.total_concepts}[/bold green]")
+    tbl.add_row("Invented Truth-Serum Concepts", str(rep.novel_concepts))
+    tbl.add_row("SymPy Tactile Physics/Math Laws", str(rep.sympy_laws))
+    tbl.add_row("Distinct Domains", str(rep.domains_count))
+    tbl.add_row("NREM Roles Centered / Sibling Planes", f"{rep.nrem_roles_centered} / {rep.nrem_sibling_planes}")
+    tbl.add_row("Unsupervised Cross-Domain Dream Links", str(rep.dream_links_count))
+    tbl.add_row("Held-Out 64-Bank 4-Step Recall (at scale)", f"[bold green]{rep.sample_eval_acc_4step*100:.1f}%[/bold green] (margin +{rep.sample_eval_margin_4step:.2f})")
+    tbl.add_row("Mean BLAS Eval Latency", f"{rep.mean_eval_ms_per_concept:.2f} ms / concept")
+    tbl.add_row("Bundled Zero-LLM SymPy Motor Solver", str(rep.motor_solver_bundled))
+    tbl.add_row("Total Build Time", f"{rep.build_seconds:.1f} s")
+    console.print(tbl)
+
+    if rep.top_dream_links:
+        td = Table(title="Top Unsupervised Cross-Domain Dream Links")
+        td.add_column("Concept A")
+        td.add_column("Concept B")
+        td.add_column("Edge Sim", justify="right")
+        for dl in rep.top_dream_links:
+            td.add_row(
+                f"{dl['concept_a']} ({dl['family_a']})",
+                f"{dl['concept_b']} ({dl['family_b']})",
+                f"+{dl['structural_similarity']:.3f}",
+            )
+        console.print(td)
+
+    report_path = output.with_suffix(".report.json")
+    report_path.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[green]Saved Monty Brain Bundle to {output}[/green]")
+    console.print(f"[dim]Report written to {report_path}[/dim]")
+
+
+@app.command("playground")
+def playground(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend for embeddings & optional Broca mode: vertex, gemini, openai_compat, or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (only used when Broca Voice is toggled ON).")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    brain: Annotated[
+        Path | None,
+        typer.Option(help="Initial brain .pkl to load (auto-discovers runs/brains/*.pkl if omitted)."),
+    ] = None,
+    host: Annotated[str, typer.Option(help="Bind address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="HTTP port.")] = 8765,
+) -> None:
+    """Launch the local Monty Glass-Box Web Playground in your browser."""
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    session = PlaygroundSession(cfg, initial_brain=brain)
+    server = start_playground_server(session, host=host, port=port)
+    st = session.get_state()
+    console.rule("[bold green]Monty Glass-Box Web Playground")
+    console.print(
+        f"URL: [bold cyan]http://{host}:{port}[/bold cyan]\n"
+        f"Loaded Brain: [bold]{st['brain_path'] or '(fresh in-memory)'}[/bold] "
+        f"({st['concepts_count']} concepts, {st['novel_count']} novel, {st['num_lms']} LMs, d={st['embedding_dim']})\n"
+        f"Default Mode: [bold green]RAW MONTY (0 LLM Chat Calls)[/bold green] — press Ctrl+C to stop."
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]Shutting down Monty Glass-Box Playground...[/dim]")
+    finally:
+        server.server_close()
+
+
+@app.command("audio-eval")
+def audio_eval(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="Text column embedding backend: vertex, gemini, openai_compat, or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for audio benchmark JSON report."),
+    ] = Path("runs/audio_eval"),
+) -> None:
+    """Run the 4-part Level 1 Cochlear Audio + Change-Gated HTM + Dual Audio/Text Monty benchmark."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold cyan]Level 1 Auditory Monty: Cochlea + Change-Gated HTM + Dual Audio/Text (backend={backend})"
+    )
+
+    rep = run_audio_benchmark(bridge)
+
+    t1 = Table(title="1. Real-Time HTM Temporal Memory on Spoken Audio (Time-Series Anomaly)")
+    t1.add_column("Metric")
+    t1.add_column("Score", justify="right")
+    t1.add_row("Pass 1 Anomaly (Unfamiliar Spoken Phrase)", f"{rep.htm_pass1_anomaly:.3f}")
+    t1.add_row("Pass 3 Anomaly (Learned Spoken Phrase)", f"[bold green]{rep.htm_pass3_anomaly:.3f}[/bold green]")
+    t1.add_row("Mid-Phrase Splice — Familiar First Half", f"[green]{rep.htm_splice_familiar_half_anomaly:.3f}[/green]")
+    t1.add_row("Mid-Phrase Splice — Unexpected Second Half", f"[bold red]{rep.htm_splice_unexpected_half_anomaly:.3f}[/bold red]")
+    console.print(t1)
+
+    t2 = Table(title="2. Speaking-Speed Invariance (Audio-Only, 0 Transcription, Trained ONLY at 1.0x)")
+    t2.add_column("Stepping Policy")
+    t2.add_column("Normal (1.0x)", justify="right")
+    t2.add_column("Slow (0.70x)", justify="right")
+    t2.add_column("Fast (1.35x)", justify="right")
+    t2.add_row(
+        "Fixed-Clock (Naive 70 ms steps)",
+        f"{rep.fixed_clock_normal_acc*100:.1f}%",
+        f"[red]{rep.fixed_clock_slow_acc*100:.1f}%[/red]",
+        f"[red]{rep.fixed_clock_fast_acc*100:.1f}%[/red]",
+    )
+    t2.add_row(
+        "[bold green]Change-Gated HTM Stepping[/bold green]",
+        f"[green]{rep.change_gated_normal_acc*100:.1f}%[/green]",
+        f"[bold green]{rep.change_gated_slow_acc*100:.1f}%[/bold green]",
+        f"[bold green]{rep.change_gated_fast_acc*100:.1f}%[/bold green]",
+    )
+    console.print(t2)
+
+    t3 = Table(title="3. Multisensory Lateral Voting & 4. Extreme Unseen-Speaker Honesty Test")
+    t3.add_column("Condition")
+    t3.add_column("Accuracy", justify="right")
+    t3.add_row("Heavy-Noise Audio Alone (-2 dB static)", f"{rep.noisy_audio_only_acc*100:.1f}%")
+    t3.add_row("Ambiguous Partial Text Clue Alone", f"{rep.partial_text_only_acc*100:.1f}%")
+    t3.add_row(
+        "[bold green]Multisensory Audio + Text Lateral Voting[/bold green]",
+        f"[bold green]{rep.multisensory_voting_acc*100:.1f}%[/bold green] (margin +{rep.multisensory_mean_margin:.2f})",
+    )
+    t3.add_row("Extreme Unseen Speaker (+49% pitch/formant, 1-Voice Train)", f"[yellow]{rep.single_voice_unseen_speaker_acc*100:.1f}%[/yellow]")
+    t3.add_row("Extreme Unseen Speaker (+49% pitch/formant, 2-Voice Cross-Modal)", f"[bold cyan]{rep.multi_voice_unseen_speaker_acc*100:.1f}%[/bold cyan]")
+    console.print(t3)
+
+    out_file = output_dir / "audio_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved audio benchmark report to {out_file}[/dim]")
+
+
+@app.command("multihop-eval")
+def multihop_eval(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for connected brain .pkl and multi-hop eval report."),
+    ] = Path("runs/multihop_eval"),
+) -> None:
+    """Autonomous raw-text reading, rumor contradiction quarantine, and 2/3/4-hop reasoning vs. Flat RAG."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold magenta]Autonomous Raw-Text Reading & Multi-Hop Reasoning in Monty (backend={backend}, d=256)"
+    )
+
+    rep = run_multihop_benchmark(bridge, output_dir=output_dir, num_lms=3)
+
+    t_sum = Table(title="Monty Multi-Hop Reasoning (0 LLM Chat at Test, Reloaded .pkl) vs. Flat Dense RAG (Top-2)")
+    t_sum.add_column("Metric")
+    t_sum.add_column("Monty Signed-Graph LTM", justify="right")
+    t_sum.add_column("Flat Dense RAG (Top-2)", justify="right")
+    t_sum.add_row(
+        "2-Hop Unseen Causal Questions (6)",
+        f"[bold green]{rep.monty_2hop_acc*100:.1f}%[/bold green]",
+        f"{rep.flat_rag_2hop_acc*100:.1f}%",
+    )
+    t_sum.add_row(
+        "3-Hop & 4-Hop Unseen Causal Questions (6)",
+        f"[bold green]{rep.monty_3plus_hop_acc*100:.1f}%[/bold green]",
+        f"[red]{rep.flat_rag_3plus_hop_acc*100:.1f}%[/red]",
+    )
+    t_sum.add_row(
+        "Overall Multi-Hop Accuracy (12)",
+        f"[bold green]{rep.monty_overall_acc*100:.1f}%[/bold green]",
+        f"{rep.flat_rag_overall_acc*100:.1f}%",
+    )
+    t_sum.add_row(
+        "Hidden Intermediate Bridge Recall",
+        f"[cyan]{rep.monty_bridge_recall*100:.1f}%[/cyan]",
+        "N/A",
+    )
+    t_sum.add_row(
+        "Online Contradiction Rumors Quarantined",
+        f"[bold green]{rep.contradictions_quarantined}/{rep.rumors_fed} ({rep.contradiction_catch_rate*100:.1f}%)[/bold green]",
+        "N/A",
+    )
+    t_sum.add_row("LLM Chat Reasoning Calls at Test", "[bold green]0[/bold green]", "12")
+    console.print(t_sum)
+
+    t_q = Table(title="Per-Question Multi-Hop Proof Chains")
+    t_q.add_column("Question")
+    t_q.add_column("Hops", justify="right")
+    t_q.add_column("Expected")
+    t_q.add_column("Monty (0 LLM)")
+    t_q.add_column("Bridge Concepts Walked")
+    t_q.add_column("Flat RAG")
+    for row in rep.per_question:
+        m_s = (
+            f"[green]{row['monty_direction']}[/green]"
+            if row["monty_ok"]
+            else f"[red]{row['monty_direction']}[/red]"
+        )
+        r_s = (
+            f"[green]{row['flat_rag_direction']}[/green]"
+            if row["flat_rag_ok"]
+            else f"[red]{row['flat_rag_direction']}[/red]"
+        )
+        t_q.add_row(
+            row["question_id"],
+            str(row["hops"]),
+            row["expected_direction"],
+            m_s,
+            " -> ".join(row["monty_bridges"]) or "—",
+            r_s,
+        )
+    console.print(t_q)
+    console.print(
+        f"Learned Graph: {rep.nodes_learned} nodes, {rep.edges_learned} signed causal edges "
+        f"from {rep.docs_read} raw docs | Checkpoint Verified: {rep.checkpoint_verified}"
+    )
+
+    out_file = output_dir / "multihop_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved connected brain & report to {out_file}[/dim]")
+
+
+@app.command("scale-50k")
+def scale_50k(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="Embedding backend for the 64 real confusable needles: vertex, gemini, openai_compat, or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    max_concepts: Annotated[int, typer.Option(help="Largest scale point (default 50000).")] = 50000,
+    candidate_k: Annotated[int, typer.Option(help="Top-K SDR candidates shortlisted per column per step.")] = 256,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for 50k scaling JSON report & checkpoint."),
+    ] = Path("runs/scale_50k"),
+) -> None:
+    """Benchmark Sparse SDR Inverted-Index Monty from 500 -> 50,000 concepts on CPU."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    pts = tuple(p for p in (500, 5000, 20000, max_concepts) if p <= max_concepts)
+    if max_concepts not in pts:
+        pts = (*pts, max_concepts)
+    console.rule(
+        f"[bold cyan]Monty Sparse SDR Inverted-Index Scale Test: 500 -> {max_concepts:,} Concepts (backend={backend}, d=256)"
+    )
+
+    rep = run_scale_50k_benchmark(
+        bridge,
+        scale_points=pts,
+        output_dir=output_dir,
+        num_lms=3,
+        subspace_dim=128,
+        sdr_size=2048,
+        sdr_k=24,
+        candidate_k=candidate_k,
+    )
+
+    tbl = Table(title="500 -> 50,000 Concept Scaling Curve: Dense Exact Scan vs. Biological Sparse SDR Inverted Index")
+    tbl.add_column("N Concepts", justify="right")
+    tbl.add_column("Dense Acc / ms", justify="right")
+    tbl.add_column("Sparse Pre Acc / ms", justify="right")
+    tbl.add_column("Pruned", justify="right")
+    tbl.add_column("Speedup", justify="right")
+    tbl.add_column("NREM Sleep (s)", justify="right")
+    tbl.add_column("Post-NREM Acc (Margin)", justify="right")
+    tbl.add_column("RAM (MB)", justify="right")
+    for r in rep.scale_rows:
+        tbl.add_row(
+            f"{r.num_concepts:,}",
+            f"{r.dense_4step_acc*100:.1f}% / {r.dense_ms_per_query:.1f}ms",
+            f"{r.sparse_pre_acc*100:.1f}% / {r.sparse_pre_ms_per_query:.1f}ms",
+            f"{r.sparse_pruning_pct:.1f}%",
+            f"[bold cyan]{r.speedup_vs_dense:.1f}x[/bold cyan]",
+            f"{r.nrem_sleep_sec:.2f}s",
+            f"[bold green]{r.sparse_post_acc*100:.1f}% (+{r.sparse_post_margin:.2f})[/bold green]",
+            f"{r.ram_mb:.1f}",
+        )
+    console.print(tbl)
+    console.print(
+        f"Max Scale ({max_concepts:,} concepts) Persistence: "
+        f"Disk = [bold]{rep.max_scale_disk_mb:.1f} MB[/bold] | "
+        f"Save = {rep.max_scale_save_sec:.2f}s | Load+Index = {rep.max_scale_load_sec:.2f}s | "
+        f"Post-Reload Recall = [bold green]{rep.max_scale_reloaded_acc*100:.1f}%[/bold green]"
+    )
+
+    out_file = output_dir / "scale_50k_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved scaling benchmark report to {out_file}[/dim]")
+
+
+@app.command("build-10k-brain")
+def build_10k_brain(
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="Embedding backend: vertex, gemini, openai_compat, or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused during build).")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    count: Annotated[int, typer.Option(help="Target total real concepts (default 10000).")] = 10000,
+    wordnet_xml: Annotated[
+        Path,
+        typer.Option(help="Path to Open English WordNet XML.gz dump."),
+    ] = Path("runs/corpora/english-wordnet-2024.xml.gz"),
+    output: Annotated[
+        Path,
+        typer.Option(help="Output path for unified Sparse SDR 10k Brain Bundle .pkl."),
+    ] = Path("runs/brains/monty_10k_real_brain.pkl"),
+    workers: Annotated[int, typer.Option(help="Parallel embedding batch workers.")] = 6,
+) -> None:
+    """Build a chat-ready 10,000+ real-world concept Sparse SDR Monty Brain from Open English WordNet 2024."""
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold green]Building Real-World {count:,}-Concept Sparse SDR Monty Brain (WordNet 2024 + Monty Curriculum)"
+    )
+
+    rep = build_real_10k_monty_brain(
+        bridge,
+        wordnet_xml_gz=wordnet_xml,
+        target_total=count,
+        output_path=output,
+        max_workers=workers,
+    )
+
+    tbl = Table(title=f"Real-World {rep.total_concepts:,}-Concept Sparse SDR Monty Brain Summary")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    tbl.add_row("Total Real + Invented Concepts in LTM", f"[bold green]{rep.total_concepts:,}[/bold green]")
+    tbl.add_row("Open English WordNet 2024 Concepts", f"{rep.wordnet_concepts:,}")
+    tbl.add_row("Curated STEM & Truth-Serum Concepts", f"{rep.curriculum_concepts:,} ({rep.novel_concepts} novel)")
+    tbl.add_row("SymPy Tactile Physics/Math Laws", str(rep.sympy_laws))
+    tbl.add_row("Distinct Domains", str(rep.domains_count))
+    tbl.add_row("Sparse SDR Index (bits / active)", f"{rep.sdr_size} / {rep.sdr_k} ({rep.pruning_pct:.1f}% pruned)")
+    tbl.add_row("O(N) Sparse NREM Sleep", f"{rep.nrem_sleep_sec:.2f} s ({rep.nrem_planes_built:,} planes)")
+    tbl.add_row("Held-Out 64-Bank 4-Step Recall (inside 10k)", f"[bold green]{rep.eval_64_recall_4step*100:.1f}%[/bold green] (margin +{rep.eval_64_margin:.2f})")
+    tbl.add_row("Mean Query Latency (CPU)", f"{rep.mean_query_ms:.2f} ms / query")
+    tbl.add_row("RAM / Disk Footprint", f"{rep.ram_mb:.1f} MB RAM / {rep.disk_mb:.1f} MB .pkl")
+    tbl.add_row("Total Build Time", f"{rep.build_seconds:.1f} s")
+    console.print(tbl)
+
+    report_path = output.with_suffix(".report.json")
+    report_path.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[green]Saved 10k Sparse SDR Monty Brain to {output}[/green]")
+
+
+@app.command("explore")
+def explore(
+    topic: Annotated[
+        str,
+        typer.Option(help="Goal topic for Monty's autonomous curiosity loop."),
+    ] = "turbocharged internal combustion engine",
+    max_turns: Annotated[int, typer.Option(help="Hard cap on autonomous Q&A turns (1..30).")] = 10,
+    backend: Annotated[
+        BackendType,
+        typer.Option(help="LLM partner backend: vertex, gemini, openai_compat (vLLM), or mock."),
+    ] = "vertex",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    chat_model: Annotated[str, typer.Option(help="Tutor LLM model name.")] = "gemini-helium",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for explored brain .pkl and Q&A transcript report."),
+    ] = Path("runs/curiosity_explore"),
+) -> None:
+    """Let Monty autonomously ask an LLM questions & follow-ups to learn a topic with guardrails."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        embedding_dim=256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(
+        f"[bold magenta]Autonomous Curious Monty Explorer: '{topic}' (max_turns={max_turns}, backend={backend})"
+    )
+
+    explorer = CuriosityExplorer(bridge, seed=42)
+    ckpt = output_dir / "explored_brain.pkl"
+    rep = explorer.explore(topic, max_turns=max_turns, save_path=ckpt)
+
+    t_log = Table(title="Autonomous Monty <-> LLM Curiosity Transcript")
+    t_log.add_column("#", justify="right")
+    t_log.add_column("Drive")
+    t_log.add_column("Concept")
+    t_log.add_column("Action & Verification")
+    for tr in rep.turns:
+        t_log.add_row(
+            str(tr.turn),
+            tr.drive,
+            tr.concept_id,
+            tr.action_taken,
+        )
+    console.print(t_log)
+
+    if rep.discovered_multihop_chains:
+        t_ch = Table(title="Newly Discovered Zero-LLM Multi-Hop Causal Chains (Self-Taught!)")
+        t_ch.add_column("Hops", justify="right")
+        t_ch.add_column("Causal Chain")
+        t_ch.add_column("Net Effect")
+        for ch in rep.discovered_multihop_chains[:8]:
+            t_ch.add_row(
+                str(ch["hops"]),
+                " -> ".join(ch["path"]),
+                f"[bold]{ch['net_direction'].upper()} ({ch['net_polarity']:+d})[/bold]",
+            )
+        console.print(t_ch)
+
+    console.print(
+        f"Summary: [bold green]{len(rep.new_concepts_learned)} new concepts[/bold green] | "
+        f"[bold cyan]{rep.verified_edges_added} verified signed edges[/bold cyan] | "
+        f"Self-contradictions caught: {rep.self_contradictions_caught} | "
+        f"Rabbit holes pruned: {rep.rabbit_holes_pruned} | "
+        f"Micro-NREM naps: {rep.nrem_naps_taken}"
+    )
+
+    out_file = output_dir / "explore_report.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved explored brain & transcript to {out_file}[/dim]")
+
+
+if __name__ == "__main__":
+    app()

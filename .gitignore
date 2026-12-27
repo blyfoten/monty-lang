@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+runs/
+checkpoints/
+*.pkl
+.env
+.env.local
+wandb/

@@ -1,0 +1,52 @@
+services:
+  vllm-chat:
+    image: vllm/vllm-openai:latest
+    runtime: nvidia
+    ports:
+      - "8000:8000"
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    ipc: host
+    command:
+      - "--model"
+      - "${VLLM_CHAT_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}"
+      - "--enable-prefix-caching"
+      - "--gpu-memory-utilization"
+      - "0.78"
+      - "--max-model-len"
+      - "8192"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  vllm-embed:
+    image: vllm/vllm-openai:latest
+    runtime: nvidia
+    ports:
+      - "8001:8000"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    ipc: host
+    command:
+      - "--model"
+      - "${VLLM_EMBED_MODEL:-BAAI/bge-small-en-v1.5}"
+      - "--task"
+      - "embed"
+      - "--gpu-memory-utilization"
+      - "0.14"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf-cache:

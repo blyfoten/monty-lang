@@ -1,0 +1,1982 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Monty Glass-Box Playground</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121931;
+    --panel-2: #182242;
+    --border: #26335e;
+    --text: #e6ecff;
+    --muted: #8ea0cc;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 20px;
+    background: #0f162b;
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    font-size: 16px;
+  }
+  .brand .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  }
+  .pill {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .pill b { color: var(--text); }
+  .pill.zero-llm { border-color: rgba(52,211,153,0.45); color: var(--green); }
+  .pill.llm-used { border-color: rgba(251,191,36,0.5); color: var(--amber); }
+
+  select, input, textarea, button {
+    font-family: inherit;
+    font-size: 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 7px 10px;
+  }
+  input:focus, textarea:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  button {
+    cursor: pointer;
+    font-weight: 600;
+    transition: background 0.15s, border-color 0.15s, transform 0.05s;
+  }
+  button:hover { border-color: var(--accent); background: #202d56; }
+  button:active { transform: translateY(1px); }
+  button.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+  button.primary:hover { background: #2563eb; }
+  button.green { background: #065f46; border-color: var(--green); color: #ecfdf5; }
+  button.green:hover { background: #047857; }
+  button.amber { background: #78350f; border-color: var(--amber); color: #fffbeb; }
+  button.red { background: #881337; border-color: var(--red); color: #fff1f2; }
+  button.ghost { background: transparent; color: var(--muted); }
+  button.sm { padding: 4px 8px; font-size: 12px; }
+
+  .mode-toggle {
+    display: inline-flex;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px;
+  }
+  .mode-toggle button {
+    border: none;
+    background: transparent;
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .mode-toggle button.active-raw { background: #065f46; color: #ecfdf5; }
+  .mode-toggle button.active-broca { background: #4c1d95; color: #f5f3ff; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr);
+    gap: 16px;
+    padding: 16px 20px 32px;
+    max-width: 1520px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1024px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .card h3 {
+    margin: 0 0 10px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .tab-btn {
+    background: var(--panel);
+    color: var(--muted);
+    padding: 8px 14px;
+    border-radius: 10px;
+  }
+  .tab-btn.active {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--accent);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grow { flex: 1; min-width: 180px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 680px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .socratic-box {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .socratic-box .q { font-size: 13px; color: #bae6fd; }
+
+  .clue-item {
+    border-left: 3px solid var(--accent);
+    background: var(--panel-2);
+    border-radius: 0 8px 8px 0;
+    padding: 10px 12px;
+    margin-top: 10px;
+  }
+  .clue-meta {
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .clue-reply {
+    margin-top: 6px;
+    font-size: 13px;
+    color: #d1fae5;
+    background: rgba(52, 211, 153, 0.07);
+    padding: 7px 10px;
+    border-radius: 6px;
+  }
+
+  /* Right-hand Sticky Brain Monitor */
+  .monitor { position: sticky; top: 72px; align-self: start; }
+  .metric-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .metric {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    text-align: center;
+  }
+  .metric .label { font-size: 11px; color: var(--muted); }
+  .metric .val { font-size: 17px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+
+  .hyp-row { margin-bottom: 8px; }
+  .hyp-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 12.5px;
+    margin-bottom: 3px;
+  }
+  .hyp-name { font-weight: 600; font-family: var(--mono); cursor: pointer; }
+  .hyp-name:hover { color: var(--accent); text-decoration: underline; }
+  .badge {
+    display: inline-block;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+  .badge-fam { background: #1e293b; color: var(--muted); border: 1px solid var(--border); }
+  .badge-novel { background: rgba(167,139,250,0.2); color: #ddd6fe; border: 1px solid rgba(167,139,250,0.5); }
+  .bar-track {
+    height: 8px;
+    background: #0d1326;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #0284c7, #38bdf8);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .bar-fill.top { background: linear-gradient(90deg, #059669, #34d399); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+  th, td { padding: 5px 6px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+
+  .verdict {
+    padding: 12px 14px;
+    border-radius: 10px;
+    margin-top: 10px;
+    font-size: 13px;
+  }
+  .verdict.CONFIRMED { background: rgba(52,211,153,0.12); border: 1px solid var(--green); color: #d1fae5; }
+  .verdict.TACTILE_WALL_REJECTED { background: rgba(251,113,133,0.14); border: 1px solid var(--red); color: #ffe4e6; }
+  .verdict.UNCERTAIN { background: rgba(251,191,36,0.12); border: 1px solid var(--amber); color: #fef3c7; }
+
+  .concept-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+    margin-top: 10px;
+  }
+  .concept-chip {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+  }
+  .concept-chip:hover { border-color: var(--accent); }
+  .concept-chip .title { font-family: var(--mono); font-weight: 600; font-size: 12.5px; }
+  .concept-chip .desc { font-size: 11.5px; color: var(--muted); margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+  .step-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-top: 10px;
+  }
+  .step-card.goal { border-color: var(--green); }
+  .step-card.wall { border-color: var(--red); }
+  .eq-big { font-family: var(--mono); font-size: 15px; font-weight: 700; color: #fff; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    background: #1e293b;
+    border: 1px solid var(--accent);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    display: none;
+    z-index: 50;
+    max-width: 420px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <span>MONTY GLASS-BOX PLAYGROUND</span>
+  </div>
+
+  <div class="controls">
+    <select id="brainSelect" title="Switch loaded Monty brain (.pkl)"></select>
+    <button class="sm" onclick="promptSaveFork()" title="Fork and save current brain to runs/brains/">Fork / Save</button>
+
+    <div class="mode-toggle" title="Toggle zero-LLM Raw Monty vs Broca verbalizer">
+      <button id="btnRaw" class="active-raw" onclick="setMode(true)">RAW MONTY (0 LLM)</button>
+      <button id="btnBroca" onclick="setMode(false)">BROCA VOICE</button>
+    </div>
+
+    <span class="pill">Concepts: <b id="statConcepts">0</b></span>
+    <span class="pill">Novel: <b id="statNovel">0</b></span>
+    <span class="pill">LMs: <b id="statLms">3</b></span>
+    <span class="pill">Planes: <b id="statPlanes">0</b></span>
+    <span class="pill zero-llm" id="statLlmPill">LLM Chat: <b id="statLlmCalls">0</b></span>
+    <a href="/architecture" target="_blank" style="text-decoration:none;padding:5px 10px;border-radius:8px;border:1px solid var(--accent);color:var(--accent);font-size:12px;font-weight:600;background:rgba(56,189,248,0.10);">Architecture Guide ↗</a>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- LEFT: Interactive Tabs -->
+  <div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="openTab('tabChat', this)">Chat with Monty</button>
+      <button class="tab-btn" onclick="openTab('tabClues', this)">1. Clues &amp; Socratic</button>
+      <button class="tab-btn" onclick="openTab('tabTeach', this)">2. Teach &amp; Gaslight</button>
+      <button class="tab-btn" onclick="openTab('tabSleep', this)">3. Sleep &amp; LTM Browser</button>
+      <button class="tab-btn" onclick="openTab('tabSolver', this)">4. SymPy Solver</button>
+      <button class="tab-btn" onclick="openTab('tabAudio', this)">5. Audio Ear</button>
+      <button class="tab-btn" onclick="openTab('tabRead', this)">6. Read &amp; Multi-Hop</button>
+      <button class="tab-btn" onclick="openTab('tabExplore', this)">7. Curious Explorer</button>
+    </div>
+
+    <!-- DEFAULT TAB: Unified Natural Chat with Monty -->
+    <div id="tabChat" class="tab-pane active">
+      <div class="card">
+        <h3>
+          <span>Unified Conversational Monty (All Brain Organs Behind One Natural Chat)</span>
+          <div class="row">
+            <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;text-transform:none;letter-spacing:0;font-weight:500;">
+              <input type="checkbox" id="chkAutoLearn" checked /> Auto-Learn Unknowns (10-Step Loop)
+            </label>
+            <button class="sm ghost" onclick="resetUnifiedChat()">New Chat (Keep LTM)</button>
+          </div>
+        </h3>
+        <div class="muted" style="margin-bottom:8px;">
+          Talk naturally—Monty routes across its 10k-concept LTM, 1-shot reader, contradiction quarantine, signed multi-hop graph, tactile physics walls, and zero-LLM SymPy solver. If you ask about an <b>unknown topic</b> with Auto-Learn ON, Monty runs a <b>10-step curious Q&amp;A + verification loop</b> and shows every question &amp; answer inline!
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <span class="muted">Try saying:</span>
+          <button class="sm" onclick="sendChatPreset('What is a vortel_ring?')">Ask Invented Concept</button>
+          <button class="sm green" onclick="sendChatPreset('Remember that ember_valve is a self-closing graphite damper in wood-stove flues that snaps shut at 320C to choke chimney fires.')">1-Shot Teach</button>
+          <button class="sm" onclick="sendChatPreset('What happens to the underground amber-oil prism brightness if coastal winter gales spin the rooftop feather-ribbed wind turbine faster?')">4-Hop Why?</button>
+          <button class="sm red" onclick="sendChatPreset('Wait, would not tripling a wrench handle length require three times more hand force to turn a bolt?')">Gaslight Physics</button>
+          <button class="sm" onclick="sendChatPreset('Can you solve E = m*v^2/2 for v?')">Solve Physics Eq</button>
+          <button class="sm amber" onclick="sendChatPreset('How does a Wankel rotary engine work?')">Unknown -> 10-Step Learn!</button>
+        </div>
+
+        <div id="chatMessages" style="min-height:280px;max-height:470px;overflow-y:auto;padding:8px;background:#0d1326;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;">
+          <div class="muted" style="padding:10px;">
+            Hi! I'm Monty. Ask me about anything in my Long-Term Memory, teach me something brand new, try to contradict a physics law, ask a multi-hop "what happens if..." question, or give me an equation to solve.
+          </div>
+        </div>
+
+        <div class="row">
+          <input id="chatInput" class="grow" placeholder="Talk naturally to Monty (e.g. 'What is a calyx_gate?', 'Remember that...', 'Solve 4*(y-3)+8 = 20 for y')..." onkeydown="if(event.key==='Enter') sendUnifiedChat()" />
+          <button id="btnChatSend" class="primary" onclick="sendUnifiedChat()">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 1: Clues & Socratic -->
+    <div id="tabClues" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Feed Clues Step-by-Step (Watch Columns Vote)</span>
+          <button class="sm ghost" onclick="resetEpisode()">New Episode (Clear STM)</button>
+        </h3>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Try quick clues:</span>
+          <button class="sm" onclick="fillClue('define', 'A hollow ceramic collar around glacial drill pipes that turns vibration into warm brine.')">Truth-Serum: vortel_ring</button>
+          <button class="sm" onclick="fillClue('define', 'A bioluminescent tide-pool signal stone that flashes amber when salt drops.')">Truth-Serum: dax</button>
+          <button class="sm" onclick="fillClue('define', 'A long-term property loan backed directly by real estate collateral.')">Finance: mortgage</button>
+          <button class="sm" onclick="fillClue('cause', 'Driven when incoming wave pressure flips its counterweighted salt-ballast hinge.')">Cause Clue: calyx_gate</button>
+        </div>
+        <div class="row">
+          <select id="clueRole" style="width:155px;">
+            <option value="auto">Role: Auto (6D)</option>
+            <option value="identity">identity (what/who)</option>
+            <option value="structure">structure (parts/actors)</option>
+            <option value="antecedent">antecedent (cause/motive)</option>
+            <option value="consequence">consequence (effect/outcome)</option>
+            <option value="context">context (era/scope/regime)</option>
+            <option value="contrast">contrast (vs lookalike)</option>
+          </select>
+          <input id="clueInput" class="grow" placeholder="Describe a concept WITHOUT naming it, then press Enter..." onkeydown="if(event.key==='Enter') sendClue()" />
+          <button class="primary" onclick="sendClue()">Send Clue</button>
+        </div>
+
+        <div id="socraticBox" class="socratic-box">
+          <div>
+            <div style="font-size:11px;font-family:var(--mono);color:var(--accent);">MONTY'S ACTIVE SOCRATIC QUESTION (SPLITS TOP-2 HYPOTHESES)</div>
+            <div class="q" id="socraticText">Feed an opening clue to watch Monty pick its sharpest follow-up question.</div>
+          </div>
+          <button class="sm" onclick="answerSocratic()">Answer This Role</button>
+        </div>
+
+        <div id="clueFeed"></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: Teach & Gaslight -->
+    <div id="tabTeach" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Teach a Brand-New Concept (1-Shot Online LTM)</span>
+          <button class="sm" onclick="fillSampleNovel()">Fill Example Invented Device</button>
+        </h3>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <input id="teachName" placeholder="concept_name (e.g. ember_valve)" />
+          <input id="teachFamily" placeholder="domain/family (e.g. novel)" value="novel" />
+        </div>
+        <div class="grid-2">
+          <textarea id="teachDefine" rows="2" placeholder="identity: What or who is it at its core?"></textarea>
+          <textarea id="teachParts" rows="2" placeholder="structure: Key parts, actors, or internal elements?"></textarea>
+          <textarea id="teachCause" rows="2" placeholder="antecedent: What triggers, motivates, or precedes it?"></textarea>
+          <textarea id="teachEffect" rows="2" placeholder="consequence: What outcome or implication does it produce?"></textarea>
+          <textarea id="teachContext" rows="2" placeholder="context: In what setting, era, regime, or scope does it hold?"></textarea>
+          <textarea id="teachContrast" rows="2" placeholder="contrast: How does it differ from its closest lookalike or opposite?"></textarea>
+        </div>
+        <div class="row" style="margin-top:10px;justify-content:space-between;">
+          <span class="muted">Zero gradient descent. Committed to all cortical columns immediately.</span>
+          <button class="green" onclick="teachConcept()">Teach Monty (1-Shot)</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Contradiction &amp; Tactile Wall Tester (Try Gaslighting Monty!)</span>
+        </h3>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Quick pokes:</span>
+          <button class="sm green" onclick="fillPoke('lever_torque_balance','perturbation:scale_up','Tripling the wrench handle cuts required hand push to one-third for the same bolt.')">Lever (TRUE)</button>
+          <button class="sm red" onclick="fillPoke('lever_torque_balance','perturbation:scale_up','Tripling the wrench handle requires three times more hand force to turn the bolt.')">Lever (GASLIGHT LIE)</button>
+          <button class="sm green" onclick="fillPoke('lever_torque_balance','perturbation:scale_down','Shortening a wrench grip to one-third forces your hand to push three times harder.')">Lever Inverse REM (TRUE)</button>
+          <button class="sm red" onclick="fillPoke('hooke_spring_energy','perturbation:scale_up','Stretching a coil spring three times farther stores exactly three times more energy.')">Spring Linear Lie</button>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="pokeConcept" style="width:220px;" placeholder="concept_id (e.g. lever_torque_balance)" value="lever_torque_balance" />
+          <select id="pokeRole" style="width:190px;">
+            <option value="auto">Slot: Auto</option>
+            <option value="perturbation:scale_up">perturbation:scale_up</option>
+            <option value="perturbation:scale_down">perturbation:scale_down</option>
+            <option value="boundary">boundary</option>
+            <option value="define">define</option>
+            <option value="parts">parts</option>
+            <option value="cause">cause</option>
+            <option value="effect">effect</option>
+          </select>
+        </div>
+        <div class="row">
+          <input id="pokeClaim" class="grow" placeholder="Type a true statement or a lie to test Monty's tactile walls..." onkeydown="if(event.key==='Enter') pokeClaim()" />
+          <button class="amber" onclick="pokeClaim()">Poke Monty</button>
+        </div>
+        <div id="pokeResult"></div>
+
+        <details style="margin-top:12px;">
+          <summary class="muted" style="cursor:pointer;">+ Teach a New Tactile Correction Plane (True vs. Rejected Misconception)</summary>
+          <div class="grid-2" style="margin-top:8px;">
+            <textarea id="corrTrue" rows="2" placeholder="Verified TRUE statement for this concept & slot"></textarea>
+            <textarea id="corrFalse" rows="2" placeholder="Rejected FALSE misconception (builds repulsive tactile normal)"></textarea>
+          </div>
+          <div class="row" style="margin-top:8px;justify-content:flex-end;">
+            <button class="green sm" onclick="teachCorrection()">Lock Tactile Surface Normal</button>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <!-- TAB 3: Sleep & LTM Browser -->
+    <div id="tabSleep" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Offline Sleep Consolidation &amp; Unsupervised Dream Links</span>
+          <button class="primary sm" onclick="runSleep()">Run NREM Sleep Now (0 LLM Calls)</button>
+        </h3>
+        <div id="sleepStatus" class="muted" style="margin-bottom:10px;">
+          NREM centers anisotropic background drift across LTM and constructs inter-sibling separating planes with zero external data.
+        </div>
+        <div style="font-size:12px;font-weight:600;color:var(--purple);margin-bottom:6px;">
+          EMERGENT CROSS-DOMAIN ANALOGIES (DIRECTED EDGE GEOMETRY)
+        </div>
+        <table>
+          <thead><tr><th>Concept A</th><th>Concept B</th><th>Causal Edge Sim</th></tr></thead>
+          <tbody id="dreamTable"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3><span>Long-Term Memory Browser</span></h3>
+        <div class="row">
+          <input id="searchQ" class="grow" placeholder="Search concepts or facts..." oninput="loadConcepts()" />
+          <select id="searchFamily" onchange="loadConcepts()"><option value="all">All Domains</option></select>
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="searchNovel" onchange="loadConcepts()" /> Truth-Serum Novel Only
+          </label>
+        </div>
+        <div id="conceptGrid" class="concept-grid"></div>
+        <div id="conceptInspector" style="margin-top:12px;"></div>
+      </div>
+    </div>
+
+    <!-- TAB 4: SymPy Motor Solver -->
+    <div id="tabSolver" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Goal-Directed SymPy Motor Solver ("Thinking by Acting" — 0 LLM Chat Calls)</span>
+        </h3>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Presets:</span>
+          <button class="sm" onclick="fillEq('E = m*v^2/2','v')">Kinetic Energy (v)</button>
+          <button class="sm" onclick="fillEq('4*(y - 3) + 8 = 20','y')">Parenthesized Linear (y)</button>
+          <button class="sm" onclick="fillEq('P*V = n*R*T','T')">Ideal Gas Law (T)</button>
+          <button class="sm" onclick="fillEq('F_c = m*v^2/r','r')">Centripetal Radius (r)</button>
+          <button class="sm" onclick="fillEq('v_f = v_0 + a*t','a')">Kinematics Accel (a)</button>
+          <button class="sm" onclick="fillEq('d/dx(9*x^5)','')">Derivative 9x^5</button>
+        </div>
+        <div class="row">
+          <input id="eqInput" class="grow" value="E = m*v^2/2" placeholder="Equation (e.g. 4*(y - 3) + 8 = 20 or d/dx(7*x^4))" onkeydown="if(event.key==='Enter') solveEquation()" />
+          <input id="targetInput" style="width:110px;" value="v" placeholder="target (e.g. v)" onkeydown="if(event.key==='Enter') solveEquation()" />
+          <button class="green" onclick="solveEquation()">Solve with Monty</button>
+        </div>
+        <div id="solverResult"></div>
+      </div>
+    </div>
+
+    <!-- TAB 5: Level 1 Biological Audio Ear (Cochlea + Change-Gated HTM + Dual Audio/Text) -->
+    <div id="tabAudio" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Dual-Modality Ear: Spoken Audio + Text Lateral Voting (0 Transcription / 0 LLM)</span>
+        </h3>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Presets:</span>
+          <select id="audioPresetSelect" onchange="applyAudioPreset()" style="min-width:190px;"></select>
+          <button class="sm" onclick="setAudioSliders(0.70, 135, 1.0, '')">Slow 0.70x</button>
+          <button class="sm" onclick="setAudioSliders(1.35, 135, 1.0, '')">Fast 1.35x</button>
+          <button class="sm amber" onclick="setAudioSliders(1.10, 145, 1.03, '-2')">Noisy -2 dB</button>
+          <button class="sm" onclick="setAudioSliders(1.20, 260, 1.22, '')">High Voice</button>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label class="muted">Spoken Words (Synthesized 16 kHz Formant Audio)</label>
+            <input id="audSpoken" style="width:100%;margin-top:3px;" value="vortel ring" />
+          </div>
+          <div>
+            <label class="muted">Optional Text Clue (for Multisensory Lateral Voting)</label>
+            <input id="audTextClue" style="width:100%;margin-top:3px;" placeholder="Leave blank for Audio-Only, or add a partial text clue..." />
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:10px;gap:14px;">
+          <label class="muted">Speed: <b id="lblSpeed">1.00x</b><br><input id="audSpeed" type="range" min="0.65" max="1.45" step="0.05" value="1.00" oninput="document.getElementById('lblSpeed').textContent=Number(this.value).toFixed(2)+'x'" /></label>
+          <label class="muted">Pitch: <b id="lblPitch">135 Hz</b><br><input id="audPitch" type="range" min="95" max="280" step="5" value="135" oninput="document.getElementById('lblPitch').textContent=this.value+' Hz'" /></label>
+          <label class="muted">Vocal Tract: <b id="lblVt">1.00</b><br><input id="audVt" type="range" min="0.86" max="1.28" step="0.02" value="1.00" oninput="document.getElementById('lblVt').textContent=Number(this.value).toFixed(2)" /></label>
+          <label class="muted">Noise SNR:<br>
+            <select id="audNoise">
+              <option value="">Clean (No Noise)</option>
+              <option value="10">Moderate (10 dB)</option>
+              <option value="3">Noisy (3 dB)</option>
+              <option value="-2">Heavy Static (-2 dB)</option>
+            </select>
+          </label>
+          <label class="muted">Stepping:<br>
+            <select id="audPolicy">
+              <option value="change_gated">Change-Gated HTM</option>
+              <option value="fixed_clock">Fixed-Clock (70 ms)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row">
+          <button class="green" onclick="runAudioRecognize(null)">Listen &amp; Vote (Synthesized)</button>
+          <button id="btnMicRec" class="amber" onclick="toggleMicRecord()">Record Mic (2.0s)</button>
+          <audio id="audPlayer" controls style="height:32px;flex:1;min-width:180px;"></audio>
+        </div>
+
+        <div id="audioTracePlot" style="margin-top:12px;"></div>
+        <div id="audioVoteCards" style="margin-top:10px;"></div>
+
+        <details style="margin-top:12px;">
+          <summary class="muted" style="cursor:pointer;">+ Teach Monty a New Spoken + Written Concept (1-Shot)</summary>
+          <div class="grid-2" style="margin-top:8px;">
+            <input id="audTeachId" placeholder="concept_id (e.g. ember_valve)" />
+            <input id="audTeachSpoken" placeholder="spoken words (e.g. ember valve)" />
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <input id="audTeachDef" class="grow" placeholder="Short definition text bound to this spoken word..." />
+            <button class="green sm" onclick="teachAudioConcept()">Teach Spoken + Text</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>HTM School Time-Series Demo: Continuous Spoken Anomaly Detection</span>
+          <button class="primary sm" onclick="runHtmAudioDemo()">Stream Through HTM</button>
+        </h3>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label class="muted">1. Familiar Spoken Phrase (HTM trains 3 passes)</label>
+            <input id="htmFam" style="width:100%;margin-top:3px;" value="vortel ring keeps ice warm" />
+          </div>
+          <div>
+            <label class="muted">2. Test Spoken Phrase (Splice unexpected words!)</label>
+            <input id="htmTest" style="width:100%;margin-top:3px;" value="vortel ring sudden thunder" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:6px;">
+          <audio id="htmPlayer" controls style="height:30px;width:280px;"></audio>
+          <span id="htmSummary" class="muted">Click "Stream Through HTM" to watch real-time anomaly spike when the unexpected word arrives.</span>
+        </div>
+        <div id="htmAnomalyPlot"></div>
+      </div>
+    </div>
+
+    <!-- TAB 6: Autonomous Raw-Text Reading & Zero-LLM Multi-Hop Reasoning -->
+    <div id="tabRead" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Multi-Hop Causal Reasoning Inside Monty (0 LLM Chat Calls)</span>
+          <span class="muted" id="kgStatsBadge">Loading Vespera graph...</span>
+        </h3>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Try multi-hop presets:</span>
+          <button class="sm green" onclick="fillKgQuery('Feather-ribbed rooftop wind turbine spinning faster in winter gales', 'Amber-oil optical prism delivering daylight brightness underground')">4-Hop: Wind -> Underground Light</button>
+          <button class="sm" onclick="fillKgQuery('Hollow piezoelectric ceramic drill collar vibrating harder', 'Rotational cutting rate of the deep glacier coring bit')">3-Hop: Drill Collar -> Auger Speed</button>
+          <button class="sm" onclick="fillKgQuery('Greater ocean depth and external hydrostatic water pressure', 'Optical transmission strength across subsea trench link')">3-Hop: Ocean Depth -> Fiber Signal</button>
+          <button class="sm purple" onclick="fillKgQuery('kestrel_vane', '')">Spreading Activation (All Downstream!)</button>
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label class="muted">If this INCREASES (paraphrase or concept ID)</label>
+            <input id="kgStart" style="width:100%;margin-top:3px;" value="Feather-ribbed rooftop wind turbine spinning faster in winter gales" />
+          </div>
+          <div>
+            <label class="muted">What happens to this? (leave blank for ALL downstream effects!)</label>
+            <input id="kgTarget" style="width:100%;margin-top:3px;" value="Amber-oil optical prism delivering daylight brightness underground" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="green" onclick="runKgReason()">Trace Multi-Hop Proof (Monty LTM)</button>
+        </div>
+        <div id="kgReasonResult" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Autonomous Raw-Text Reader &amp; Contradiction Quarantine</span>
+          <div class="row">
+            <button class="sm" onclick="fillKgSampleNew()">Sample New Fact</button>
+            <button class="sm red" onclick="fillKgSampleRumor()">Sample Contradiction Rumor</button>
+          </div>
+        </h3>
+        <textarea id="kgReadText" rows="3" style="width:100%;" placeholder="Paste ANY raw English paragraph describing a cause-and-effect link. Monty extracts signed causal edges, merges onto existing concepts, and quarantines contradictions..."></textarea>
+        <div class="row" style="margin-top:8px;justify-content:space-between;">
+          <span class="muted">Online LTM consistency check: opposite polarity edges are quarantined, never silently overwritten.</span>
+          <button class="primary" onclick="runKgRead()">Read Paragraph Into Monty LTM</button>
+        </div>
+        <div id="kgReadResult" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3><span>Signed Causal LTM Graph &amp; Quarantined Contradictions</span></h3>
+        <div id="kgEdgesTable" style="max-height:260px;overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <!-- TAB 7: Bounded Autonomous Curious Explorer (Monty <-> LLM Loop) -->
+    <div id="tabExplore" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>Autonomous Curious Monty (Self-Directed Q&amp;A + Counterfactual Verification)</span>
+        </h3>
+        <div class="muted" style="margin-bottom:8px;">
+          Give Monty a topic and a strict turn budget. Monty autonomously identifies frontier gaps, asks follow-up causal questions, double-checks tentative edges with flipped counterfactuals before locking them into LTM, prunes off-topic rabbit holes, takes micro-NREM naps, and commits verified knowledge straight into your live brain!
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Topics:</span>
+          <button class="sm" onclick="document.getElementById('expTopic').value='turbocharged internal combustion engine'">Turbocharged Engine</button>
+          <button class="sm" onclick="document.getElementById('expTopic').value='brushless electric motor'">Brushless Electric Motor</button>
+          <button class="sm purple" onclick="document.getElementById('expTopic').value='brain motor control of vocal cords'">1. Vocal Cords</button>
+          <button class="sm purple" onclick="document.getElementById('expTopic').value='brain motor control of human hands'">2. Hands</button>
+          <button class="sm green" onclick="document.getElementById('expTopic').value='brain motor control of human feet'">3. Feet (L2 Transfer!)</button>
+        </div>
+        <div class="row">
+          <input id="expTopic" class="grow" value="turbocharged internal combustion engine" placeholder="Enter any scientific, technical, or mechanical topic..." />
+          <select id="expTurns" style="width:125px;">
+            <option value="6">6 turns (fast)</option>
+            <option value="10" selected>10 turns</option>
+            <option value="14">14 turns</option>
+            <option value="20">20 turns</option>
+          </select>
+          <button id="btnExplore" class="green" onclick="runCuriousExplore()">Let Monty Explore!</button>
+        </div>
+        <div id="exploreSummary" style="margin-top:10px;"></div>
+        <div id="exploreSchemas" style="margin-top:10px;"></div>
+        <div id="exploreChains" style="margin-top:10px;"></div>
+        <div id="exploreTranscript" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Multi-LLM Hive-Mind Parallel Fork &amp; Sparse Merge</span>
+          <span class="badge badge-fam" style="color:#d8b4fe;border:1px solid var(--purple);">SHARED SDR FRAME · DIFFERENT LLMs</span>
+        </h3>
+        <div class="muted" style="margin-bottom:10px;">
+          Fork your live 10k Sparse SDR brain into isolated parallel workers, pair each fork with a <b>different Tutor LLM</b> (all sharing <code>gemini-embedding-2</code> so SDR coordinates stay aligned), run dynamic curiosity in parallel, and <b>losslessly merge</b> them back into one baseline with cross-LLM consensus, conflict quarantine, and unified NREM+REM sleep!
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label class="muted">Fork 1 Topic · Model 1</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="hiveTopic1" class="grow" value="brain motor control of human hands" />
+              <select id="hiveModel1" style="width:165px;">
+                <option value="gemini-helium" selected>gemini-helium</option>
+                <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="muted">Fork 2 Topic · Model 2</label>
+            <div class="row" style="margin-top:4px;">
+              <input id="hiveTopic2" class="grow" value="brain motor control of human feet" />
+              <select id="hiveModel2" style="width:165px;">
+                <option value="gemini-3-flash-preview" selected>gemini-3-flash-preview</option>
+                <option value="gemini-helium">gemini-helium</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <span class="muted">Dynamic stopping active (4–8 turns/fork) · Tests baseline retention before &amp; after merge</span>
+          <button id="btnHiveMerge" class="purple" onclick="runHiveMindMerge()">Fork 2 Brains (2 LLMs) &amp; Merge!</button>
+        </div>
+        <div id="hiveResult" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Scheduled / Continuous Auto-Curiosity Forager (Budgeted)</span>
+          <span class="badge badge-fam" id="foragerBadge">IDLE</span>
+        </h3>
+        <div class="muted" style="margin-bottom:10px;">
+          Monty scans its own Long-Term Memory (<b>0 LLM</b> to pick topics!) for dangling causal endpoints or shallow 10k concepts near your focus theme, runs dynamic curiosity cycles alternating LLMs, consolidates via NREM+REM sleep, and auto-saves — strictly capped by your call &amp; cycle budget.
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label class="muted">Optional Focus Theme (leave blank to roam LTM)</label>
+            <input id="forageFocus" style="width:100%;margin-top:3px;" placeholder="e.g. energy conversion, human biology, web systems..." />
+          </div>
+          <div class="row" style="align-items:flex-end;">
+            <div>
+              <label class="muted">Max Cycles</label>
+              <input id="forageCycles" type="number" min="1" max="15" value="3" style="width:76px;display:block;margin-top:3px;" />
+            </div>
+            <div>
+              <label class="muted">Call Budget</label>
+              <input id="forageBudget" type="number" min="5" max="100" value="20" style="width:82px;display:block;margin-top:3px;" />
+            </div>
+            <div>
+              <label class="muted">Mode</label>
+              <select id="forageMode" style="display:block;margin-top:3px;">
+                <option value="balanced" selected>Balanced (Analogy + Frontier)</option>
+                <option value="analogy">Analogy-Seeking (REM Schemas)</option>
+                <option value="frontier">Frontier Depth Only</option>
+              </select>
+            </div>
+            <div>
+              <label class="muted">Cooldown (s)</label>
+              <input id="forageCooldown" type="number" min="0" max="60" value="3" style="width:72px;display:block;margin-top:3px;" />
+            </div>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="forageRotateModels" checked /> Rotate LLMs (<code>gemini-helium</code> ↔ <code>gemini-3-flash-preview</code>)
+          </label>
+          <div class="row">
+            <button id="btnForageStart" class="green" onclick="startAutoForager()">Start Auto-Curiosity Loop</button>
+            <button id="btnForageStop" class="red" onclick="stopAutoForager()">Stop</button>
+          </div>
+        </div>
+        <div id="foragerFeed" style="margin-top:10px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT: Sticky Live Cortical Column Monitor -->
+  <div class="monitor">
+    <div class="card">
+      <h3>
+        <span>Live Cortical Column Monitor</span>
+        <span class="muted" id="monMeta">STM active</span>
+      </h3>
+      <div class="metric-row">
+        <div class="metric">
+          <div class="label">Top Hypothesis</div>
+          <div class="val" id="mTop" style="font-size:13px;color:var(--green);">—</div>
+        </div>
+        <div class="metric">
+          <div class="label">#1 vs #2 Margin</div>
+          <div class="val" id="mMargin" style="color:var(--accent);">0.00</div>
+        </div>
+        <div class="metric">
+          <div class="label">Entropy</div>
+          <div class="val" id="mEntropy" style="color:var(--amber);">0.00</div>
+        </div>
+      </div>
+
+      <div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-bottom:6px;">
+        TOP-8 COMPETING HYPOTHESES (COMBINED EVIDENCE)
+      </div>
+      <div id="hypBars"><div class="muted">Send a clue on the left to watch Monty's columns vote.</div></div>
+    </div>
+
+    <div class="card">
+      <h3><span>Per-Column Lateral Votes (Top 4)</span></h3>
+      <div id="lmVotesTable" class="muted">Waiting for first observation...</div>
+    </div>
+
+    <div class="card">
+      <h3><span>Winning Concept LTM Card (Raw Stored Memory)</span></h3>
+      <div id="topCardBox" class="muted">No active winner yet.</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let STATE = null;
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 3500);
+}
+
+async function api(path, method='GET', body=null) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+function openTab(id, btn) {
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  btn.classList.add('active');
+  if (id === 'tabSleep') loadConcepts();
+  if (id === 'tabAudio') loadAudioPresets();
+  if (id === 'tabRead') loadKgState();
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderState(st) {
+  STATE = st;
+  document.getElementById('statConcepts').textContent = st.concepts_count;
+  document.getElementById('statNovel').textContent = st.novel_count;
+  document.getElementById('statLms').textContent = st.num_lms;
+  document.getElementById('statPlanes').textContent = st.sibling_planes;
+  document.getElementById('statLlmCalls').textContent = st.llm_chat_calls;
+  const pill = document.getElementById('statLlmPill');
+  pill.className = 'pill ' + (st.llm_chat_calls === 0 ? 'zero-llm' : 'llm-used');
+  document.getElementById('monMeta').textContent = `${st.backend} | d=${st.embedding_dim} | sub=${st.subspace_dim}`;
+
+  // Mode toggle
+  document.getElementById('btnRaw').className = st.raw_mode ? 'active-raw' : '';
+  document.getElementById('btnBroca').className = !st.raw_mode ? 'active-broca' : '';
+
+  // Brain switcher
+  const sel = document.getElementById('brainSelect');
+  sel.innerHTML = '';
+  const brains = st.available_brains || [];
+  if (st.brain_path && !brains.includes(st.brain_path)) brains.unshift(st.brain_path);
+  if (brains.length === 0) {
+    sel.innerHTML = '<option value="">In-memory fresh brain</option>';
+  } else {
+    brains.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p;
+      opt.textContent = p.replace(/^runs\//, '');
+      if (p === st.brain_path) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  // Domain dropdown
+  const famSel = document.getElementById('searchFamily');
+  const prevFam = famSel.value || 'all';
+  famSel.innerHTML = '<option value="all">All Domains (' + st.domains_count + ')</option>';
+  (st.domains || []).forEach(d => {
+    const o = document.createElement('option');
+    o.value = d; o.textContent = d;
+    if (d === prevFam) o.selected = true;
+    famSel.appendChild(o);
+  });
+
+  // Telemetry monitor
+  const tele = st.telemetry || {};
+  document.getElementById('mTop').textContent = tele.top_concept || '—';
+  document.getElementById('mMargin').textContent = (tele.margin ?? 0).toFixed(2);
+  document.getElementById('mEntropy').textContent = (tele.entropy ?? 0).toFixed(2);
+
+  // Socratic question
+  if ((st.clue_history || []).length > 0 && tele.top_concept) {
+    const rival = tele.second_concept ? ` (splitting ${tele.top_concept} vs. ${tele.second_concept})` : '';
+    document.getElementById('socraticText').innerHTML =
+      `<b>[${esc(tele.suggested_role)}]</b> ${esc(tele.suggested_question)}<span class="muted">${esc(rival)}</span>`;
+  } else {
+    document.getElementById('socraticText').textContent =
+      'Feed an opening clue to watch Monty pick its sharpest follow-up question.';
+  }
+
+  // Hypothesis bars
+  const hyps = tele.top_hypotheses || [];
+  const hypBox = document.getElementById('hypBars');
+  if (!hyps.length || (st.clue_history || []).length === 0) {
+    hypBox.innerHTML = '<div class="muted">Send a clue on the left to watch Monty\'s columns vote.</div>';
+  } else {
+    const maxEv = Math.max(...hyps.map(h => Math.abs(h.evidence)), 1.0);
+    const minEv = Math.min(...hyps.map(h => h.evidence), 0.0);
+    const span = Math.max(maxEv - minEv, 1.0);
+    hypBox.innerHTML = hyps.map((h, i) => {
+      const pct = Math.max(4, Math.min(100, ((h.evidence - minEv) / span) * 100));
+      const nov = h.is_novel ? '<span class="badge badge-novel">NOVEL</span>' : '';
+      return `
+        <div class="hyp-row">
+          <div class="hyp-head">
+            <div>
+              <span class="hyp-name" onclick="inspectFromAnywhere('${esc(h.concept_id)}')">${i+1}. ${esc(h.concept_id)}</span>
+              <span class="badge badge-fam">${esc(h.family)}</span>${nov}
+            </div>
+            <span style="font-family:var(--mono);color:${i===0?'var(--green)':'var(--muted)'};">${h.evidence >= 0 ? '+' : ''}${h.evidence.toFixed(2)}</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ${i===0?'top':''}" style="width:${pct.toFixed(1)}%"></div></div>
+        </div>`;
+    }).join('');
+  }
+
+  // Per-LM votes table
+  const lms = tele.per_lm_votes || [];
+  const lmBox = document.getElementById('lmVotesTable');
+  if (!lms.length || (st.clue_history || []).length === 0 || !hyps.length) {
+    lmBox.innerHTML = '<div class="muted">Waiting for first observation...</div>';
+  } else {
+    const top4 = hyps.slice(0, 4).map(h => h.concept_id);
+    let html = '<table><thead><tr><th>Column</th>' + top4.map(c => `<th>${esc(c.slice(0,14))}</th>`).join('') + '</tr></thead><tbody>';
+    lms.forEach(lm => {
+      html += `<tr><td><b>${esc(lm.lm_id)}</b></td>`;
+      top4.forEach(c => {
+        const sc = (lm.top_scores || {})[c] || {evidence: 0, vote: 0};
+        const col = sc.vote > 0.7 ? 'var(--green)' : (sc.vote > 0.2 ? 'var(--accent)' : 'var(--muted)');
+        html += `<td style="color:${col}">${sc.evidence.toFixed(2)} <span style="opacity:.6">(${sc.vote>=0?'+':''}${sc.vote.toFixed(1)})</span></td>`;
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    lmBox.innerHTML = html;
+  }
+
+  // Top concept raw LTM card
+  const cardBox = document.getElementById('topCardBox');
+  const tc = tele.top_card || {};
+  if (!tele.top_concept || (st.clue_history || []).length === 0) {
+    cardBox.innerHTML = '<div class="muted">No active winner yet.</div>';
+  } else {
+    const facts = tc.facts || {};
+    let html = `<div style="margin-bottom:6px;"><b style="font-family:var(--mono);color:var(--green);">${esc(tele.top_concept)}</b> `
+      + `<span class="badge badge-fam">${esc(tc.family || '?')}</span>`
+      + (tc.is_novel ? '<span class="badge badge-novel">TRUTH-SERUM NOVEL</span>' : '') + '</div>';
+    if (tc.equation) html += `<div style="font-family:var(--mono);font-size:12px;color:var(--amber);margin-bottom:6px;">${esc(tc.equation)}</div>`;
+    Object.entries(facts).forEach(([r, txt]) => {
+      html += `<div style="font-size:12px;margin-bottom:4px;"><span style="font-family:var(--mono);color:var(--accent);">${esc(r)}:</span> ${esc(txt)}</div>`;
+    });
+    cardBox.innerHTML = html;
+  }
+
+  // Clue feed
+  const feed = document.getElementById('clueFeed');
+  feed.innerHTML = (st.clue_history || []).slice().reverse().map(e => `
+    <div class="clue-item">
+      <div class="clue-meta">
+        Step ${e.step} | role=<b>${esc(e.role)}</b> | top=<b>${esc(e.top_concept)}</b> | margin=${e.margin >= 0 ? '+' : ''}${e.margin.toFixed(2)} | entropy=${e.entropy.toFixed(2)} | ${e.latency_ms} ms
+      </div>
+      <div style="font-size:13px;"><b>You:</b> ${esc(e.text)}</div>
+      <div class="clue-reply">${esc(e.reply)}</div>
+    </div>
+  `).join('');
+
+  // Dream links table
+  const dBody = document.getElementById('dreamTable');
+  const links = st.dream_links || [];
+  dBody.innerHTML = links.length ? links.map(d => `
+    <tr>
+      <td><span class="hyp-name" onclick="inspectFromAnywhere('${esc(d.concept_a)}')">${esc(d.concept_a)}</span> <span class="badge badge-fam">${esc(d.family_a)}</span></td>
+      <td><span class="hyp-name" onclick="inspectFromAnywhere('${esc(d.concept_b)}')">${esc(d.concept_b)}</span> <span class="badge badge-fam">${esc(d.family_b)}</span></td>
+      <td style="color:var(--purple);font-weight:700;">+${Number(d.structural_similarity).toFixed(3)}</td>
+    </tr>
+  `).join('') : '<tr><td colspan="3" class="muted">No cross-domain dream links computed yet. Click Run NREM Sleep.</td></tr>';
+}
+
+document.getElementById('brainSelect').addEventListener('change', async (e) => {
+  if (!e.target.value) return;
+  try {
+    showToast('Loading brain ' + e.target.value + '...');
+    const st = await api('/api/load-brain', 'POST', { path: e.target.value });
+    renderState(st);
+    showToast('Loaded ' + st.concepts_count + ' concepts!');
+  } catch (err) { showToast('Error: ' + err.message); }
+});
+
+async function setMode(raw) {
+  try {
+    const st = await api('/api/mode', 'POST', { raw_mode: raw });
+    renderState(st);
+    showToast(raw ? 'Switched to RAW MONTY (0 LLM chat calls)' : 'Switched to BROCA VOICE (stateless LLM verbalizer)');
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+function fillClue(role, text) {
+  document.getElementById('clueRole').value = role;
+  document.getElementById('clueInput').value = text;
+  document.getElementById('clueInput').focus();
+}
+
+function answerSocratic() {
+  if (!STATE || !STATE.telemetry) return;
+  document.getElementById('clueRole').value = STATE.telemetry.suggested_role || 'auto';
+  document.getElementById('clueInput').focus();
+}
+
+async function sendClue() {
+  const text = document.getElementById('clueInput').value.trim();
+  const role = document.getElementById('clueRole').value;
+  if (!text) return;
+  try {
+    const res = await api('/api/episode/clue', 'POST', { text, role });
+    document.getElementById('clueInput').value = '';
+    renderState(res.state);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function resetEpisode() {
+  try {
+    const st = await api('/api/episode/reset', 'POST', {});
+    renderState(st);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+function fillSampleNovel() {
+  document.getElementById('teachName').value = 'ember_valve';
+  document.getElementById('teachFamily').value = 'novel';
+  document.getElementById('teachDefine').value = 'A self-closing graphite damper mounted in wood-stove flues to prevent chimney fires.';
+  document.getElementById('teachParts').value = 'Weighted graphite butterfly disc, fusible tin-bismuth latch, and cast-iron flue collar.';
+  document.getElementById('teachCause').value = 'Triggers automatically when exhaust flue gas melts its fusible tin-bismuth latch at 320 degrees.';
+  document.getElementById('teachEffect').value = 'Chokes oxygen intake within two seconds to extinguish creosote flare-ups safely.';
+  document.getElementById('teachContext').value = 'Wood-burning residential stoves operating in cold northern climates where creosote accumulates.';
+  document.getElementById('teachContrast').value = 'Unlike a manual stove damper, it requires no human intervention and latches shut irreversibly until reset.';
+}
+
+async function teachConcept() {
+  const name = document.getElementById('teachName').value.trim();
+  const family = document.getElementById('teachFamily').value.trim() || 'novel';
+  const facts = {
+    identity: document.getElementById('teachDefine').value.trim(),
+    structure: document.getElementById('teachParts').value.trim(),
+    antecedent: document.getElementById('teachCause').value.trim(),
+    consequence: document.getElementById('teachEffect').value.trim(),
+    context: (document.getElementById('teachContext')?.value || '').trim(),
+    contrast: (document.getElementById('teachContrast')?.value || '').trim(),
+  };
+  try {
+    const res = await api('/api/teach', 'POST', { name, family, facts, is_novel: family === 'novel' });
+    renderState(res.state);
+    document.getElementById('pokeConcept').value = res.concept_id;
+    showToast(`Learned '${res.concept_id}' (${res.facts_learned} roles) in 1 shot!`);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+function fillPoke(cid, role, claim) {
+  document.getElementById('pokeConcept').value = cid;
+  document.getElementById('pokeRole').value = role;
+  document.getElementById('pokeClaim').value = claim;
+  pokeClaim();
+}
+
+async function pokeClaim() {
+  const concept_id = document.getElementById('pokeConcept').value.trim();
+  const role = document.getElementById('pokeRole').value;
+  const claim = document.getElementById('pokeClaim').value.trim();
+  if (!concept_id || !claim) return;
+  try {
+    const res = await api('/api/poke', 'POST', { concept_id, role, claim });
+    const box = document.getElementById('pokeResult');
+    box.innerHTML = `
+      <div class="verdict ${esc(res.verdict)}">
+        <div style="font-weight:700;font-family:var(--mono);font-size:14px;">
+          ${esc(res.verdict.replace(/_/g, ' '))} — ${esc(res.concept_id)} [${esc(res.role)}]
+        </div>
+        <div style="margin-top:4px;">${esc(res.explanation)}</div>
+        <div class="muted" style="margin-top:6px;font-family:var(--mono);">
+          score=${res.score >= 0 ? '+' : ''}${res.score} | pred_error=${res.prediction_error} | tactile_planes=${res.has_tactile_planes}
+          ${res.tactile_plane_margin !== null ? ' | signed_plane=' + res.tactile_plane_margin : ''}
+        </div>
+        ${res.stored_fact ? `<div style="margin-top:6px;font-size:12px;"><b>Monty's Stored Memory:</b> ${esc(res.stored_fact)}</div>` : ''}
+      </div>`;
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function teachCorrection() {
+  const concept_id = document.getElementById('pokeConcept').value.trim();
+  let role = document.getElementById('pokeRole').value;
+  if (role === 'auto') role = 'define';
+  const true_claim = document.getElementById('corrTrue').value.trim();
+  const false_claim = document.getElementById('corrFalse').value.trim();
+  if (!concept_id || !true_claim || !false_claim) return showToast('Fill concept, true claim, and false claim.');
+  try {
+    const res = await api('/api/correct', 'POST', { concept_id, role, true_claim, false_claim });
+    showToast(res.message);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function runSleep() {
+  try {
+    showToast('Running offline NREM consolidation (0 LLM calls)...');
+    const res = await api('/api/sleep', 'POST', {});
+    renderState(res.state);
+    document.getElementById('sleepStatus').innerHTML =
+      `<b style="color:var(--green);">NREM Complete in ${res.elapsed_ms} ms (0 LLM calls):</b> `
+      + `${res.roles_centered} roles centered, ${res.sibling_planes_built} inter-sibling planes built, ${res.dream_links_found} cross-domain dream links refreshed.`;
+    showToast('NREM sleep consolidation complete!');
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function promptSaveFork() {
+  const name = prompt('Enter name for forked brain snapshot (saved to runs/brains/<name>.pkl):', 'my_monty_fork');
+  if (!name) return;
+  try {
+    const res = await api('/api/save-fork', 'POST', { name });
+    renderState(res.state);
+    showToast('Saved brain fork to ' + res.saved_path);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function loadConcepts() {
+  const q = encodeURIComponent(document.getElementById('searchQ').value.trim());
+  const fam = encodeURIComponent(document.getElementById('searchFamily').value);
+  const nov = document.getElementById('searchNovel').checked ? 'true' : 'false';
+  try {
+    const res = await api(`/api/concepts?q=${q}&family=${fam}&novel_only=${nov}`);
+    const grid = document.getElementById('conceptGrid');
+    grid.innerHTML = res.concepts.map(c => `
+      <div class="concept-chip" onclick="inspectConcept('${esc(c.concept_id)}')">
+        <div class="title">${esc(c.concept_id)} ${c.is_novel ? '<span class="badge badge-novel">NOVEL</span>' : ''}</div>
+        <div><span class="badge badge-fam">${esc(c.family)}</span> <span class="muted">${c.roles.length} roles</span></div>
+        <div class="desc">${esc(c.define)}</div>
+      </div>
+    `).join('') || '<div class="muted">No matching concepts.</div>';
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function inspectFromAnywhere(cid) {
+  openTab('tabSleep', document.querySelectorAll('.tab-btn')[3]);
+  await inspectConcept(cid);
+}
+
+async function inspectConcept(cid) {
+  try {
+    const c = await api('/api/concept/' + encodeURIComponent(cid));
+    const box = document.getElementById('conceptInspector');
+    const factsHtml = Object.entries(c.facts || {}).map(([r, t]) =>
+      `<div style="margin-bottom:4px;font-size:12.5px;"><b style="font-family:var(--mono);color:var(--accent);">${esc(r)}:</b> ${esc(t)}</div>`
+    ).join('');
+    const nbrsHtml = (c.nearest_neighbors || []).map(n =>
+      `<span class="pill" style="cursor:pointer;" onclick="inspectConcept('${esc(n.concept_id)}')">${esc(n.concept_id)} <b>${n.similarity.toFixed(2)}</b></span>`
+    ).join(' ');
+    box.innerHTML = `
+      <div style="background:var(--panel-2);border:1px solid var(--accent);border-radius:10px;padding:12px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <div>
+            <b style="font-family:var(--mono);font-size:15px;color:var(--green);">${esc(c.concept_id)}</b>
+            <span class="badge badge-fam">${esc(c.family)}</span>
+            ${c.is_novel ? '<span class="badge badge-novel">TRUTH-SERUM NOVEL</span>' : ''}
+          </div>
+          <button class="sm amber" onclick="document.getElementById('pokeConcept').value='${esc(c.concept_id)}';openTab('tabTeach',document.querySelectorAll('.tab-btn')[2]);">Poke / Test This</button>
+        </div>
+        ${c.equation ? `<div style="font-family:var(--mono);color:var(--amber);margin-bottom:6px;">${esc(c.equation)}</div>` : ''}
+        ${factsHtml}
+        <div style="margin-top:8px;"><span class="muted">Nearest LTM neighbors: </span>${nbrsHtml || '—'}</div>
+      </div>`;
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+function fillEq(eq, target) {
+  document.getElementById('eqInput').value = eq;
+  document.getElementById('targetInput').value = target;
+  solveEquation();
+}
+
+async function solveEquation() {
+  const equation = document.getElementById('eqInput').value.trim();
+  const target = document.getElementById('targetInput').value.trim();
+  if (!equation) return;
+  try {
+    const res = await api('/api/solve', 'POST', { equation, target });
+    const box = document.getElementById('solverResult');
+    const badge = res.solved
+      ? `<span style="color:var(--green);font-weight:700;">EXACT SYMPY GOAL REACHED</span>`
+      : `<span style="color:var(--red);font-weight:700;">DID NOT REACH GOAL</span>`;
+    let html = `
+      <div class="verdict ${res.solved ? 'CONFIRMED' : 'TACTILE_WALL_REJECTED'}" style="margin-top:12px;">
+        <div>${badge} — <b>${esc(res.final_equation)}</b></div>
+        <div class="muted" style="font-family:var(--mono);margin-top:4px;">
+          steps=${res.steps_taken} | tactile_walls=${res.walls_hit} | expected=${esc(res.expected_solution)} | LLM chat calls=${res.llm_chat_calls}
+        </div>
+      </div>`;
+    res.steps.forEach(s => {
+      const topActions = s.action_scores.slice(0, 4).map(a =>
+        `<span class="pill" style="${a.action===s.action_chosen?'border-color:var(--green);color:var(--green);':''}">${esc(a.action)}: <b>${a.score.toFixed(1)}</b></span>`
+      ).join(' ');
+      html += `
+        <div class="step-card ${esc(s.contact)}">
+          <div class="row" style="justify-content:space-between;">
+            <span class="eq-big">Step ${s.step}: ${esc(s.equation_before)} &nbsp;→&nbsp; ${esc(s.equation_after)}</span>
+            <span class="badge" style="background:${s.contact==='wall'?'#881337':'#065f46'};color:#fff;">${esc(s.action_chosen)} (${esc(s.contact.toUpperCase())})</span>
+          </div>
+          <div class="muted" style="margin:6px 0;"><b>Sensory View:</b> ${esc(s.sensory_view)} <span style="font-family:var(--mono);">[${esc(s.canonical_eq)}]</span></div>
+          <div class="row">${topActions}</div>
+        </div>`;
+    });
+    box.innerHTML = html;
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+// Initial boot
+api('/api/state').then(renderState).catch(err => showToast('Init error: ' + err.message));
+
+// ---------------------------------------------------------------------------
+// Tab 5: Biological Cochlear Ear + Change-Gated HTM + Dual Audio/Text JS
+// ---------------------------------------------------------------------------
+let AUDIO_PRESETS = [];
+
+async function loadAudioPresets() {
+  if (AUDIO_PRESETS.length) return;
+  try {
+    const res = await api('/api/audio/presets');
+    AUDIO_PRESETS = res.concepts || [];
+    const sel = document.getElementById('audioPresetSelect');
+    sel.innerHTML = AUDIO_PRESETS.map((c, i) =>
+      `<option value="${i}">${esc(c.id)} ("${esc(c.spoken)}")</option>`
+    ).join('');
+  } catch (err) { showToast('Audio presets error: ' + err.message); }
+}
+
+function applyAudioPreset() {
+  const idx = Number(document.getElementById('audioPresetSelect').value || 0);
+  const c = AUDIO_PRESETS[idx];
+  if (!c) return;
+  document.getElementById('audSpoken').value = c.spoken;
+  document.getElementById('audTextClue').value = c.ambiguous_clue || '';
+}
+
+function setAudioSliders(speed, pitch, vt, snr) {
+  document.getElementById('audSpeed').value = speed;
+  document.getElementById('lblSpeed').textContent = Number(speed).toFixed(2) + 'x';
+  document.getElementById('audPitch').value = pitch;
+  document.getElementById('lblPitch').textContent = pitch + ' Hz';
+  document.getElementById('audVt').value = vt;
+  document.getElementById('lblVt').textContent = Number(vt).toFixed(2);
+  document.getElementById('audNoise').value = snr;
+}
+
+function renderTimeSeriesSvg(times, seriesA, seriesB, boundaries, labelA, labelB, colorA, colorB) {
+  const W = 720, H = 135, padL = 34, padR = 12, padT = 16, padB = 22;
+  const maxT = Math.max(times[times.length - 1] || 1.0, 0.1);
+  const sx = t => padL + (t / maxT) * (W - padL - padR);
+  const sy = v => H - padB - Math.max(0, Math.min(1, v)) * (H - padT - padB);
+  const pathOf = arr => arr.map((v, i) => `${i===0?'M':'L'}${sx(times[i]).toFixed(1)},${sy(v).toFixed(1)}`).join(' ');
+  const bLines = (boundaries || []).map(bt =>
+    `<line x1="${sx(bt).toFixed(1)}" y1="${padT}" x2="${sx(bt).toFixed(1)}" y2="${H-padB}" stroke="#a78bfa" stroke-dasharray="3,3" stroke-opacity="0.65" />`
+  ).join('');
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#0d1326;border:1px solid var(--border);border-radius:8px;">
+      ${bLines}
+      <path d="${pathOf(seriesA)}" fill="none" stroke="${colorA}" stroke-width="2" />
+      ${seriesB ? `<path d="${pathOf(seriesB)}" fill="none" stroke="${colorB}" stroke-width="1.8" stroke-opacity="0.9" />` : ''}
+      <text x="${padL}" y="12" fill="${colorA}" font-size="10" font-family="monospace">${esc(labelA)}</text>
+      ${seriesB ? `<text x="${padL+185}" y="12" fill="${colorB}" font-size="10" font-family="monospace">${esc(labelB)}</text>` : ''}
+      <text x="${W-padR}" y="12" text-anchor="end" fill="#a78bfa" font-size="10" font-family="monospace">| ${(boundaries||[]).length} stepped events (0..${maxT.toFixed(2)}s)</text>
+      <text x="${padL}" y="${H-6}" fill="#8ea0cc" font-size="10" font-family="monospace">0.0s</text>
+      <text x="${W-padR}" y="${H-6}" text-anchor="end" fill="#8ea0cc" font-size="10" font-family="monospace">${maxT.toFixed(2)}s</text>
+    </svg>`;
+}
+
+async function runAudioRecognize(wavBase64) {
+  const body = {
+    spoken_text: document.getElementById('audSpoken').value,
+    speed: Number(document.getElementById('audSpeed').value),
+    pitch_hz: Number(document.getElementById('audPitch').value),
+    vocal_tract_scale: Number(document.getElementById('audVt').value),
+    noise_snr_db: document.getElementById('audNoise').value === '' ? null : Number(document.getElementById('audNoise').value),
+    text_clue: document.getElementById('audTextClue').value,
+    policy: document.getElementById('audPolicy').value,
+    wav_base64: wavBase64,
+  };
+  try {
+    showToast('Streaming waveform through Cochlea -> HTM -> Audio/Text Columns...');
+    const res = await api('/api/audio/recognize', 'POST', body);
+    if (res.wav_base64) {
+      document.getElementById('audPlayer').src = 'data:audio/wav;base64,' + res.wav_base64;
+    }
+    const tr = res.trace;
+    document.getElementById('audioTracePlot').innerHTML =
+      `<div class="muted" style="margin-bottom:4px;font-family:var(--mono);">Policy: <b>${esc(res.policy)}</b> | Duration: <b>${tr.duration_sec}s</b> (${tr.total_frames} frames @ 100Hz) -> <b>${tr.raw_event_count} acoustic events</b> | 0 Transcription / 0 LLM Calls</div>` +
+      renderTimeSeriesSvg(tr.frame_times_sec, tr.frame_energy, tr.frame_spectral_flux, tr.event_boundary_times_sec, 'Cochlear Energy', 'Spectral Flux (Change)', '#38bdf8', '#fbbf24');
+
+    const cardHtml = (title, obj, accent) => {
+      if (!obj) return `<div class="step-card"><div class="muted">${esc(title)}</div><div class="muted" style="margin-top:6px;">(No text clue provided — pure Audio-Only mode)</div></div>`;
+      const rows = (obj.top5 || []).map((x, i) =>
+        `<div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:12px;color:${i===0?accent:'var(--muted)'};"><span>${i+1}. ${esc(x.concept_id)}</span><span>${x.score>=0?'+':''}${x.score.toFixed(2)}</span></div>`
+      ).join('');
+      return `<div class="step-card" style="border-color:${accent};"><div style="font-size:11px;font-family:var(--mono);color:${accent};margin-bottom:4px;">${esc(title)} (margin ${obj.margin>=0?'+':''}${obj.margin})</div><div style="font-weight:700;font-size:15px;margin-bottom:6px;">${esc(obj.top_concept)}</div>${rows}</div>`;
+    };
+    document.getElementById('audioVoteCards').innerHTML =
+      `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">` +
+      cardHtml('AUDIO COLUMN ONLY', res.audio_only, '#38bdf8') +
+      cardHtml('TEXT COLUMN ONLY', res.text_only, '#a78bfa') +
+      cardHtml('MULTISENSORY VOTE', res.multisensory, '#34d399') +
+      `</div>`;
+  } catch (err) { showToast('Audio error: ' + err.message); }
+}
+
+async function teachAudioConcept() {
+  const concept_id = document.getElementById('audTeachId').value.trim();
+  const spoken_text = document.getElementById('audTeachSpoken').value.trim();
+  const define = document.getElementById('audTeachDef').value.trim();
+  if (!concept_id) return showToast('Enter a concept_id to teach.');
+  try {
+    const res = await api('/api/audio/teach', 'POST', { concept_id, spoken_text, define });
+    AUDIO_PRESETS = res.concepts || [];
+    const sel = document.getElementById('audioPresetSelect');
+    sel.innerHTML = AUDIO_PRESETS.map((c, i) => `<option value="${i}">${esc(c.id)} ("${esc(c.spoken)}")</option>`).join('');
+    showToast(`Learned spoken + written '${res.concept_id}' (${res.total_audio_concepts} audio concepts)!`);
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+async function runHtmAudioDemo() {
+  const familiar_phrase = document.getElementById('htmFam').value;
+  const test_phrase = document.getElementById('htmTest').value;
+  try {
+    const res = await api('/api/audio/htm-demo', 'POST', { familiar_phrase, test_phrase });
+    document.getElementById('htmPlayer').src = 'data:audio/wav;base64,' + res.wav_base64;
+    document.getElementById('htmSummary').innerHTML =
+      `HTM Pass 1 Anomaly: <b>${res.pass1_anomaly.toFixed(2)}</b> -> Pass 3 (Learned): <b style="color:var(--green);">${res.pass3_anomaly.toFixed(2)}</b> | Test Splice Mean: <b style="color:var(--red);">${res.test_mean_anomaly.toFixed(2)}</b>`;
+    document.getElementById('htmAnomalyPlot').innerHTML = renderTimeSeriesSvg(
+      res.frame_times_sec, res.frame_htm_anomalies, null, res.event_boundary_times_sec,
+      'HTM Temporal Anomaly (0 = predicted, 1 = surprise)', '', '#fb7185', ''
+    );
+  } catch (err) { showToast('HTM demo error: ' + err.message); }
+}
+
+function encodePcmWavBase64(samples, sampleRate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const wStr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wStr(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); wStr(8, 'WAVE');
+  wStr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  wStr(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  let bin = '';
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+async function toggleMicRecord() {
+  const btn = document.getElementById('btnMicRec');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    proc.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(proc); proc.connect(ctx.destination);
+    btn.textContent = 'Recording 2.0s...';
+    btn.disabled = true;
+    setTimeout(async () => {
+      proc.disconnect(); src.disconnect();
+      stream.getTracks().forEach(t => t.stop());
+      const sr = ctx.sampleRate;
+      await ctx.close();
+      const total = chunks.reduce((a, b) => a + b.length, 0);
+      const merged = new Float32Array(total);
+      let off = 0;
+      chunks.forEach(c => { merged.set(c, off); off += c.length; });
+      const b64 = encodePcmWavBase64(merged, sr);
+      btn.textContent = 'Record Mic (2.0s)';
+      btn.disabled = false;
+      runAudioRecognize(b64);
+    }, 2000);
+  } catch (err) {
+    btn.textContent = 'Record Mic (2.0s)';
+    btn.disabled = false;
+    showToast('Mic unavailable (' + err.message + ') — use Synthesized speech or sliders!');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 6: Autonomous Raw-Text Reading & Signed Multi-Hop Graph Reasoning JS
+// ---------------------------------------------------------------------------
+let KG_STATE = null;
+
+async function loadKgState() {
+  try {
+    const st = await api('/api/kg/state');
+    renderKgState(st);
+  } catch (err) { showToast('KG load error: ' + err.message); }
+}
+
+function renderKgState(st) {
+  KG_STATE = st;
+  const nodes = st.nodes || [];
+  const edges = st.edges || [];
+  const quar = st.quarantined_contradictions || [];
+  document.getElementById('kgStatsBadge').textContent =
+    `${nodes.length} nodes | ${edges.length} signed edges | ${quar.length} quarantined rumors`;
+
+  let html = '<table><thead><tr><th>Source</th><th>Relation</th><th>Sign</th><th>Target</th><th>Doc</th></tr></thead><tbody>';
+  edges.forEach(e => {
+    const sCol = e.polarity > 0 ? 'var(--green)' : 'var(--red)';
+    const sTxt = e.polarity > 0 ? '+1 (↑)' : '-1 (↓)';
+    html += `<tr><td><b>${esc(e.source)}</b></td><td>${esc(e.relation)}</td><td style="color:${sCol};font-weight:700;">${sTxt}</td><td><b>${esc(e.target)}</b></td><td class="muted">${esc(e.doc_id)}</td></tr>`;
+  });
+  html += '</tbody></table>';
+  if (quar.length) {
+    html += '<div style="margin-top:10px;font-size:12px;color:var(--red);font-weight:700;">QUARANTINED CONTRADICTIONS (REJECTED FROM LTM):</div>';
+    quar.forEach(q => {
+      html += `<div class="muted" style="font-family:var(--mono);font-size:11.5px;margin-top:3px;">[BLOCKED ${esc(q.doc_id)}] ${esc(q.source)} -> ${esc(q.target)}: incoming ${q.incoming_polarity>0?'+1':'-1'} (${esc(q.incoming_relation)}) contradicted verified ${q.existing_polarity>0?'+1':'-1'} (${esc(q.existing_relation)})</div>`;
+    });
+  }
+  document.getElementById('kgEdgesTable').innerHTML = html;
+}
+
+function fillKgQuery(s, t) {
+  document.getElementById('kgStart').value = s;
+  document.getElementById('kgTarget').value = t;
+  runKgReason();
+}
+
+function fillKgSampleNew() {
+  document.getElementById('kgReadText').value =
+    'Brighter illumination from the marrow_lens accelerates growth of cavern_truffles, the prized subterranean fungus farmed beneath the vaults.';
+}
+
+function fillKgSampleRumor() {
+  document.getElementById('kgReadText').value =
+    (KG_STATE && KG_STATE.sample_rumor) ||
+    'An outdated memo mistakenly claimed that a stronger silt_pulse opens the intake baffles wider and raises kelp_salinity inside the lower cultivation tanks.';
+}
+
+async function runKgRead() {
+  const text = document.getElementById('kgReadText').value.trim();
+  if (!text) return;
+  try {
+    showToast('Reading paragraph autonomously into Monty LTM...');
+    const res = await api('/api/kg/read', 'POST', { text, doc_id: 'live_user_doc' });
+    renderKgState(res.graph);
+    const out = res.outcome;
+    const box = document.getElementById('kgReadResult');
+    if (out.contradictions_quarantined.length) {
+      const q = out.contradictions_quarantined[0];
+      box.innerHTML = `<div class="verdict TACTILE_WALL_REJECTED"><b>CONTRADICTION QUARANTINED!</b> Incoming claim (<code>${esc(q.source)} --[${q.incoming_polarity>0?'+1':'-1'} ${esc(q.incoming_relation)}]--> ${esc(q.target)}</code>) directly contradicted Monty's verified LTM edge (<code>${q.existing_polarity>0?'+1':'-1'} ${esc(q.existing_relation)}</code>). Memory protected!</div>`;
+    } else if (out.edges_committed.length) {
+      const lines = out.edges_committed.map(e => `<code>${esc(e.source)} --[${e.polarity>0?'+1':'-1'} ${esc(e.relation)}]--> ${esc(e.target)}</code>`).join('<br>');
+      box.innerHTML = `<div class="verdict CONFIRMED"><b>COMMITTED ${out.edges_committed.length} SIGNED EDGE(S) TO MONTY LTM:</b><div style="margin-top:4px;">${lines}</div></div>`;
+    } else if (out.edges_reinforced.length) {
+      box.innerHTML = `<div class="verdict CONFIRMED"><b>REINFORCED EXISTING LTM KNOWLEDGE:</b> Confirmed ${out.edges_reinforced.length} consistent edge(s).</div>`;
+    } else {
+      box.innerHTML = `<div class="verdict UNCERTAIN">No direct causal link extracted from that paragraph.</div>`;
+    }
+  } catch (err) { showToast('Read error: ' + err.message); }
+}
+
+async function runKgReason() {
+  const start_clue = document.getElementById('kgStart').value.trim();
+  const target_clue = document.getElementById('kgTarget').value.trim();
+  if (!start_clue) return;
+  try {
+    const use_broca = STATE ? !STATE.raw_mode : false;
+    const res = await api('/api/kg/reason', 'POST', { start_clue, target_clue, use_broca });
+    const box = document.getElementById('kgReasonResult');
+    if (res.mode === 'spreading_activation') {
+      const rows = (res.effects || []).map(ef => {
+        const col = ef.net_polarity > 0 ? 'var(--green)' : 'var(--red)';
+        return `<div class="step-card" style="border-color:${col};"><b>Hop ${ef.hops}: ${esc(ef.concept)}</b> → <span style="color:${col};font-weight:700;">${esc(ef.net_direction.toUpperCase())} (${ef.net_polarity>0?'+1':'-1'})</span><div class="muted" style="font-family:var(--mono);margin-top:3px;">Path: ${esc(ef.path.join(' -> '))}</div></div>`;
+      }).join('');
+      box.innerHTML = `<div class="verdict CONFIRMED"><b>SPREADING ACTIVATION FROM <code>${esc(res.start_concept)}</code> (↑)</b> — 0 LLM Chat Calls</div>${rows || '<div class="muted">No downstream links found.</div>'}`;
+      return;
+    }
+
+    const p = res.proof;
+    if (!p.found) {
+      box.innerHTML = `<div class="verdict UNCERTAIN">No directed causal path found from <code>${esc(p.start_concept)}</code> to <code>${esc(p.target_concept)}</code>.</div>`;
+      return;
+    }
+    const dirCol = p.net_polarity > 0 ? 'var(--green)' : 'var(--red)';
+    const signCalc = p.edge_chain.map(e => (e.polarity > 0 ? '(+1)' : '(-1)')).join(' × ') + ' = ' + (p.net_polarity > 0 ? '+1' : '-1');
+    const hopsHtml = p.edge_chain.map(e => `
+      <div class="step-card">
+        <div class="row" style="justify-content:space-between;">
+          <span><b>Hop ${e.hop}:</b> <code>${esc(e.source)}</code> —[${esc(e.relation)}, <b style="color:${e.polarity>0?'var(--green)':'var(--red)'};">${e.polarity>0?'+1':'-1'}</b>]→ <code>${esc(e.target)}</code></span>
+          <span class="badge badge-fam">${esc(e.doc_id)}</span>
+        </div>
+        <div class="muted" style="margin-top:4px;">${esc(e.evidence_text)}</div>
+      </div>`).join('');
+    const brocaHtml = res.broca_explanation
+      ? `<div class="clue-reply" style="margin-top:8px;"><b>Broca Verbalization:</b> ${esc(res.broca_explanation)}</div>`
+      : '';
+    box.innerHTML = `
+      <div class="verdict CONFIRMED">
+        <div style="font-size:15px;"><b>${esc(p.start_concept)} (↑) ⇒ ${esc(p.target_concept)} <span style="color:${dirCol};">${esc(p.net_direction.toUpperCase())}</span></b> (${p.hops} hops)</div>
+        <div class="muted" style="font-family:var(--mono);margin-top:4px;">Sign Algebra: ${esc(signCalc)} | Grounding Margins: start=${p.start_grounding_margin}, target=${p.target_grounding_margin} | LLM Chat Calls: ${res.llm_chat_calls}</div>
+        ${brocaHtml}
+      </div>${hopsHtml}`;
+  } catch (err) { showToast('Reason error: ' + err.message); }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Natural Chat JS (Executive Router + Glass-Box Brain Trace)
+// ---------------------------------------------------------------------------
+function renderChatHistory(history) {
+  const box = document.getElementById('chatMessages');
+  if (!history || !history.length) {
+    box.innerHTML = '<div class="muted" style="padding:10px;">Conversation reset (Long-Term Memory preserved!). Ask, teach, challenge, or solve anything.</div>';
+    return;
+  }
+  const organColor = {
+    ltm_lookup: '#38bdf8',
+    socratic_clarify: '#fbbf24',
+    one_shot_teach: '#34d399',
+    contradiction_blocked: '#fb7185',
+    multihop_reason: '#a78bfa',
+    tactile_check: '#fbbf24',
+    sympy_solver: '#34d399',
+    auto_curiosity_learn: '#34d399',
+    honest_unknown: '#94a3b8',
+    sleep_consolidate: '#a78bfa',
+  };
+  const driveCol = {
+    schema_slot_fill: '#c084fc',
+    frontier_gap: '#38bdf8',
+    causal_probe: '#a78bfa',
+    context_probe: '#2dd4bf',
+    verify_counterfactual: '#34d399',
+    sibling_disambiguate: '#fbbf24',
+  };
+  box.innerHTML = history.map(h => {
+    const col = organColor[h.organ] || '#38bdf8';
+    const modeTag = h.raw_mode && h.llm_chat_calls_this_turn === 0 ? 'RAW MONTY (0 LLM)' : `${h.raw_mode ? 'RAW+EXPLORE' : 'BROCA'} (${h.llm_chat_calls_this_turn} LLM)`;
+    let extraLearnHtml = '';
+    if (h.organ === 'auto_curiosity_learn' && h.brain_trace && Array.isArray(h.brain_trace.turns)) {
+      const hyp = h.brain_trace.pre_llm_hypothesis;
+      let hypHtml = '';
+      if (h.brain_trace.schema_transfer_used && hyp) {
+        const slotsHtml = (hyp.predicted_slots || []).map(s =>
+          s.status === 'invariant'
+            ? `<span class="badge" style="border:1px solid var(--green);color:var(--green);margin-left:0;">INVARIANT: ${esc(s.value)}</span>`
+            : `<span class="badge" style="border:1px solid var(--purple);color:var(--purple);margin-left:0;">SLOT: ?[${esc(s.slot_type)}]</span>`
+        ).join(' → ');
+        const srcs = (hyp.source_instances || []).map(arr => arr.join(' → ')).join(' | ');
+        hypHtml = `
+          <div style="margin:6px 0;padding:8px 10px;background:rgba(167,139,250,0.10);border:1px solid rgba(167,139,250,0.45);border-radius:8px;font-size:11.5px;">
+            <div style="font-family:var(--mono);color:#d8b4fe;font-weight:700;">
+              LEVEL-2 SCHEMA TRANSFER · 0-LLM PRE-QUERY HYPOTHESIS (Saved ~${h.brain_trace.turns_saved_estimate || 0} turns!)
+            </div>
+            <div style="margin-top:4px;font-family:var(--mono);color:#e6ecff;">${esc(hyp.template)}</div>
+            <div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">${slotsHtml}</div>
+            <div class="muted" style="margin-top:4px;font-size:11px;">Generalized from prior pathways: ${esc(srcs)}</div>
+          </div>`;
+      }
+      const schList = h.brain_trace.schemas_mined_after || [];
+      const schHtml = schList.length ? (
+        '<div style="margin:6px 0;font-size:11.5px;font-family:var(--mono);color:#d8b4fe;"><b>Level-2 Schemas Now Induced in Monty (REM):</b><br>' +
+        schList.slice(0, 4).map(sc => `• ${esc(sc.name)} (support=${sc.support}): <code>${esc(sc.template)}</code>`).join('<br>') +
+        '</div>'
+      ) : '';
+      const chains = h.brain_trace.discovered_multihop_chains || [];
+      const chainsHtml = chains.length ? (
+        '<div style="margin:6px 0;font-size:11.5px;font-family:var(--mono);color:var(--purple);"><b>Self-Taught Multi-Hop Chains (0 LLM at query time):</b><br>' +
+        chains.slice(0, 5).map(ch => `• ${ch.hops}-hop: ${esc(ch.path.join(' -> '))} ⇒ <b>${esc(ch.net_direction.toUpperCase())}</b>`).join('<br>') +
+        '</div>'
+      ) : '';
+      const qas = h.brain_trace.turns.map(tr => {
+        const dc = driveCol[tr.drive] || '#38bdf8';
+        return `
+          <div style="border-left:2px solid ${dc};padding:5px 8px;margin-top:6px;background:#0b1020;border-radius:0 6px 6px 0;font-size:11.5px;">
+            <div style="font-family:var(--mono);font-size:10.5px;color:${dc};"><b>Step ${tr.turn} [${esc(tr.drive.toUpperCase())}]</b> · ${esc(tr.concept_id)}</div>
+            <div style="color:#bae6fd;margin-top:2px;"><b>Monty asked:</b> ${esc(tr.question)}</div>
+            <div style="margin-top:2px;color:#e6ecff;"><b>LLM replied:</b> ${esc(tr.llm_answer)}</div>
+            <div style="margin-top:2px;font-family:var(--mono);color:var(--green);">→ ${esc(tr.action_taken)}</div>
+          </div>`;
+      }).join('');
+      extraLearnHtml = `
+        ${hypHtml}
+        <details open style="margin-top:8px;">
+          <summary style="cursor:pointer;font-size:11.5px;font-family:var(--mono);color:var(--green);font-weight:700;">
+            Autonomous Learning Q&amp;A Transcript (${h.brain_trace.turns.length} step${h.brain_trace.turns.length===1?'':'s'})
+          </summary>
+          ${schHtml}
+          ${chainsHtml}
+          ${qas}
+        </details>`;
+    }
+    return `
+      <div style="margin-bottom:12px;">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:5px;">
+          <div style="background:#1e3a8a;color:#eff6ff;padding:8px 12px;border-radius:12px 12px 2px 12px;max-width:82%;font-size:13px;">
+            ${esc(h.user_text)}
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-start;">
+          <div style="background:var(--panel-2);border:1px solid var(--border);border-left:3px solid ${col};padding:9px 12px;border-radius:2px 12px 12px 12px;max-width:94%;font-size:13px;">
+            <div style="font-size:10.5px;font-family:var(--mono);margin-bottom:5px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <span class="badge" style="background:rgba(255,255,255,0.06);border:1px solid ${col};color:${col};margin-left:0;">${esc(h.organ.replace(/_/g, ' ').toUpperCase())}</span>
+              <span class="muted">${esc(h.confidence_note)}</span>
+              <span class="muted">· ${esc(modeTag)}</span>
+            </div>
+            <div>${esc(h.reply)}</div>
+            ${extraLearnHtml}
+            <details style="margin-top:6px;">
+              <summary class="muted" style="cursor:pointer;font-size:11px;font-family:var(--mono);">Inspect Raw JSON Trace</summary>
+              <pre style="margin:6px 0 0;padding:8px;background:#0b1020;border-radius:6px;font-size:11px;overflow-x:auto;color:#bae6fd;">${esc(JSON.stringify(h.brain_trace, null, 2))}</pre>
+            </details>
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function sendChatPreset(txt) {
+  document.getElementById('chatInput').value = txt;
+  sendUnifiedChat();
+}
+
+let CHAT_IN_FLIGHT = false;
+let CHAT_HISTORY = [];
+
+async function sendUnifiedChat() {
+  if (CHAT_IN_FLIGHT) return;
+  const inp = document.getElementById('chatInput');
+  const btn = document.getElementById('btnChatSend');
+  const box = document.getElementById('chatMessages');
+  const message = inp.value.trim();
+  if (!message) return;
+
+  CHAT_IN_FLIGHT = true;
+  inp.value = '';
+  btn.disabled = true;
+  btn.textContent = 'Thinking...';
+
+  const autoLearn = document.getElementById('chkAutoLearn')?.checked ?? true;
+  // Immediately render optimistic user bubble + live Monty thinking indicator!
+  const pendingHtml = `
+    <div id="pendingTurn" style="margin-bottom:12px;">
+      <div style="display:flex;justify-content:flex-end;margin-bottom:5px;">
+        <div style="background:#1e3a8a;color:#eff6ff;padding:8px 12px;border-radius:12px 12px 2px 12px;max-width:82%;font-size:13px;">
+          ${esc(message)}
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-start;">
+        <div style="background:var(--panel-2);border:1px dashed var(--accent);padding:9px 12px;border-radius:2px 12px 12px 12px;font-size:12.5px;color:var(--accent);font-family:var(--mono);">
+          ${autoLearn ? 'Monty checking LTM (if unknown, running 10-step curious learning loop ~25-40s)...' : (STATE && !STATE.raw_mode ? 'Monty cortical voting -> Broca verbalizing...' : 'Monty cortical columns voting (0 LLM calls)...')}
+        </div>
+      </div>
+    </div>`;
+  if (!CHAT_HISTORY.length) box.innerHTML = '';
+  box.insertAdjacentHTML('beforeend', pendingHtml);
+  box.scrollTop = box.scrollHeight;
+
+  try {
+    const res = await api('/api/chat', 'POST', { message, auto_learn: autoLearn, auto_learn_turns: 10 });
+    CHAT_HISTORY = res.history || [];
+    renderChatHistory(CHAT_HISTORY);
+    renderState(res.state);
+  } catch (err) {
+    const pend = document.getElementById('pendingTurn');
+    if (pend) pend.remove();
+    showToast('Chat error: ' + err.message);
+  } finally {
+    CHAT_IN_FLIGHT = false;
+    btn.disabled = false;
+    btn.textContent = 'Send';
+    inp.focus();
+  }
+}
+
+async function resetUnifiedChat() {
+  if (CHAT_IN_FLIGHT) return showToast('Wait for Monty to finish the current turn first.');
+  try {
+    const res = await api('/api/chat/reset', 'POST', {});
+    CHAT_HISTORY = [];
+    renderChatHistory(res.history);
+    renderState(res.state);
+    showToast('Started fresh chat conversation (all Long-Term Memory kept).');
+  } catch (err) { showToast('Error: ' + err.message); }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 7: Bounded Autonomous Curious Explorer JS
+// ---------------------------------------------------------------------------
+async function runCuriousExplore() {
+  const topic = document.getElementById('expTopic').value.trim();
+  const max_turns = Number(document.getElementById('expTurns').value || 10);
+  if (!topic) return showToast('Enter a goal topic first.');
+  const btn = document.getElementById('btnExplore');
+  btn.disabled = true;
+  btn.textContent = 'Monty Exploring...';
+  document.getElementById('exploreSummary').innerHTML =
+    `<div class="verdict UNCERTAIN">Monty is autonomously checking Level-2 schemas and running up to ${max_turns} curious &amp; verification questions about <b>${esc(topic)}</b>...</div>`;
+  document.getElementById('exploreSchemas').innerHTML = '';
+  document.getElementById('exploreChains').innerHTML = '';
+  document.getElementById('exploreTranscript').innerHTML = '';
+
+  try {
+    const res = await api('/api/explore', 'POST', { topic, max_turns });
+    renderState(res.state);
+    const rep = res.report;
+    const xferBadge = rep.schema_transfer_used
+      ? `<span class="badge" style="border:1px solid var(--purple);color:#d8b4fe;">LEVEL-2 SCHEMA TRANSFER (Saved ~${rep.turns_saved_estimate} turns!)</span>`
+      : '';
+    document.getElementById('exploreSummary').innerHTML = `
+      <div class="verdict CONFIRMED">
+        <b>Exploration Complete (${rep.turns_executed} turns on "${esc(rep.goal_topic)}")</b> ${xferBadge}
+        <div class="muted" style="font-family:var(--mono);margin-top:4px;">
+          New Concepts Learned: <b>${rep.new_concepts_learned.length}</b> |
+          Verified Signed Edges: <b>${rep.verified_edges_added}</b> |
+          Self-Contradictions Caught: <b>${rep.self_contradictions_caught}</b> |
+          Rabbit Holes Pruned: <b>${rep.rabbit_holes_pruned}</b> |
+          Level-2 Schemas: <b>${(rep.schemas_mined_after || []).length}</b>
+        </div>
+        <div style="margin-top:6px;font-size:12px;">All verified concepts, causal links &amp; induced Level-2 schemas are now live in <b>Chat with Monty</b> and <b>6. Read &amp; Multi-Hop</b>!</div>
+      </div>`;
+
+    let schBoxHtml = '';
+    if (rep.schema_transfer_used && rep.pre_llm_hypothesis) {
+      const hyp = rep.pre_llm_hypothesis;
+      schBoxHtml += `
+        <div class="step-card" style="border-left:3px solid #c084fc;background:rgba(167,139,250,0.09);">
+          <div style="font-size:11.5px;font-family:var(--mono);color:#d8b4fe;font-weight:700;">0-LLM PRE-QUERY HYPOTHESIS (BEFORE ASKING LLM):</div>
+          <div style="margin-top:4px;font-family:var(--mono);font-size:12px;">${esc(hyp.template)}</div>
+          <div class="muted" style="margin-top:4px;font-size:11.5px;">Prior instances: ${esc((hyp.source_instances || []).map(a => a.join(' -> ')).join(' | '))}</div>
+        </div>`;
+    }
+    const schemasAfter = rep.schemas_mined_after || [];
+    if (schemasAfter.length) {
+      schBoxHtml += '<div style="font-size:12px;font-weight:700;color:#d8b4fe;margin:6px 0 4px;">INDUCED LEVEL-2 SCHEMAS (0-LLM REM SLEEP ABSTRACTION):</div>' +
+        schemasAfter.slice(0, 5).map(sc => `
+          <div class="step-card" style="border-left:3px solid var(--purple);">
+            <b>${esc(sc.name)}</b> <span class="badge badge-fam">support=${sc.support}</span>
+            <div style="font-family:var(--mono);font-size:11.5px;margin-top:3px;color:#e6ecff;">${esc(sc.template)}</div>
+          </div>`).join('');
+    }
+    document.getElementById('exploreSchemas').innerHTML = schBoxHtml;
+
+    const chains = rep.discovered_multihop_chains || [];
+    if (chains.length) {
+      document.getElementById('exploreChains').innerHTML =
+        '<div style="font-size:12px;font-weight:700;color:var(--purple);margin-bottom:4px;">SELF-TAUGHT MULTI-HOP CAUSAL CHAINS (0 LLM AT QUERY TIME):</div>' +
+        chains.slice(0, 6).map(ch => `
+          <div class="step-card">
+            <b>${ch.hops}-Hop:</b> <code>${esc(ch.path.join(' -> '))}</code>
+            &nbsp;⇒&nbsp; <b style="color:${ch.net_polarity>0?'var(--green)':'var(--red)'};">${esc(ch.net_direction.toUpperCase())} (${ch.net_polarity>0?'+1':'-1'})</b>
+          </div>`).join('');
+    }
+
+    const driveColor = {
+      schema_slot_fill: '#c084fc',
+      frontier_gap: '#38bdf8',
+      causal_probe: '#a78bfa',
+      verify_counterfactual: '#34d399',
+      sibling_disambiguate: '#fbbf24',
+    };
+    document.getElementById('exploreTranscript').innerHTML =
+      '<div style="font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px;">AUTONOMOUS Q&amp;A TRANSCRIPT:</div>' +
+      (rep.turns || []).map(tr => {
+        const col = driveColor[tr.drive] || '#38bdf8';
+        return `
+          <div class="step-card" style="border-left:3px solid ${col};">
+            <div style="font-size:11px;font-family:var(--mono);margin-bottom:4px;">
+              <b>Turn ${tr.turn}</b> <span class="badge" style="border:1px solid ${col};color:${col};">${esc(tr.drive.toUpperCase())}</span>
+              concept=<b>${esc(tr.concept_id)}</b> | surprise=${tr.prediction_error}
+            </div>
+            <div style="font-size:12.5px;color:#bae6fd;"><b>Monty asks:</b> ${esc(tr.question)}</div>
+            <div style="font-size:12.5px;margin-top:4px;"><b>LLM replies:</b> ${esc(tr.llm_answer)}</div>
+            <div class="muted" style="font-family:var(--mono);margin-top:5px;color:var(--green);">→ ${esc(tr.action_taken)}</div>
+          </div>`;
+      }).join('');
+  } catch (err) {
+    document.getElementById('exploreSummary').innerHTML = `<div class="verdict TACTILE_WALL_REJECTED">Explore error: ${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Let Monty Explore!';
+  }
+}
+
+async function runHiveMindMerge() {
+  const t1 = document.getElementById('hiveTopic1').value.trim();
+  const m1 = document.getElementById('hiveModel1').value;
+  const t2 = document.getElementById('hiveTopic2').value.trim();
+  const m2 = document.getElementById('hiveModel2').value;
+  const forks = [];
+  if (t1) forks.push({ fork_id: 'fork_1', topic: t1, chat_model: m1, max_turns: 8, dynamic_stop: true });
+  if (t2) forks.push({ fork_id: 'fork_2', topic: t2, chat_model: m2, max_turns: 8, dynamic_stop: true });
+  if (!forks.length) return showToast('Enter at least one fork topic.');
+
+  const btn = document.getElementById('btnHiveMerge');
+  btn.disabled = true;
+  btn.textContent = 'Forking & Merging...';
+  document.getElementById('hiveResult').innerHTML =
+    `<div class="verdict UNCERTAIN">Running ${forks.length} parallel Sparse SDR forks against <b>${esc(forks.map(f=>f.chat_model).join(' + '))}</b>, then merging + running unified NREM/REM sleep...</div>`;
+
+  try {
+    const res = await api('/api/hive/merge', 'POST', { forks, max_turns: 8, dynamic_stop: true });
+    renderState(res.state);
+    const r = res.report;
+    const forkCards = (r.forks || []).map(f => `
+      <div class="step-card" style="border-left:3px solid var(--purple);">
+        <b>${esc(f.fork_id)}</b> · <code>${esc(f.tutor_model)}</code> · <b>${esc(f.topic)}</b>
+        <div class="muted" style="font-family:var(--mono);margin-top:3px;">
+          Turns: ${f.turns_executed}/${f.max_turns} (${esc(f.stop_reason)}) | +${f.new_concepts.length} concepts | +${f.verified_edges_added} verified edges | ${f.elapsed_seconds}s
+        </div>
+      </div>`).join('');
+    const schCards = (r.schemas_after_merge || []).slice(0, 4).map(sc =>
+      `<div style="font-family:var(--mono);font-size:11.5px;color:#d8b4fe;margin-top:3px;">• [${esc(sc.abstraction_level)}] ${esc(sc.name)} (sup=${sc.support}): ${esc(sc.template)}</div>`
+    ).join('');
+    document.getElementById('hiveResult').innerHTML = `
+      <div class="verdict CONFIRMED">
+        <b>Hive-Mind Merge Complete (${r.num_forks} forks in ${r.total_elapsed_seconds}s · NREM ${r.nrem_seconds}s)</b>
+        <div class="muted" style="font-family:var(--mono);margin-top:4px;">
+          Concepts: ${r.concepts_before} → <b>${r.concepts_after}</b> (+${r.new_concepts_total}) |
+          Early Baseline Retention: <b>${(r.baseline_retention_before*100).toFixed(0)}% → ${(r.baseline_retention_after*100).toFixed(0)}%</b> |
+          Cross-LLM Consensus Edges: <b>${r.cross_model_consensus.length}</b> |
+          Cross-LLM Conflicts Quarantined: <b>${r.cross_model_conflicts.length}</b>
+        </div>
+        ${schCards ? '<div style="margin-top:6px;"><b>Cross-Fork Level-2 Schemas Discovered After Merge (0 LLM):</b>' + schCards + '</div>' : ''}
+      </div>
+      ${forkCards}`;
+  } catch (err) {
+    document.getElementById('hiveResult').innerHTML = `<div class="verdict TACTILE_WALL_REJECTED">Hive Merge error: ${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Fork 2 Brains (2 LLMs) & Merge!';
+  }
+}
+
+let FORAGER_TIMER = null;
+
+function renderForagerStatus(f) {
+  const badge = document.getElementById('foragerBadge');
+  const feed = document.getElementById('foragerFeed');
+  if (!badge || !feed) return;
+  badge.textContent = f.running ? `RUNNING · ${f.llm_calls_used}/${f.max_total_llm_calls} CALLS` : `IDLE · ${f.cycles_completed || 0} CYCLES`;
+  badge.style.color = f.running ? 'var(--green)' : 'var(--muted)';
+
+  const rows = (f.cycles || []).slice().reverse().map(c => `
+    <div class="step-card" style="border-left:3px solid var(--green);">
+      <div style="font-size:11px;font-family:var(--mono);">
+        <b>Cycle ${c.cycle}</b> · <span class="badge badge-fam">${esc(c.gap_source)}</span>
+        <code>${esc(c.tutor_model)}</code> · ${c.turns_executed} turns (${esc(c.stop_reason)}) · ${c.elapsed_seconds}s
+      </div>
+      <div style="font-size:12.5px;margin-top:3px;"><b>Monty chose:</b> ${esc(c.chosen_topic)} — <span class="muted">${esc(c.reason)}</span></div>
+      ${c.context_hint ? `<div class="muted" style="font-size:11px;margin-top:2px;"><b>Sense grounding:</b> ${esc(c.context_hint)}</div>` : ''}
+      <div class="muted" style="font-family:var(--mono);margin-top:3px;color:var(--green);">
+        +${c.new_concepts_count} concepts | +${c.verified_edges_added} verified edges | contra=${c.self_contradictions_caught} | schemas=${c.schemas_total_after}
+      </div>
+    </div>`).join('');
+
+  feed.innerHTML = `
+    <div class="verdict ${f.running ? 'UNCERTAIN' : 'CONFIRMED'}" style="margin-bottom:6px;">
+      <b>${esc(f.last_message || 'Idle')}</b>
+      <span class="muted" style="font-family:var(--mono);margin-left:8px;">Budget: ${f.llm_calls_used || 0}/${f.max_total_llm_calls || 0} LLM calls · Cycles: ${f.cycles_completed || 0}/${f.max_cycles || 0}</span>
+    </div>
+    ${rows}`;
+}
+
+async function pollForagerStatus() {
+  try {
+    const res = await api('/api/forager/status', 'GET');
+    renderForagerStatus(res.forager);
+    renderState(res.state);
+    if (!res.forager.running && FORAGER_TIMER) {
+      clearInterval(FORAGER_TIMER);
+      FORAGER_TIMER = null;
+    }
+  } catch (err) { /* ignore transient poll error */ }
+}
+
+async function startAutoForager() {
+  const focus_topic = (document.getElementById('forageFocus')?.value || '').trim();
+  const max_cycles = Number(document.getElementById('forageCycles')?.value || 3);
+  const max_total_llm_calls = Number(document.getElementById('forageBudget')?.value || 20);
+  const cooldown_seconds = Number(document.getElementById('forageCooldown')?.value || 3);
+  const forage_mode = document.getElementById('forageMode')?.value || 'balanced';
+  const rotate = document.getElementById('forageRotateModels')?.checked ?? true;
+  const tutor_models = rotate ? ['gemini-helium', 'gemini-3-flash-preview'] : ['gemini-helium'];
+  try {
+    const res = await api('/api/forager/start', 'POST', {
+      focus_topic, max_cycles, max_total_llm_calls, cooldown_seconds, forage_mode, max_turns_per_cycle: 6, tutor_models,
+    });
+    renderForagerStatus(res.forager);
+    if (FORAGER_TIMER) clearInterval(FORAGER_TIMER);
+    FORAGER_TIMER = setInterval(pollForagerStatus, 2500);
+    showToast('Started budgeted Continuous Auto-Curiosity Forager!');
+  } catch (err) { showToast('Forager start error: ' + err.message); }
+}
+
+async function stopAutoForager() {
+  try {
+    const res = await api('/api/forager/stop', 'POST', {});
+    renderForagerStatus(res.forager);
+    showToast('Stop signal sent to Auto-Curiosity Forager.');
+  } catch (err) { showToast('Forager stop error: ' + err.message); }
+}
+</script>
+</body>
+</html>
