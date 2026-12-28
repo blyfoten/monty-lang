@@ -378,7 +378,7 @@ def _is_physics_tactile_check(
     # If the utterance explicitly names a known KG causal node (e.g. cinder_spring, zorblax_coil),
     # do NOT yield to the generic physics keyword ("spring", "coil").
     if kg_brain is not None and kg_brain.concept_descs:
-        for cid in kg_brain.concept_descs:
+        for cid in kg_brain.candidate_concepts(low):
             phrase = cid.replace("_", " ")
             if cid in low or (
                 " " in phrase
@@ -429,7 +429,7 @@ def ground_phrase_to_kg(
     # 4) Longest whole-word known concept phrase appearing inside the clue
     #    (handles "faster plume sieve spin" -> "plume_sieve", "heating the brine jacket" -> "brine_jacket").
     low_clean = clean.lower()
-    ordered_ids = sorted(known.keys(), key=len, reverse=True)
+    ordered_ids = sorted(kg_brain.candidate_concepts(clean), key=len, reverse=True)
     for cid in ordered_ids:
         c_phrase = cid.replace("_", " ")
         pat = r"\b" + r"[\s_-]+".join(re.escape(w) for w in c_phrase.split()) + r"s?\b"

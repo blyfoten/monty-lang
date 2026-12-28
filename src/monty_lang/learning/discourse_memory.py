@@ -285,15 +285,14 @@ def _collect_known_concepts(
     known_concepts: Iterable[str] | None,
     kg_brain: ConnectedMontyBrain | None,
     wm_entities: Sequence[DiscourseEntity],
+    text: str,
 ) -> set[str]:
+    """Collect every known concept that ``text`` might mention."""
     known: set[str] = {e.entity_id for e in wm_entities}
     if known_concepts is not None:
         known.update(c for c in known_concepts if c)
     if kg_brain is not None:
-        known.update(kg_brain.concept_descs.keys())
-        for src, tgt in kg_brain.edges:
-            known.add(src)
-            known.add(tgt)
+        known.update(kg_brain.candidate_nodes(text))
     return known
 
 
@@ -593,27 +592,16 @@ class DiscourseWorkingMemory:
 
         # 3) KG-backed opposite-polarity sibling sharing a downstream target.
         if anchor and kg_brain is not None:
-            anchor_targets = {
-                e.target: e.polarity for e in kg_brain.edges.values() if e.source == anchor
-            }
-            if anchor_targets:
-                for edge in kg_brain.edges.values():
-                    if (
-                        edge.source != anchor
-                        and edge.target in anchor_targets
-                        and edge.polarity == -anchor_targets[edge.target]
-                    ):
-                        return (
-                            edge.source,
-                            f"KG opposite-polarity sibling of '{anchor}' on shared target '{edge.target}'",
-                        )
+            edge = kg_brain.opposing_edge(anchor)
+            if edge is not None:
+                return (
+                    edge.source,
+                    f"KG opposite-polarity sibling of '{anchor}' on shared target '{edge.target}'",
+                )
 
         # 4) Lexical-antonym match in WM or KG (e.g. cache_hit <-> cache_miss).
         if anchor:
             anchor_toks = anchor.split("_")
-            pool = list(self._entities.keys())
-            if kg_brain is not None:
-                pool.extend(c for c in kg_brain.concept_descs if c not in self._entities)
             for idx, tok in enumerate(anchor_toks):
                 opp_tok = _LEXICAL_OPPOSITES.get(tok)
                 if not opp_tok:
@@ -621,7 +609,10 @@ class DiscourseWorkingMemory:
                 cand_toks = list(anchor_toks)
                 cand_toks[idx] = opp_tok
                 cand = "_".join(cand_toks)
-                if cand in pool and cand != anchor:
+                in_memory = cand in self._entities or (
+                    kg_brain is not None and cand in kg_brain.concept_descs
+                )
+                if in_memory and cand != anchor:
                     return cand, f"lexical opposite of '{anchor}' in memory"
 
         return None, ""
@@ -1127,7 +1118,7 @@ class DiscourseWorkingMemory:
                 active_concept=self._active_concept,
             )
 
-        known = _collect_known_concepts(known_concepts, kg_brain, self.entities)
+        known = _collect_known_concepts(known_concepts, kg_brain, self.entities, original)
         current_mentions = _extract_mentions_with_spans(original, known)
         current_ids = {cid for _, _, cid, _ in current_mentions}
 
@@ -1333,6 +1324,8 @@ class DiscourseWorkingMemory:
 
         # 5) Singular pronouns ("it", "its", standalone "that", standalone "this").
         # Re-scan mentions on `resolved` so earlier replacements are respected.
+        if resolved != original:
+            known |= _collect_known_concepts(None, kg_brain, self.entities, resolved)
         updated_mentions = _extract_mentions_with_spans(resolved, known)
         pron_pat = re.compile(r"\b(its|it|that|this)\b", re.IGNORECASE)
         out_parts: list[str] = []
@@ -1428,7 +1421,7 @@ class DiscourseWorkingMemory:
         text_to_scan = (resolved_text or user_text).strip()
         self._last_user_text = text_to_scan
 
-        known = _collect_known_concepts(known_concepts, kg_brain, self.entities)
+        known = _collect_known_concepts(known_concepts, kg_brain, self.entities, text_to_scan)
         mentions = _extract_mentions_with_spans(text_to_scan, known)
         local_pol = _detect_local_polarity(text_to_scan)
 

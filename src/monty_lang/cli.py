@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -37,14 +40,27 @@ from monty_lang.llm_bridge.local_encoder import (
     benchmark_encoder,
 )
 from monty_lang.pipelines.audio_htm_monty import run_audio_benchmark
+from monty_lang.pipelines.brain_migration import migrate_checkpoint
 from monty_lang.pipelines.broca_wernicke import (
     BrocaWernickeSystem,
     run_broca_wernicke_benchmark,
+)
+from monty_lang.pipelines.bulk_ingest import (
+    IngestReport,
+    ingest_corpus,
+    ingest_items,
+    synthetic_items,
 )
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 from monty_lang.pipelines.htm_monty import run_htm_monty_hybrid_benchmark
 from monty_lang.pipelines.interactive_tutor import InteractiveTutorLoop
 from monty_lang.pipelines.motor_math_agent import run_motor_solve_experiment
+from monty_lang.storage import (
+    CorticalStore,
+    EncoderMetadata,
+    IncompatibleVectorSpaceError,
+    StorageError,
+)
 from monty_lang.web.server import (
     IncompatibleBrainError,
     PlaygroundSession,
@@ -354,7 +370,7 @@ def chat(
     memory_file: Annotated[
         Path | None,
         typer.Option(
-            help="Monty LTM checkpoint (default runs/chat_world_model.pkl; local backends use "
+            help="Monty LTM checkpoint or cortical store directory (default runs/chat_world_model.pkl; local backends use "
             "their own file because their embedding space differs)."
         ),
     ] = None,
@@ -365,6 +381,9 @@ def chat(
 ) -> None:
     """Interactive Broca/Wernicke REPL backed by Monty's persistent Long-Term Memory."""
     bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    if memory_file is not None and CorticalStore.is_store(memory_file):
+        _chat_with_store(bridge.config, memory_file)
+        return
     system = BrocaWernickeSystem(bridge, lm_backend=lm_backend)
     if memory_file is None:
         suffix = f"_{bridge.config.backend}" if bridge.config.is_local else ""
@@ -399,6 +418,32 @@ def chat(
 
     system.save(memory_file)
     console.print(f"\n[green]Saved Monty LTM to {memory_file}[/green]")
+
+
+def _chat_with_store(cfg: LLMBridgeConfig, path: Path) -> None:
+    """Chat with a store-backed brain. Everything taught is saved immediately."""
+    try:
+        session = PlaygroundSession(cfg, initial_brain=path)
+    except (IncompatibleBrainError, StorageError) as exc:
+        console.print(f"[red]Cannot open brain:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    try:
+        console.print(
+            f"[green]Opened {path} ({len(session.agent.known_concepts):,} concepts).[/green] "
+            "[dim]Type 'quit' or 'exit' to leave.[/dim]"
+        )
+        while True:
+            try:
+                text = console.input("[bold yellow]You>[/bold yellow] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not text or text.lower() in {"quit", "exit"}:
+                break
+            turn = session.chat_turn(text)["turn"]
+            console.print(f"[bold green]Monty>[/bold green] {escape(turn['reply'])}")
+            console.print(f"[dim]  {escape(turn['organ'])}: {escape(turn['confidence_note'])}[/dim]")
+    finally:
+        session.close()
 
 
 @app.command("stress-test")
@@ -998,7 +1043,7 @@ def playground(
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     brain: Annotated[
         Path | None,
-        typer.Option(help="Initial brain .pkl to load (auto-discovers runs/brains/*.pkl if omitted)."),
+        typer.Option(help="Initial brain (.pkl or cortical store directory); auto-discovers runs/ if omitted."),
     ] = None,
     understanding: Annotated[
         bool,
@@ -1019,7 +1064,7 @@ def playground(
     )
     try:
         session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
-    except (LocalEncoderUnavailableError, IncompatibleBrainError) as exc:
+    except (LocalEncoderUnavailableError, IncompatibleBrainError, StorageError) as exc:
         console.print(f"[red]Cannot start playground:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     server = start_playground_server(session, host=host, port=port)
@@ -1042,6 +1087,7 @@ def playground(
         console.print("\n[dim]Shutting down Monty Glass-Box Playground...[/dim]")
     finally:
         server.server_close()
+        session.close()
 
 
 @app.command("audio-eval")
@@ -1509,6 +1555,221 @@ def understanding_proof_cmd(
             f"{rep.embed_ms_per_text:.3f} ms/text over {rep.embedded_texts} texts, "
             f"{rep.remote_calls} cloud calls"
         )
+
+
+# ---------------------------------------------------------------------------
+# Scalable cortical stores (100k-1M concepts)
+# ---------------------------------------------------------------------------
+StoreArg = Annotated[Path, typer.Argument(help="Cortical store directory.")]
+QuantizationType = Annotated[
+    Literal["int8", "float16"], typer.Option(help="Vector precision for a new store.")
+]
+
+
+@contextmanager
+def _readable_errors() -> Iterator[None]:
+    """Report expected storage problems as one line instead of a traceback."""
+    try:
+        yield
+    except (StorageError, IncompatibleVectorSpaceError, OSError, EOFError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+
+
+def _store_bridge(
+    backend: BackendType, embedding_model: str, dim: int, project: str, location: str, base_url: str
+) -> LLMBridge:
+    return _open_bridge(
+        LLMBridgeConfig(
+            backend=backend, embedding_model=embedding_model, embedding_dim=dim,
+            project=project, location=location, base_url=base_url,
+        )
+    )
+
+
+@app.command("ingest")
+def ingest(
+    store_dir: StoreArg,
+    corpus: Annotated[
+        Path | None,
+        typer.Argument(
+            help="Wikipedia XML dump, Wikidata JSON dump, JSONL, or TSV (.gz/.bz2/.xz accepted)."
+        ),
+    ] = None,
+    fmt: Annotated[
+        Literal["auto", "wikipedia", "wikidata", "jsonl", "tsv"],
+        typer.Option("--format", help="Corpus format."),
+    ] = "auto",
+    synthetic: Annotated[
+        int, typer.Option(help="Ingest this many generated concepts instead of a corpus.")
+    ] = 0,
+    limit: Annotated[int | None, typer.Option(help="Stop after this many corpus items.")] = None,
+    language: Annotated[str, typer.Option(help="Label language for Wikidata.")] = "en",
+    batch_size: Annotated[int, typer.Option(min=1, help="Concepts per durable commit.")] = 1000,
+    workers: Annotated[
+        int, typer.Option(min=1, help="Encoder processes (local backend only).")
+    ] = 1,
+    resume: Annotated[
+        bool, typer.Option(help="Continue an interrupted ingest of the same file.")
+    ] = False,
+    quantization: QuantizationType = "int8",
+    backend: Annotated[BackendType, typer.Option(help="Embedding backend; local = 0 cloud calls.")] = "local",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    embedding_dim: Annotated[int, typer.Option(help="Dimension for a new store.")] = 256,
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+) -> None:
+    """Stream a large corpus into a cortical store, creating the store if needed."""
+    if (corpus is None) == (synthetic <= 0):
+        raise typer.BadParameter("Give either a corpus file or --synthetic N.")
+    with _readable_errors():
+        exists = CorticalStore.is_store(store_dir)
+        if exists:
+            embedding_dim = CorticalStore.read_encoder(store_dir).embedding_dim
+        bridge = _store_bridge(backend, embedding_model, embedding_dim, project, location, base_url)
+        encoder = EncoderMetadata.from_bridge_config(bridge.config, quantization=quantization)
+        store = (
+            CorticalStore.open(store_dir, encoder=encoder)
+            if exists
+            else CorticalStore.create(store_dir, encoder)
+        )
+
+        def progress(rep: IngestReport) -> None:
+            if (rep.items_read // batch_size) % 10 == 0:
+                console.print(f"[dim]{rep.items_read:,} items, {rep.concepts_written:,} concepts[/dim]")
+
+        with store:
+            if corpus is not None:
+                rep = ingest_corpus(
+                    store, bridge, corpus, fmt=fmt, language=language, resume=resume, limit=limit,
+                    batch_size=batch_size, workers=workers, on_batch=progress,
+                )
+            else:
+                rep = ingest_items(
+                    store, bridge, synthetic_items(synthetic), limit=limit,
+                    batch_size=batch_size, workers=workers, on_batch=progress,
+                )
+    tbl = Table(title=f"Ingested into {store_dir}")
+    tbl.add_column("Metric")
+    tbl.add_column("Value", justify="right")
+    for label, value in (
+        ("Concepts written", f"{rep.concepts_written:,}"),
+        ("Redirect aliases", f"{rep.redirects:,}"),
+        ("Skipped / malformed", f"{rep.skipped:,} / {rep.malformed:,}"),
+        ("Causal edges added", f"{rep.edges_added:,} ({rep.edges_unresolved:,} unresolved)"),
+        ("Contradictions quarantined", f"{rep.contradictions:,}"),
+        ("Embed + store", f"{rep.embed_and_store_seconds:.1f} s"),
+        ("Compaction", f"{rep.compact_seconds:.1f} s"),
+        ("Total concepts", f"{rep.store['concepts']:,}"),
+        ("Disk", f"{rep.store['disk_mb']:.1f} MB"),
+        ("Cloud calls", str(rep.remote_calls)),
+    ):
+        tbl.add_row(label, value)
+    console.print(tbl)
+
+
+@app.command("migrate-brain")
+def migrate_brain(
+    checkpoint: Annotated[Path, typer.Argument(help="Legacy .pkl brain (only open files you trust).")],
+    store_dir: StoreArg,
+    quantization: QuantizationType = "int8",
+    backend: Annotated[
+        BackendType | None,
+        typer.Option(help="Encoder that built the brain, if the checkpoint does not record it."),
+    ] = None,
+    embedding_model: Annotated[str, typer.Option(help="Embedding model that built it.")] = "gemini-embedding-2",
+    embedding_dim: Annotated[int, typer.Option(help="Embedding dimension it used.")] = 256,
+) -> None:
+    """Convert a legacy pickle brain into a cortical store (no re-embedding, no cloud calls)."""
+    with _readable_errors():
+        encoder = None
+        if backend is not None:
+            encoder = EncoderMetadata.from_bridge_config(
+                LLMBridgeConfig(
+                    backend=backend, embedding_model=embedding_model, embedding_dim=embedding_dim
+                )
+            )
+        rep = migrate_checkpoint(checkpoint, store_dir, encoder=encoder, quantization=quantization)
+    console.print(
+        f"[green]Migrated {rep.concepts:,} concepts, {rep.vectors:,} vectors, {rep.edges:,} edges, "
+        f"and {rep.schemas} schemas to {store_dir}[/green] "
+        f"(column fidelity: mean {rep.mean_column_fidelity:.4f}, min {rep.min_column_fidelity:.4f})"
+    )
+    for note in rep.not_migrated:
+        console.print(f"[yellow]Not migrated:[/yellow] {escape(note)}")
+
+
+@app.command("brain-info")
+def brain_info(
+    store_dir: StoreArg,
+    verify: Annotated[bool, typer.Option(help="Also check checksums and consistency.")] = False,
+    compact: Annotated[bool, typer.Option(help="Merge pending writes into the base first.")] = False,
+) -> None:
+    """Show, and optionally verify or compact, a cortical store."""
+    with _readable_errors(), CorticalStore.open(store_dir, read_only=not compact) as store:
+        if compact:
+            store.compact()
+        if verify:
+            store.verify()
+        console.print_json(json.dumps({**store.stats(), **({"verified": True} if verify else {})}))
+
+
+@app.command("brain-query")
+def brain_query(
+    store_dir: StoreArg,
+    text: Annotated[str, typer.Argument(help="Description or clue to look up.")],
+    top_k: Annotated[int, typer.Option(min=1, help="Number of results.")] = 5,
+    mode: Annotated[
+        Literal["auto", "sdr", "exact"],
+        typer.Option(help="SDR index only, exact scan, or index with exact fallback."),
+    ] = "auto",
+    backend: Annotated[BackendType, typer.Option(help="Embedding backend.")] = "local",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+) -> None:
+    """Find the stored concepts closest to a description (read-only)."""
+    with _readable_errors():
+        dim = CorticalStore.read_encoder(store_dir).embedding_dim
+        bridge = _store_bridge(backend, embedding_model, dim, project, location, base_url)
+        encoder = EncoderMetadata.from_bridge_config(bridge.config)
+        with CorticalStore.open(store_dir, encoder=encoder, read_only=True) as store:
+            vec = bridge.embed([text])[0]
+            t0 = time.perf_counter()
+            hits = store.search(vec, top_k=top_k, mode=mode)
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            records = store.db.concepts([h.concept_id for h in hits])
+    tbl = Table(title=f"{len(hits)} matches in {elapsed:.2f} ms")
+    tbl.add_column("Concept")
+    tbl.add_column("Cosine", justify="right")
+    tbl.add_column("Description")
+    for hit in hits:
+        tbl.add_row(
+            escape(hit.concept_id), f"{hit.score:.3f}", escape(records[hit.concept_id].description[:120])
+        )
+    console.print(tbl)
+
+
+@app.command("scale-store")
+def scale_store(
+    concepts: Annotated[int, typer.Option(min=1000, help="Number of generated concepts.")] = 100_000,
+    work_dir: Annotated[
+        Path, typer.Option(help="Scratch directory for the benchmark stores (removed afterwards).")
+    ] = Path("runs/scale_store"),
+    output: Annotated[Path, typer.Option(help="Result JSON.")] = Path("runs/scale_store.json"),
+    workers: Annotated[int, typer.Option(min=1, help="Encoder processes.")] = 4,
+) -> None:
+    """Benchmark a cortical store: cold start, disk, RAM, write and query latency, recall."""
+    from monty_lang.storage.benchmark import run_scale_store_benchmark
+
+    result = run_scale_store_benchmark(
+        concepts, work_dir, workers=workers, log=lambda m: console.print(f"[dim]{m}...[/dim]")
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    console.print_json(json.dumps(result))
 
 
 if __name__ == "__main__":

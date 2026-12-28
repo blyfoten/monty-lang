@@ -78,6 +78,38 @@ uv run monty-lang playground --backend local
 - Local backends only embed. Broca voice and curiosity learning need an LLM, so they are unavailable.
 - Brains saved with another backend use a different embedding space and are refused; rebuild them.
 
+## Large brains (100k–1M concepts)
+
+Large brains live in a **cortical store**: SQLite concept cards plus memory-mapped quantized vectors.
+Opening one does not load it into RAM, and everything you teach is saved immediately.
+
+```bash
+# Ingest a corpus offline: Wikipedia XML, Wikidata JSON, JSONL, or TSV (.gz/.bz2/.xz accepted)
+uv run monty-lang ingest runs/brains/wiki simplewiki-latest-pages-articles.xml.bz2 --workers 4
+uv run monty-lang ingest runs/brains/demo --synthetic 100000 --workers 4   # generated test data
+
+uv run monty-lang brain-query runs/brains/demo "a copper valve that cools brine"
+uv run monty-lang brain-info runs/brains/demo --verify
+uv run monty-lang playground --backend local --brain runs/brains/demo
+uv run monty-lang chat --backend local --memory-file runs/brains/demo
+
+# Convert an existing .pkl brain without re-embedding it
+uv run monty-lang migrate-brain runs/brains/old.pkl runs/brains/new --backend vertex
+```
+
+Measured with the local encoder on 8 CPUs (synthetic corpus, `int8`):
+
+| | 100k concepts | 1M concepts |
+| :--- | ---: | ---: |
+| Open the store (fresh process, imports excluded) | 0.029 s | 0.029 s |
+| Memory (RSS) after opening | 44 MB | 44 MB |
+| Disk | 110 MB | 1096 MB |
+| Durable online write, p50 | 0.47 ms | 0.65 ms |
+| Top-10 search with the SDR index, p50 (recall) | 1.0 ms (0.90) | 5.6 ms (0.91) |
+| Top-10 exact search, p50 (recall) | 9.4 ms (1.00) | 106.1 ms (0.99) |
+
+Design, full results, and limits: [docs/track3-scaling.md](docs/track3-scaling.md).
+
 ## Deploying on GCP
 
 ### Option 1 — CPU VM + Vertex AI (no GPU quota needed)

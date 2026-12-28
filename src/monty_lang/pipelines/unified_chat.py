@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from collections.abc import Container, MutableMapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, cast
 
@@ -47,6 +48,7 @@ from monty_lang.learning.knowledge_graph_lm import (
     verbalize_proof_with_broca,
 )
 from monty_lang.learning.relational_lm import RelationalMontyAgent
+from monty_lang.learning.scalable_brain import ScalableMontyAgent
 from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
 from monty_lang.llm_bridge.client import LLMBridge
 
@@ -106,7 +108,7 @@ class ChatTurnResult:
         return asdict(self)
 
 
-def _find_exact_concept_in_text(text: str, known_set: set[str]) -> str | None:
+def _find_exact_concept_in_text(text: str, known_set: Container[str]) -> str | None:
     """O(words) exact concept lookup ONLY for explicit name queries ('What is X?', 'Define X', or 1-3 word inputs).
 
     Prevents descriptive clues ('A rotating disc wheel...') or trivia ('Who won the 1998 World Cup?')
@@ -138,6 +140,16 @@ def _find_exact_concept_in_text(text: str, known_set: set[str]) -> str | None:
         if cand in known_set:
             return cand
     return None
+
+
+class _AnyOf:
+    """Membership in any of several containers, without copying them into one set."""
+
+    def __init__(self, *parts: Container[str]) -> None:
+        self._parts = parts
+
+    def __contains__(self, item: object) -> bool:
+        return any(item in part for part in self._parts)
 
 
 def _is_explicit_topic_question(text: str) -> bool:
@@ -368,7 +380,7 @@ class UnifiedMontyChat:
         *,
         bridge: LLMBridge,
         agent: RelationalMontyAgent | SparseSDRMontyAgent,
-        concept_cards: dict[str, dict[str, Any]],
+        concept_cards: MutableMapping[str, dict[str, Any]],
         kg_brain: ConnectedMontyBrain,
         solve_fn: Any,
         poke_fn: Any,
@@ -416,14 +428,21 @@ class UnifiedMontyChat:
     # ------------------------------------------------------------------
     # Discourse Working Memory + 0-LLM Causal Reasoning Skills
     # ------------------------------------------------------------------
+    def _ltm(self) -> Container[str]:
+        """Known LTM concepts, for membership tests only."""
+        known = self.agent.known_concepts
+        return set(known) if isinstance(known, list) else known
+
     def _discourse_concepts(self, text: str) -> set[str]:
         """Concepts that count as discourse entities when mentioned in ``text``.
 
         Every KG node and multi-word LTM concept qualifies. A WordNet-scale LTM also stores
         everyday single words ("change", "speed"), so those only count when asked for by name.
         """
-        ltm = set(self.agent.known_concepts)
-        known = {c for c in ltm if "_" in c} | set(self.kg_brain.concept_descs)
+        ltm = self._ltm()
+        # A store-backed LTM is the same store as its graph, so the graph's lookup covers both.
+        in_ltm = ltm if isinstance(ltm, set) else ()
+        known = {c for c in in_ltm if "_" in c} | set(self.kg_brain.candidate_nodes(text))
         named = _find_exact_concept_in_text(text, ltm)
         if named is not None:
             known.add(named)
@@ -456,20 +475,21 @@ class UnifiedMontyChat:
         if self._heuristic_intent(resolved) in {"multihop", "check_claim"}:
             return resolved
         is_question = text.endswith("?") or _is_explicit_topic_question(text)
-        known = set(self.agent.known_concepts) | set(self.kg_brain.concept_descs)
+        known = _AnyOf(self._ltm(), self.kg_brain.concept_descs)
         if is_question and _find_exact_concept_in_text(resolved, known) is not None:
             return resolved
         return text
 
     def _known_laws(self) -> set[str]:
-        return set(MECHANICAL_MATH_LAWS) & set(self.agent.known_concepts)
+        ltm = self._ltm()
+        return {law for law in MECHANICAL_MATH_LAWS if law in ltm}
 
     def _heuristic_intent(self, text: str) -> str:
         route = _heuristic_route(
             text,
             active_concept=self.active_concept,
             known_laws=self._known_laws(),
-            kg_nodes=set(self.kg_brain.concept_descs),
+            kg_nodes=set(self.kg_brain.candidate_concepts(text)),
         )
         return str(route["intent"])
 
@@ -503,9 +523,8 @@ class UnifiedMontyChat:
     def _kg_concept_facts(self, cid: str) -> dict[str, str]:
         """Describe a causal-graph node that has no concept card in the main LTM."""
         facts = {"define": self.kg_brain.concept_descs[cid]}
-        edges = self.kg_brain.edges.values()
-        effects = [f"{e.target} ({e.polarity:+d})" for e in edges if e.source == cid]
-        causes = [f"{e.source} ({e.polarity:+d})" for e in edges if e.target == cid]
+        effects = [f"{e.target} ({e.polarity:+d})" for e in self.kg_brain.edges_from(cid)]
+        causes = [f"{e.source} ({e.polarity:+d})" for e in self.kg_brain.edges_to(cid)]
         if causes:
             facts["driven by"] = ", ".join(causes)
         if effects:
@@ -515,7 +534,7 @@ class UnifiedMontyChat:
     def _route_with_wernicke(self, user_text: str, *, raw_mode: bool) -> tuple[dict[str, Any], int]:
         """Route user message via zero-LLM heuristics first, optionally refined by stateless Wernicke."""
         known_laws = self._known_laws()
-        kg_nodes = set(self.kg_brain.concept_descs.keys())
+        kg_nodes = set(self.kg_brain.candidate_concepts(user_text))
 
         heur = _heuristic_route(
             user_text,
@@ -527,7 +546,7 @@ class UnifiedMontyChat:
         # Only invoke the stateless LLM Wernicke router on ambiguous free-form lookup turns
         # where no exact concept name or clear rule matched.
         has_exact_concept = (
-            _find_exact_concept_in_text(user_text, set(self.agent.known_concepts) | kg_nodes)
+            _find_exact_concept_in_text(user_text, _AnyOf(self._ltm(), kg_nodes))
             is not None
         )
         if (
@@ -869,7 +888,11 @@ class UnifiedMontyChat:
         query = str(route.get("resolved_query") or route.get("query") or routed_text)
 
         # O(words) exact concept name lookup (scales cleanly to 50,000+ concepts!)
-        exact_cid = _find_exact_concept_in_text(query, set(self.agent.known_concepts))
+        exact_cid = _find_exact_concept_in_text(query, self._ltm())
+        if exact_cid is None and isinstance(self.agent, ScalableMontyAgent):
+            exact_cid = self.agent.aliases.resolve(
+                _find_exact_concept_in_text(query, self.agent.aliases)
+            )
 
         if exact_cid is not None:
             self._socratic_active = False
@@ -893,7 +916,7 @@ class UnifiedMontyChat:
             )
 
         # Concepts known only to the causal graph (e.g. the swarm-fused brain) have no LTM card.
-        kg_cid = _find_exact_concept_in_text(query, set(self.kg_brain.concept_descs))
+        kg_cid = _find_exact_concept_in_text(query, self.kg_brain.concept_descs)
         if kg_cid is not None:
             self._socratic_active = False
             self._remember_active(kg_cid)

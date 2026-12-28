@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+# About 200 MB at 256 dimensions; long-running sessions must not grow without limit.
+_MAX_CACHED_EMBEDDINGS = 100_000
+
+
 class LocalGenerationUnavailableError(RuntimeError):
     """Raised when text generation is requested from an embedding-only local backend."""
 
@@ -208,8 +212,12 @@ class LLMBridge:
         texts: list[str],
         *,
         dim: int | None = None,
+        cache: bool = True,
     ) -> npt.NDArray[np.float64]:
-        """Compute L2-normalized embeddings of shape ``(len(texts), dim)``."""
+        """Compute L2-normalized embeddings of shape ``(len(texts), dim)``.
+
+        Pass ``cache=False`` for bulk work whose texts will not be embedded again.
+        """
         if not texts:
             target_dim = dim or self.config.embedding_dim
             return np.zeros((0, target_dim), dtype=np.float64)
@@ -252,7 +260,11 @@ class LLMBridge:
                 cache_key = (
                     f"{self.config.backend}:{self.config.embedding_model}:{target_dim}:{text}"
                 )
-                self._embed_cache[cache_key] = unit
+                if cache:
+                    while len(self._embed_cache) >= _MAX_CACHED_EMBEDDINGS:
+                        # Oldest first; tolerate another thread evicting the same key.
+                        self._embed_cache.pop(next(iter(self._embed_cache), ""), None)
+                    self._embed_cache[cache_key] = unit
                 results[idx] = unit
 
         return np.vstack([v for v in results if v is not None]).astype(np.float64)

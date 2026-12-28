@@ -22,6 +22,7 @@ import json
 import pickle
 import re
 from collections import deque
+from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -398,6 +399,7 @@ class ConnectedMontyBrain:
                     eps = getattr(existing, "episodes", None)
                     if eps is not None and doc_id not in eps:
                         eps.append(doc_id)
+                    self.edges[(src, tgt)] = existing  # write back for store-backed graphs
                     reinforced.append(asdict(existing))
                     continue
 
@@ -476,7 +478,7 @@ class ConnectedMontyBrain:
         """Map incoming fork nodes onto semantically equivalent existing nodes (0 LLM chat calls)."""
         remap: dict[str, str] = {}
         fused: list[dict[str, Any]] = []
-        existing_ids = list(self.concept_descs.keys())
+        existing_ids = self._fusion_candidates(other)
         if not semantic_fusion or not existing_ids:
             return {cid: cid for cid in other.concept_descs}, fused
 
@@ -641,6 +643,7 @@ class ConnectedMontyBrain:
                     for sm in o_models:
                         if sm not in smodels:
                             smodels.append(sm)
+                self.edges[(src, tgt)] = existing
                 consensus_reinforced += 1
                 if len(existing.source_models) >= 2:
                     cross_model_consensus.append(
@@ -735,11 +738,47 @@ class ConnectedMontyBrain:
         snap = self.agent.step_text("define", clean)
         return snap.top_concept, round(float(snap.margin), 3)
 
-    def _build_adjacency(self) -> dict[str, list[CausalEdge]]:
+    # Graph access hooks. ``ScalableMontyBrain`` overrides these with indexed lookups, so the
+    # reasoning code never has to walk every concept or edge of a large brain.
+    def _outgoing(self) -> Callable[[str], list[CausalEdge]]:
+        """Return a lookup from a concept to the edges leaving it, in insertion order."""
         adj: dict[str, list[CausalEdge]] = {}
         for edge in self.edges.values():
             adj.setdefault(edge.source, []).append(edge)
-        return adj
+        return lambda node: adj.get(node, [])
+
+    def _incoming(self) -> Callable[[str], list[CausalEdge]]:
+        """Return a lookup from a concept to the edges entering it, in insertion order."""
+        adj: dict[str, list[CausalEdge]] = {}
+        for edge in self.edges.values():
+            adj.setdefault(edge.target, []).append(edge)
+        return lambda node: adj.get(node, [])
+
+    def edges_from(self, node: str) -> list[CausalEdge]:
+        return [e for e in self.edges.values() if e.source == node]
+
+    def edges_to(self, node: str) -> list[CausalEdge]:
+        return [e for e in self.edges.values() if e.target == node]
+
+    def opposing_edge(self, node: str) -> CausalEdge | None:
+        """First edge that pushes one of ``node``'s targets in the opposite direction."""
+        targets = {e.target: e.polarity for e in self.edges.values() if e.source == node}
+        for edge in self.edges.values():
+            if edge.source != node and edge.polarity == -targets.get(edge.target, 0):
+                return edge
+        return None
+
+    def candidate_concepts(self, text: str) -> Collection[str]:
+        """Every concept that ``text`` could be naming (here simply all of them)."""
+        return self.concept_descs.keys()
+
+    def candidate_nodes(self, text: str) -> Collection[str]:
+        """Like :meth:`candidate_concepts`, plus edge endpoints that have no description."""
+        return self.concept_descs.keys() | {node for pair in self.edges for node in pair}
+
+    def _fusion_candidates(self, other: ConnectedMontyBrain) -> list[str]:
+        """Existing concepts that ``other``'s concepts may be fused with."""
+        return list(self.concept_descs.keys())
 
     def reason_multihop(
         self,
@@ -767,7 +806,7 @@ class ConnectedMontyBrain:
                 llm_chat_calls=0,
             )
 
-        adj = self._build_adjacency()
+        outgoing = self._outgoing()
         # Shortest-path BFS over directed signed causal graph (avoids cycles cleanly)
         queue: deque[tuple[str, list[CausalEdge], int]] = deque([(start_id, [], 1)])
         visited: set[str] = {start_id}
@@ -777,7 +816,7 @@ class ConnectedMontyBrain:
             curr, path, pol = queue.popleft()
             if len(path) >= max_hops:
                 continue
-            for edge in adj.get(curr, []):
+            for edge in outgoing(curr):
                 next_pol = pol * edge.polarity
                 next_path = [*path, edge]
                 if edge.target == target_id:
@@ -841,7 +880,7 @@ class ConnectedMontyBrain:
         start_id, start_margin = self.ground_concept(start_clue)
         if not start_id:
             return {"start_concept": None, "effects": []}
-        adj = self._build_adjacency()
+        outgoing = self._outgoing()
         queue: deque[tuple[str, int, int, list[str]]] = deque([(start_id, 0, 1, [start_id])])
         visited: set[str] = {start_id}
         effects: list[dict[str, Any]] = []
@@ -850,7 +889,7 @@ class ConnectedMontyBrain:
             curr, depth, pol, path = queue.popleft()
             if depth >= max_hops:
                 continue
-            for edge in adj.get(curr, []):
+            for edge in outgoing(curr):
                 if edge.target in visited:
                     continue
                 visited.add(edge.target)
@@ -888,11 +927,7 @@ class ConnectedMontyBrain:
             return {"target_concept": None, "causes": [], "root_levers": [], "llm_chat_calls": 0}
 
         obs_sign = -1 if observed_direction < 0 else 1
-        rev_adj: dict[str, list[CausalEdge]] = {}
-        in_deg: dict[str, int] = {}
-        for edge in self.edges.values():
-            rev_adj.setdefault(edge.target, []).append(edge)
-            in_deg[edge.target] = in_deg.get(edge.target, 0) + 1
+        incoming = self._incoming()
 
         queue: deque[tuple[str, int, int, list[str]]] = deque([(target_id, 0, 1, [target_id])])
         visited: set[str] = {target_id}
@@ -902,7 +937,7 @@ class ConnectedMontyBrain:
             curr, depth, pol, rev_path = queue.popleft()
             if depth >= max_hops:
                 continue
-            for edge in rev_adj.get(curr, []):
+            for edge in incoming(curr):
                 if edge.source in visited:
                     continue
                 visited.add(edge.source)
@@ -914,7 +949,7 @@ class ConnectedMontyBrain:
                 # pushing cause in (-obs_sign * n_pol) counteracts / fixes the symptom!
                 fault_pol = obs_sign * n_pol
                 fix_pol = -fault_pol
-                is_root = in_deg.get(edge.source, 0) == 0
+                is_root = not incoming(edge.source)
                 causes.append(
                     {
                         "cause_concept": edge.source,
@@ -1056,7 +1091,7 @@ class ConnectedMontyBrain:
         self, root_id: str, *, max_hops: int = 4
     ) -> dict[str, np.ndarray]:
         """Build vocabulary-free topological signature vectors for every node reachable from root."""
-        adj = self._build_adjacency()
+        outgoing = self._outgoing()
         queue: deque[tuple[str, int, int]] = deque([(root_id, 0, 1)])
         depths: dict[str, int] = {root_id: 0}
         root_pol: dict[str, int] = {root_id: 1}
@@ -1066,7 +1101,7 @@ class ConnectedMontyBrain:
             curr, d, pol = queue.popleft()
             if d >= max_hops:
                 continue
-            for edge in adj.get(curr, []):
+            for edge in outgoing(curr):
                 sub_edges.append(edge)
                 if edge.target not in depths:
                     depths[edge.target] = d + 1
@@ -1221,6 +1256,8 @@ class ConnectedMontyBrain:
                 "subspace_dim": self.subspace_dim,
                 "num_lms": self.num_lms,
                 "seed": self.seed,
+                "backend": self.bridge.config.backend,
+                "embedding_model": self.bridge.config.embedding_model,
             },
             "concept_descs": self.concept_descs,
             "concept_types": self.concept_types,

@@ -731,6 +731,7 @@ class CuriosityExplorer:
                                 existing.source_models = [tutor_model_name]
                             elif tutor_model_name not in smodels:
                                 smodels.append(tutor_model_name)
+                            self.kg_brain.edges[(src, tgt)] = existing
                         continue
 
                     # Commit basic node descriptions & IS-A functional types!
