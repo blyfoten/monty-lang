@@ -5,10 +5,12 @@ Connects all of Monty's cognitive organs behind a single natural conversation:
   2. **Autonomous Raw-Text Reading & Signed Multi-Hop Reasoning** (``ConnectedMontyBrain``)
   3. **Tactile Physics/Math Verification & Contradiction Catching** (tactile surface normals)
   4. **Goal-Directed Symbolic Equation Solving** (``MotorMathAgent`` + SymPy, 0 LLM)
-  5. **Dialogue Working Memory (STM)** — resolves pronouns (``it``, ``that``) and
-     tracks active hypotheses across turns.
+  5. **Discourse Working Memory (STM)** — resolves cross-turn references (``it``, ``that``,
+     ``the opposite``, ``the other one``) before routing (``DiscourseWorkingMemory``).
   6. **Honest Out-of-Memory Gate** — refuses to let Broca hallucinate from LLM
      pretraining when Monty's LTM does not actually know an answer!
+  7. **Abstract Causal Understanding** (0 LLM) — root-cause diagnosis, competing causes,
+     structural analogy, and claim verification (``cognitive_router``).
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import json
 import re
 from collections import deque
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from monty_lang.envs.curriculum_500 import _slugify
 from monty_lang.envs.sympy_verifier import (
@@ -29,6 +31,16 @@ from monty_lang.learning.cognitive_roles import (
     UNIVERSAL_ROLES,
     UNIVERSAL_SOCRATIC_QUESTIONS,
     lead_fact_from_card,
+)
+from monty_lang.learning.cognitive_router import (
+    direction_from_phrase,
+    execute_cognitive_route,
+    route_cognitive_intent,
+    route_mentions_known_concept,
+)
+from monty_lang.learning.discourse_memory import (
+    DiscourseWorkingMemory,
+    ResolutionResult,
 )
 from monty_lang.learning.knowledge_graph_lm import (
     ConnectedMontyBrain,
@@ -49,7 +61,28 @@ CognitiveOrgan = Literal[
     "auto_curiosity_learn",
     "honest_unknown",
     "sleep_consolidate",
+    "root_cause_diagnosis",
+    "competing_causes",
+    "structural_analogy",
+    "claim_verification",
 ]
+
+# Intents that always win over the causal reasoning skills and use the user's verbatim words.
+_PRIORITY_INTENTS = frozenset({"sleep", "solve_math", "teach"})
+
+# Organs whose answers introduce discourse entities. The 4 reasoning skills update the working
+# memory themselves; sleep, algebra, and unknowns leave the current topic untouched.
+_DISCOURSE_ORGANS = frozenset(
+    {
+        "ltm_lookup",
+        "socratic_clarify",
+        "one_shot_teach",
+        "contradiction_blocked",
+        "multihop_reason",
+        "tactile_check",
+        "auto_curiosity_learn",
+    }
+)
 
 
 @dataclass
@@ -82,9 +115,9 @@ def _find_exact_concept_in_text(text: str, known_set: set[str]) -> str | None:
         if m in known_set:
             return m
 
-    # 2) Explicit lookup phrasing: "what is a <X>?", "define <X>", "tell me about <X>", "parts of <X>"
+    # 2) Explicit lookup phrasing: "what is a <X>?", "define <X>", "tell me about <X>", "what about <X>"
     m_ask = re.match(
-        r"^(?:what\s+(?:is|are)(?:\s+the\s+parts\s+of)?|tell\s+me\s+about|explain|define|describe)\s+(?:an?\s+|the\s+)?([a-z0-9 \-]{2,40})[?.!]*$",
+        r"^(?:and\s+)?(?:what\s+(?:is|are)(?:\s+the\s+parts\s+of)?|(?:what|how)\s+about|tell\s+me\s+about|explain|define|describe)\s+(?:an?\s+|the\s+)?([a-z0-9 \-]{2,40})[?.!]*$",
         low,
     )
     if m_ask:
@@ -295,7 +328,12 @@ def _heuristic_route(
         }
 
     # Mentioning any known KG causal node with "downstream" / "effect" / "happens"
-    mentioned_kg = [n for n in kg_nodes if n in low or n.replace("_", " ") in low]
+    # (in order of mention, so the start/target choice is deterministic).
+    low_spaced = low.replace("_", " ")
+    mentioned_kg = sorted(
+        (n for n in kg_nodes if n.replace("_", " ") in low_spaced),
+        key=lambda n: (low_spaced.index(n.replace("_", " ")), -len(n), n),
+    )
     if mentioned_kg and any(w in low for w in ("happens", "effect", "downstream", "leads to", "causes", "impact")):
         return {
             "intent": "multihop",
@@ -308,6 +346,15 @@ def _heuristic_route(
     if active_concept and re.search(r"\b(it|its|that|this one)\b", low):
         query = f"{active_concept.replace('_', ' ')}: {query}"
     return {"intent": "lookup", "query": query}
+
+
+def _reasoning_confidence_note(organ: CognitiveOrgan, trace: dict[str, Any]) -> str:
+    """One-line Glass-Box label for a causal reasoning skill's result."""
+    if organ == "root_cause_diagnosis":
+        return f"Backward diagnosis ({len(trace['root_levers'])} root lever(s), 0 LLM)"
+    if organ == "structural_analogy":
+        return f"Topology alignment -> {trace.get('answer') or 'no match'} (0 LLM)"
+    return f"{trace['verdict']} (0 LLM)"
 
 
 class UnifiedMontyChat:
@@ -335,6 +382,8 @@ class UnifiedMontyChat:
         self.explore_fn = explore_fn
 
         # Conversational Working Memory (STM)
+        self.working_memory = DiscourseWorkingMemory()
+        self._resolution = ResolutionResult(original_text="", resolved_text="")
         self.turn_count: int = 0
         self.active_concept: str | None = None
         self.recent_concepts: deque[str] = deque(maxlen=6)
@@ -344,6 +393,8 @@ class UnifiedMontyChat:
         self._socratic_visited_roles: set[str] = set()
 
     def reset_conversation(self) -> None:
+        self.working_memory.reset()
+        self._resolution = ResolutionResult(original_text="", resolved_text="")
         self.turn_count = 0
         self.active_concept = None
         self.recent_concepts.clear()
@@ -359,9 +410,108 @@ class UnifiedMontyChat:
             self.recent_concepts.remove(cid)
         self.recent_concepts.appendleft(cid)
 
+    # ------------------------------------------------------------------
+    # Discourse Working Memory + 0-LLM Causal Reasoning Skills
+    # ------------------------------------------------------------------
+    def _discourse_concepts(self, text: str) -> set[str]:
+        """Concepts that count as discourse entities when mentioned in ``text``.
+
+        Every KG node and multi-word LTM concept qualifies. A WordNet-scale LTM also stores
+        everyday single words ("change", "speed"), so those only count when asked for by name.
+        """
+        ltm = set(self.agent.known_concepts)
+        known = {c for c in ltm if "_" in c} | set(self.kg_brain.concept_descs)
+        named = _find_exact_concept_in_text(text, ltm)
+        if named is not None:
+            known.add(named)
+        return known
+
+    def _resolve_discourse(self, text: str, *, verbatim: bool) -> ResolutionResult:
+        """Resolve references against earlier turns, then record this turn's entities."""
+        known = self._discourse_concepts(text)
+        if verbatim:
+            self.working_memory.observe_user_turn(
+                text, known_concepts=known, kg_brain=self.kg_brain
+            )
+            return ResolutionResult(original_text=text, resolved_text=text)
+        return self.working_memory.prepare_turn(
+            text, known_concepts=known, kg_brain=self.kg_brain
+        )
+
+    def _text_for_legacy_routes(self, text: str) -> str:
+        """Choose between the user's words and the reference-resolved text for the older organs.
+
+        Resolved text is used when it turns the message into a graph question, a law check, or
+        a question about one named concept. Anything else (such as a clue answering a Socratic
+        question) keeps the original words and the ``active_concept`` handling.
+        """
+        if not self._resolution.had_resolutions:
+            return text
+        resolved = re.sub(
+            r"^(?:and\s+)?what\s+if\s+", "What happens if ", self._resolution.resolved_text, flags=re.IGNORECASE
+        )
+        if self._heuristic_intent(resolved) in {"multihop", "check_claim"}:
+            return resolved
+        is_question = text.endswith("?") or _is_explicit_topic_question(text)
+        known = set(self.agent.known_concepts) | set(self.kg_brain.concept_descs)
+        if is_question and _find_exact_concept_in_text(resolved, known) is not None:
+            return resolved
+        return text
+
+    def _known_laws(self) -> set[str]:
+        return set(MECHANICAL_MATH_LAWS) & set(self.agent.known_concepts)
+
+    def _heuristic_intent(self, text: str) -> str:
+        route = _heuristic_route(
+            text,
+            active_concept=self.active_concept,
+            known_laws=self._known_laws(),
+            kg_nodes=set(self.kg_brain.concept_descs),
+        )
+        return str(route["intent"])
+
+    def _try_reasoning_skill(self, user_text: str, *, raw_mode: bool) -> ChatTurnResult | None:
+        """Answer with one of the 4 causal reasoning skills, or return None if none applies."""
+        route = route_cognitive_intent(
+            self._resolution.resolved_text,
+            kg_brain=self.kg_brain,
+            working_memory=self.working_memory,
+            known_laws=self._known_laws(),
+        )
+        if route is None or not route_mentions_known_concept(route, self.kg_brain):
+            return None
+
+        self._socratic_active = False
+        raw_reply, organ_name, kg_trace = execute_cognitive_route(
+            route, self.kg_brain, self.working_memory
+        )
+        organ = cast("CognitiveOrgan", organ_name)
+        if organ == "honest_unknown":
+            note = "Honest Out-of-Memory Gate (No Hallucination)"
+        else:
+            self._remember_active(self.working_memory.active_concept)
+            note = _reasoning_confidence_note(organ, kg_trace)
+        trace = {**kg_trace, "route": route}
+        reply, b_calls = self._verbalize_with_broca(
+            user_text, {**trace, "organ": organ, "finding": raw_reply}, raw_reply, raw_mode=raw_mode
+        )
+        return self._record_turn(user_text, reply, organ, raw_mode, b_calls, note, trace)
+
+    def _kg_concept_facts(self, cid: str) -> dict[str, str]:
+        """Describe a causal-graph node that has no concept card in the main LTM."""
+        facts = {"define": self.kg_brain.concept_descs[cid]}
+        edges = self.kg_brain.edges.values()
+        effects = [f"{e.target} ({e.polarity:+d})" for e in edges if e.source == cid]
+        causes = [f"{e.source} ({e.polarity:+d})" for e in edges if e.target == cid]
+        if causes:
+            facts["driven by"] = ", ".join(causes)
+        if effects:
+            facts["drives"] = ", ".join(effects)
+        return facts
+
     def _route_with_wernicke(self, user_text: str, *, raw_mode: bool) -> tuple[dict[str, Any], int]:
         """Route user message via zero-LLM heuristics first, optionally refined by stateless Wernicke."""
-        known_laws = set(MECHANICAL_MATH_LAWS.keys()) & set(self.agent.known_concepts)
+        known_laws = self._known_laws()
         kg_nodes = set(self.kg_brain.concept_descs.keys())
 
         heur = _heuristic_route(
@@ -374,7 +524,7 @@ class UnifiedMontyChat:
         # Only invoke the stateless LLM Wernicke router on ambiguous free-form lookup turns
         # where no exact concept name or clear rule matched.
         has_exact_concept = (
-            _find_exact_concept_in_text(user_text, set(self.agent.known_concepts))
+            _find_exact_concept_in_text(user_text, set(self.agent.known_concepts) | kg_nodes)
             is not None
         )
         if (
@@ -462,8 +612,16 @@ class UnifiedMontyChat:
             raise ValueError("Message cannot be empty.")
 
         self.turn_count += 1
+        has_priority = self._heuristic_intent(clean) in _PRIORITY_INTENTS
+        self._resolution = self._resolve_discourse(clean, verbatim=has_priority)
+        if not has_priority:
+            reasoned = self._try_reasoning_skill(clean, raw_mode=raw_mode)
+            if reasoned is not None:
+                return reasoned
+
         llm_calls = 0
-        route, r_calls = self._route_with_wernicke(clean, raw_mode=raw_mode)
+        routed_text = self._text_for_legacy_routes(clean)
+        route, r_calls = self._route_with_wernicke(routed_text, raw_mode=raw_mode)
         llm_calls += r_calls
         intent = str(route.get("intent", "lookup"))
 
@@ -475,6 +633,7 @@ class UnifiedMontyChat:
         # --- ROUTE 1: Sleep Consolidation (NREM + REM Level-2 Schema Mining) ---
         if intent == "sleep":
             res = self.sleep_fn()
+            self.kg_brain.imprint_missing_concepts()
             schemas_mined = self.kg_brain.run_rem_schema_mining()
             self.facts_taught_since_sleep = 0
             raw_reply = (
@@ -602,6 +761,12 @@ class UnifiedMontyChat:
         if intent == "multihop":
             start_clue = str(route.get("start_clue") or self.active_concept or clean).strip()
             target_clue = str(route.get("target_clue") or "").strip()
+            pushed_down = bool(
+                re.search(
+                    r"\b(decreas|drop|fall|weaken|less|lower|reduc|stop|damag|goes\s+down)",
+                    start_clue.lower(),
+                )
+            )
 
             if target_clue:
                 proof = self.kg_brain.reason_multihop(
@@ -609,10 +774,7 @@ class UnifiedMontyChat:
                 )
                 if proof.found:
                     # Handle counterfactual decrease questions ("if X decreases") cleanly!
-                    if re.search(
-                        r"\b(decreas|drop|fall|weaken|less|lower|reduc|stop|damag|goes\s+down)",
-                        start_clue.lower(),
-                    ):
+                    if pushed_down:
                         proof.net_polarity = -proof.net_polarity
                         proof.net_direction = (
                             "increases" if proof.net_polarity > 0 else "decreases"
@@ -634,10 +796,21 @@ class UnifiedMontyChat:
                     return self._record_turn(
                         clean, reply, "multihop_reason", raw_mode, llm_calls,
                         f"{proof.hops}-hop signed proof ({proof.net_direction})",
-                        proof.to_dict(),
+                        {**proof.to_dict(), "start_polarity": -1 if pushed_down else 1},
                     )
             else:
                 spread = self.kg_brain.predict_downstream(start_clue, max_hops=4)
+                # "What about the opposite?" / "What if it drops?" push the resolved cause down.
+                spread_down = (
+                    self._resolution.had_resolutions and direction_from_phrase(routed_text) == -1
+                )
+                spread["start_polarity"] = -1 if spread_down else 1
+                if spread_down:
+                    for eff in spread["effects"]:
+                        eff["net_polarity"] = -eff["net_polarity"]
+                        eff["net_direction"] = (
+                            "increases" if eff["net_polarity"] > 0 else "decreases"
+                        )
                 if spread.get("effects"):
                     self._remember_active(spread["start_concept"])
                     eff_lines = "; ".join(
@@ -645,7 +818,8 @@ class UnifiedMontyChat:
                         for e in spread["effects"][:5]
                     )
                     raw_reply = (
-                        f"Monty spreading activation from {spread['start_concept']} (↑, 0 LLM thinking): "
+                        f"Monty spreading activation from {spread['start_concept']} "
+                        f"({'↓' if spread_down else '↑'}, 0 LLM thinking): "
                         f"{eff_lines}."
                     )
                     reply, b_calls = self._verbalize_with_broca(
@@ -687,7 +861,7 @@ class UnifiedMontyChat:
                 )
 
         # --- ROUTE 6: LTM Lookup / Identification + Socratic Clarification + Honest "I Don't Know" ---
-        query = str(route.get("resolved_query") or route.get("query") or clean)
+        query = str(route.get("resolved_query") or route.get("query") or routed_text)
 
         # O(words) exact concept name lookup (scales cleanly to 50,000+ concepts!)
         exact_cid = _find_exact_concept_in_text(query, set(self.agent.known_concepts))
@@ -711,6 +885,25 @@ class UnifiedMontyChat:
                 clean, reply, "ltm_lookup", raw_mode, llm_calls + b_calls,
                 f"Exact LTM Match ({exact_cid})",
                 {"concept_id": exact_cid, "family": card.get("family"), "facts": facts},
+            )
+
+        # Concepts known only to the causal graph (e.g. the swarm-fused brain) have no LTM card.
+        kg_cid = _find_exact_concept_in_text(query, set(self.kg_brain.concept_descs))
+        if kg_cid is not None:
+            self._socratic_active = False
+            self._remember_active(kg_cid)
+            facts = self._kg_concept_facts(kg_cid)
+            raw_reply = f"[{kg_cid} | causal graph] " + " ".join(
+                f"{role}: {txt}" for role, txt in facts.items()
+            )
+            trace = {"concept_id": kg_cid, "family": "causal_graph", "facts": facts}
+            reply, b_calls = self._verbalize_with_broca(
+                clean, {"organ": "ltm_lookup", **trace}, raw_reply, raw_mode=raw_mode
+            )
+            return self._record_turn(
+                clean, reply, "ltm_lookup", raw_mode, llm_calls + b_calls,
+                f"Exact Causal Graph Match ({kg_cid})",
+                trace,
             )
 
         # Otherwise run Monty's multi-column cortical lookup!
@@ -991,6 +1184,20 @@ class UnifiedMontyChat:
         confidence_note: str,
         brain_trace: dict[str, Any],
     ) -> ChatTurnResult:
+        if organ in _DISCOURSE_ORGANS:
+            self.working_memory.update_from_answer(
+                skill=organ,
+                # Two tied candidates are both in focus; neither is the active concept yet.
+                active_concept=None if organ == "socratic_clarify" else self.active_concept,
+                result_data=brain_trace,
+                kg_brain=self.kg_brain,
+            )
+        brain_trace = {
+            **brain_trace,
+            "resolved_text": self._resolution.resolved_text,
+            "reference_resolutions": [r.to_dict() for r in self._resolution.resolutions],
+            "working_memory": self.working_memory.snapshot(),
+        }
         res = ChatTurnResult(
             turn=self.turn_count,
             user_text=user_text,

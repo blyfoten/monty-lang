@@ -40,6 +40,7 @@ All CLI commands automatically read `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOC
 uv run monty-lang build-10k-brain --count 10000 --backend vertex
 
 # Launch the Glass-Box Web Playground (http://127.0.0.1:8765 + /architecture)
+# Chat auto-loads the swarm-fused causal + REM schema brain (disable with --no-understanding)
 uv run monty-lang playground --backend vertex --brain runs/brains/monty_10k_real_brain.pkl
 
 # Run Autonomous Curious Monty Explorer on any topic (dynamic stopping + counterfactual checks)

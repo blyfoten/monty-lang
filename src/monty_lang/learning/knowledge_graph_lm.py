@@ -22,7 +22,7 @@ import json
 import pickle
 import re
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -344,9 +344,16 @@ class ConnectedMontyBrain:
         *,
         doc_id: str = "doc",
         hint_triples: list[dict[str, Any]] | None = None,
+        trust_hints: bool = False,
     ) -> ReadParagraphOutcome:
-        """Autonomously read raw prose, check against LTM for contradictions, and wire signed edges."""
-        triples = self._extract_triples_from_prose(text, hint_triples=hint_triples)
+        """Autonomously read raw prose, check against LTM for contradictions, and wire signed edges.
+
+        ``trust_hints=True`` uses ``hint_triples`` as-is on every backend (0 LLM chat calls).
+        """
+        if trust_hints and hint_triples is not None:
+            triples = hint_triples
+        else:
+            triples = self._extract_triples_from_prose(text, hint_triples=hint_triples)
         committed: list[dict[str, Any]] = []
         reinforced: list[dict[str, Any]] = []
         quarantined: list[dict[str, Any]] = []
@@ -565,8 +572,13 @@ class ConnectedMontyBrain:
         other: ConnectedMontyBrain,
         *,
         semantic_fusion: bool = True,
+        imprint_cortex: bool = True,
     ) -> dict[str, Any]:
-        """Merge another forked ConnectedMontyBrain with semantic entity fusion & consensus tracking."""
+        """Merge another forked ConnectedMontyBrain with semantic entity fusion & consensus tracking.
+
+        ``imprint_cortex=False`` merges only the symbolic graph and ``other``'s mined schemas, so
+        nothing is embedded. Call ``imprint_missing_concepts()`` later to add the columns.
+        """
         remap, fused_entities = self._resolve_merge_fusion_map(
             other, semantic_fusion=semantic_fusion
         )
@@ -579,10 +591,8 @@ class ConnectedMontyBrain:
             elif len(desc) > len(self.concept_descs[cid]):
                 self.concept_descs[cid] = desc
             # Also copy into cortical agent so zero-LLM grounding sees merged concepts!
-            if cid not in self.agent.known_concepts:
-                self.agent.start_episode(mode="train", target_name=cid)
-                self.agent.step_text("identity", f"{cid.replace('_', ' ')}: {desc}")
-                self.agent.end_episode()
+            if imprint_cortex and cid not in self.agent.known_concepts:
+                self._imprint_identity(cid, desc)
 
         for raw_cid, t_lbl in other.concept_types.items():
             cid = remap.get(raw_cid, raw_cid)
@@ -661,7 +671,16 @@ class ConnectedMontyBrain:
                 self.quarantined_contradictions.append(ev)
                 cross_model_conflicts.append(asdict(ev))
 
-        schemas_after = self.run_rem_schema_mining()
+        if imprint_cortex:
+            schemas_count = len(self.run_rem_schema_mining())
+        else:
+            # Prototype vectors belong to the other brain's embedding space; drop them until the
+            # next REM pass re-mines the schemas in this brain's own space.
+            for sid, schema in other.schemas.items():
+                self.schemas.setdefault(
+                    sid, replace(schema, prototype_vec=None, topic_prototype_vec=None)
+                )
+            schemas_count = len(self.schemas)
         return {
             "new_nodes": new_nodes,
             "fused_entities": fused_entities,
@@ -669,8 +688,21 @@ class ConnectedMontyBrain:
             "consensus_reinforced": consensus_reinforced,
             "cross_model_consensus": cross_model_consensus,
             "cross_model_conflicts": cross_model_conflicts,
-            "schemas_after_merge": len(schemas_after),
+            "schemas_after_merge": schemas_count,
         }
+
+    def _imprint_identity(self, cid: str, desc: str) -> None:
+        self.agent.start_episode(mode="train", target_name=cid)
+        self.agent.step_text("identity", f"{cid.replace('_', ' ')}: {desc}")
+        self.agent.end_episode()
+
+    def imprint_missing_concepts(self) -> int:
+        """Train cortical columns on graph nodes that so far exist only symbolically."""
+        known = set(self.agent.known_concepts)
+        missing = [cid for cid in self.concept_descs if cid not in known]
+        for cid in missing:
+            self._imprint_identity(cid, self.concept_descs[cid])
+        return len(missing)
 
     def ground_concept(self, clue_text: str) -> tuple[str | None, float]:
         """Map a paraphrased description onto an LTM node using Monty's cortical columns (0 LLM calls)."""

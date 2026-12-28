@@ -385,6 +385,16 @@
           <button class="sm amber" onclick="sendChatPreset('How does a Wankel rotary engine work?')">Unknown -> 10-Step Learn!</button>
         </div>
 
+        <div class="row" style="margin-bottom:10px;">
+          <span class="muted">Test understanding:</span>
+          <button class="sm" onclick="sendChatPreset('Why did auger speed drop and how do I fix it?')">Diagnose</button>
+          <button class="sm" onclick="sendChatPreset('Compare solar heater and cryo chiller')">Compare Causes</button>
+          <button class="sm" onclick="sendChatPreset('vortel ring is to ice friction as zorblax coil is to ?')">Analogy</button>
+          <button class="sm" onclick="sendChatPreset('Does brine jacket really increase ice friction?')">Catch a Lie</button>
+          <button class="sm" onclick="sendChatPreset('What about the opposite?')">Follow up: the opposite?</button>
+        </div>
+        <div id="understandingBrain" class="muted" style="margin-bottom:8px;font-size:11px;font-family:var(--mono);"></div>
+
         <div id="chatMessages" style="min-height:280px;max-height:470px;overflow-y:auto;padding:8px;background:#0d1326;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;">
           <div class="muted" style="padding:10px;">
             Hi! I'm Monty. Ask me about anything in my Long-Term Memory, teach me something brand new, try to contradict a physics law, ask a multi-hop "what happens if..." question, or give me an equation to solve.
@@ -947,6 +957,7 @@ function esc(s) {
 
 function renderState(st) {
   STATE = st;
+  renderUnderstandingBrain(st.understanding_brain);
   document.getElementById('statConcepts').textContent = st.concepts_count;
   document.getElementById('statNovel').textContent = st.novel_count;
   document.getElementById('statLms').textContent = st.num_lms;
@@ -1644,6 +1655,10 @@ function renderChatHistory(history) {
     auto_curiosity_learn: '#34d399',
     honest_unknown: '#94a3b8',
     sleep_consolidate: '#a78bfa',
+    root_cause_diagnosis: '#fb923c',
+    competing_causes: '#fbbf24',
+    structural_analogy: '#c084fc',
+    claim_verification: '#2dd4bf',
   };
   const driveCol = {
     schema_slot_fill: '#c084fc',
@@ -1724,6 +1739,7 @@ function renderChatHistory(history) {
               <span class="muted">${esc(h.confidence_note)}</span>
               <span class="muted">· ${esc(modeTag)}</span>
             </div>
+            ${renderReferenceTrace(h.brain_trace)}
             <div>${esc(h.reply)}</div>
             ${extraLearnHtml}
             <details style="margin-top:6px;">
@@ -1735,6 +1751,28 @@ function renderChatHistory(history) {
       </div>`;
   }).join('');
   box.scrollTop = box.scrollHeight;
+}
+
+// Show how Monty resolved "it" / "that" / "the opposite", plus the entities now in working memory.
+function renderReferenceTrace(trace) {
+  const refs = trace?.reference_resolutions || [];
+  const ents = trace?.working_memory?.entities || [];
+  const refHtml = refs.map(r =>
+    `<div title="${esc(r.reason)}" style="font-size:11px;font-family:var(--mono);color:#7dd3fc;">↪ "${esc(r.reference)}" = <b>${esc(r.resolved_to)}</b></div>`
+  ).join('');
+  const memHtml = ents.length
+    ? `<div class="muted" style="font-size:10.5px;font-family:var(--mono);">Working memory: ${ents.slice(0, 4).map(e => `${esc(e.entity_id)} (${esc(e.role)})`).join(' · ')}</div>`
+    : '';
+  return (refHtml || memHtml) ? `<div style="margin-bottom:5px;">${refHtml}${memHtml}</div>` : '';
+}
+
+function renderUnderstandingBrain(info) {
+  const el = document.getElementById('understandingBrain');
+  if (!info || !info.enabled) { el.textContent = 'Understanding brain: off'; el.title = ''; return; }
+  if (!info.loaded) { el.textContent = 'Understanding brain: auto-loads on first chat (0 LLM)'; el.title = ''; return; }
+  const s = info.summary;
+  el.textContent = `Understanding brain: ${s.forks.length} swarm forks fused · ${s.fused_entities.length} aliases merged · ${s.nodes} nodes / ${s.edges} causal edges · ${s.schemas_mined.length} REM schemas · ${s.llm_chat_calls} LLM`;
+  el.title = s.fused_entities.map(f => `${f.incoming} → ${f.canonical}`).join('\n');
 }
 
 function sendChatPreset(txt) {

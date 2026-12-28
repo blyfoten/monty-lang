@@ -85,6 +85,10 @@ from monty_lang.pipelines.motor_math_agent import (
     MotorMathAgent,
     build_training_problems,
 )
+from monty_lang.pipelines.swarm_understanding import (
+    SwarmFusionSummary,
+    build_swarm_fused_understanding_brain,
+)
 from monty_lang.pipelines.unified_chat import UnifiedMontyChat
 from monty_lang.sensors.audio_cochlea import (
     SAMPLE_RATE,
@@ -220,6 +224,7 @@ class PlaygroundSession:
         *,
         initial_brain: str | Path | None = None,
         runs_root: str | Path = Path("runs"),
+        auto_load_understanding: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self.base_cfg = bridge_cfg
@@ -243,6 +248,8 @@ class PlaygroundSession:
             dict(c) for c in AUDIO_BENCHMARK_CONCEPTS
         ]
         self.kg_brain: ConnectedMontyBrain | None = None
+        self.auto_load_understanding = auto_load_understanding
+        self.understanding_summary: SwarmFusionSummary | None = None
         self.unified_chat: UnifiedMontyChat | None = None
         self.forager: ContinuousCuriosityForager | None = None
 
@@ -537,6 +544,13 @@ class PlaygroundSession:
             "visited_roles": self.visited_roles,
             "telemetry": self._snapshot_telemetry(),
             "dream_links": self.dream_links[:16],
+            "understanding_brain": {
+                "enabled": self.auto_load_understanding,
+                "loaded": self.understanding_summary is not None,
+                "summary": (
+                    self.understanding_summary.to_dict() if self.understanding_summary else None
+                ),
+            },
             "schemas_count": len(self.kg_brain.schemas) if self.kg_brain is not None else 0,
             "schemas": (
                 [s.to_summary_dict() for s in self.kg_brain.schemas.values()]
@@ -1246,8 +1260,32 @@ class PlaygroundSession:
     # Tab 6: Autonomous Raw-Text Reader & Multi-Hop Reasoning (Connected LTM)
     # -----------------------------------------------------------------------
     def _ensure_kg_brain(self) -> ConnectedMontyBrain:
-        if self.kg_brain is not None:
-            return self.kg_brain
+        if self.kg_brain is None:
+            kg = self._load_vespera_brain()
+            if self.auto_load_understanding:
+                self._merge_understanding_brain(kg)
+            self.kg_brain = kg
+        return self.kg_brain
+
+    def _merge_understanding_brain(self, kg: ConnectedMontyBrain) -> None:
+        """Merge the swarm-fused understanding brain into ``kg`` without any network calls."""
+        is_mock = self.bridge.config.backend == "mock"
+        offline = (
+            self.bridge
+            if is_mock
+            else LLMBridge(
+                LLMBridgeConfig(backend="mock", embedding_dim=self.bridge.config.embedding_dim)
+            )
+        )
+        understanding, summary = build_swarm_fused_understanding_brain(offline)
+        # Entity names are already canonical, so exact IDs suffice. On a live backend the merge is
+        # symbolic; the cortical columns are imprinted at the next explicit sleep.
+        kg.merge_from(understanding, semantic_fusion=False, imprint_cortex=is_mock)
+        if is_mock:
+            kg.run_nrem_sleep()
+        self.understanding_summary = summary
+
+    def _load_vespera_brain(self) -> ConnectedMontyBrain:
         kg = ConnectedMontyBrain(
             self.bridge,
             num_lms=3,
@@ -1259,11 +1297,10 @@ class PlaygroundSession:
         if default_kg.exists():
             try:
                 kg.load(default_kg)
-                self.kg_brain = kg
                 return kg
             except (OSError, pickle.UnpicklingError, KeyError, ValueError) as exc:
                 logger.warning("Could not load cached connected brain: %s", exc)
-        # Otherwise seed cleanly with Vespera's 13 raw docs (fast deterministic hints in mock, or cached load)
+        # Otherwise seed cleanly with Vespera's 13 raw docs (gold causal triples, 0 LLM chat calls)
         for doc in VESPERA_RAW_DOCUMENTS:
             hint = [
                 {
@@ -1276,9 +1313,8 @@ class PlaygroundSession:
                     "evidence": doc.text,
                 }
             ]
-            kg.read_paragraph(doc.text, doc_id=doc.doc_id, hint_triples=hint)
+            kg.read_paragraph(doc.text, doc_id=doc.doc_id, hint_triples=hint, trust_hints=True)
         kg.run_nrem_sleep()
-        self.kg_brain = kg
         return kg
 
     def get_kg_state(self) -> dict[str, Any]:

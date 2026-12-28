@@ -961,6 +961,10 @@ def playground(
         Path | None,
         typer.Option(help="Initial brain .pkl to load (auto-discovers runs/brains/*.pkl if omitted)."),
     ] = None,
+    understanding: Annotated[
+        bool,
+        typer.Option(help="Auto-load the swarm-fused causal + REM schema brain on first chat."),
+    ] = True,
     host: Annotated[str, typer.Option(help="Bind address.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="HTTP port.")] = 8765,
 ) -> None:
@@ -974,7 +978,7 @@ def playground(
         embedding_dim=256,
         base_url=base_url,
     )
-    session = PlaygroundSession(cfg, initial_brain=brain)
+    session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
     server = start_playground_server(session, host=host, port=port)
     st = session.get_state()
     console.rule("[bold green]Monty Glass-Box Web Playground")
