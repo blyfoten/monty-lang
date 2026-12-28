@@ -51,6 +51,7 @@ from monty_lang.learning.event_alignment import (
     SurfaceMention,
 )
 from monty_lang.learning.language_agent import HypothesisSnapshot
+from monty_lang.learning.object_frame_inducer import ObjectExemplar, ObjectFrameInducer
 from monty_lang.learning.schema_columns import read_schemas, write_schemas
 from monty_lang.learning.schema_induction import (
     Level2Schema,
@@ -70,6 +71,13 @@ from monty_lang.storage.event_frames import (
     EventFrameStore,
     InstanceComparison,
     RoleQueryResult,
+)
+from monty_lang.storage.object_frames import (
+    EmissionPrediction,
+    HypothesisScore,
+    ObjectFrameStore,
+    PoseRecord,
+    TransitionPrediction,
 )
 from monty_lang.storage.role_binding import RolePermutationTable
 
@@ -1080,6 +1088,69 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         self, instance_a: int, instance_b: int
     ) -> InstanceComparison:
         return self.store.compare_event_instances(instance_a, instance_b)
+
+
+    @property
+    def object_frames(self) -> ObjectFrameStore:
+        return self.store.object_frames
+
+    def consolidate_object_frames(
+        self,
+        exemplars: Iterable[ObjectExemplar],
+        *,
+        min_frame_support: int = 1,
+        min_pose_support: int = 2,
+        merge_emission_threshold: float = 0.80,
+        merge_transition_threshold: float = 0.80,
+        max_merge_cooccurrence: float = 0.25,
+        persist: bool = True,
+    ) -> ObjectFrameStore:
+        """Induce Stage 4 object-centric reference frames from exemplars (0 LLMs)."""
+        inducer = ObjectFrameInducer()
+        inducer.observe_corpus(exemplars)
+        of_store = inducer.consolidate(
+            min_frame_support=min_frame_support,
+            min_pose_support=min_pose_support,
+            merge_emission_threshold=merge_emission_threshold,
+            merge_transition_threshold=merge_transition_threshold,
+            max_merge_cooccurrence=max_merge_cooccurrence,
+        )
+        self.store.set_object_frames(of_store, persist=persist)
+        return self.store.object_frames
+
+    def lookup_object_pose(self, frame_id: int, pose_id: int) -> PoseRecord | None:
+        return self.store.lookup_object_pose(frame_id, pose_id)
+
+    def move_object_pose(self, pose_id: int, action_id: int) -> tuple[TransitionPrediction, ...]:
+        return self.store.move_object_pose(pose_id, action_id)
+
+    def predict_object_emissions(
+        self,
+        pose_id: int,
+        observed_pose_features: Mapping[int, int] | Sequence[tuple[int, int]] | None = None,
+        *,
+        use_dependencies: bool = True,
+    ) -> tuple[EmissionPrediction, ...]:
+        return self.store.predict_object_emissions(
+            pose_id,
+            observed_pose_features,
+            use_dependencies=use_dependencies,
+        )
+
+    def score_object_hypotheses(
+        self,
+        hypotheses: Sequence[tuple[int, int]],
+        observations: int | Sequence[int] | Mapping[int, int],
+        *,
+        context_pose_features: Mapping[int, int] | None = None,
+        use_dependencies: bool = True,
+    ) -> list[HypothesisScore]:
+        return self.store.score_object_hypotheses(
+            hypotheses,
+            observations,
+            context_pose_features=context_pose_features,
+            use_dependencies=use_dependencies,
+        )
 
     def graph_summary(self) -> dict[str, Any]:
         """The whole graph, or the most reinforced part of a large one."""

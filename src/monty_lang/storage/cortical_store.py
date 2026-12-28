@@ -49,6 +49,13 @@ from monty_lang.storage.metadata import (
     StoreLockedError,
     fsync_file,
 )
+from monty_lang.storage.object_frames import (
+    EmissionPrediction,
+    HypothesisScore,
+    ObjectFrameStore,
+    PoseRecord,
+    TransitionPrediction,
+)
 from monty_lang.storage.overlay import DEAD, LEVEL2, NOVEL, Node, Overlay
 from monty_lang.storage.quantized_memmap import (
     CODE_DTYPES,
@@ -190,6 +197,7 @@ class CorticalStore:
         self._log: HotLog | None = None
         self._role_binding: RolePermutationTable | None = None
         self._event_frames: EventFrameStore | None = None
+        self._object_frames: ObjectFrameStore | None = None
         # Tests set this to interrupt compaction at a named step.
         self._fault_hook: Callable[[str], None] = lambda step: None
 
@@ -406,6 +414,9 @@ class CorticalStore:
             if self._event_frames is not None:
                 self._event_frames.close()
                 self._event_frames = None
+            if self._object_frames is not None:
+                self._object_frames.close()
+                self._object_frames = None
             self._release_lock()
 
     def __enter__(self) -> Self:
@@ -931,6 +942,74 @@ class CorticalStore:
         self, instance_a: int, instance_b: int
     ) -> InstanceComparison:
         return self.event_frames.compare_event_instances(instance_a, instance_b)
+
+
+    @property
+    def object_frames(self) -> ObjectFrameStore:
+        """Stage 4 native mmap object-centric reference-frame store."""
+        if self._object_frames is None:
+            of_dir = self.path / "object_frames"
+            if ObjectFrameStore.exists(of_dir):
+                self._object_frames = ObjectFrameStore.open(of_dir, read_only=self.read_only)
+            else:
+                self._object_frames = ObjectFrameStore.empty()
+                self._object_frames.read_only = self.read_only
+        return self._object_frames
+
+    def set_object_frames(self, of_store: ObjectFrameStore, *, persist: bool = True) -> None:
+        """Attach a consolidated ObjectFrameStore and optionally persist to mmap files."""
+        if self._object_frames is not None:
+            self._object_frames.close()
+        if persist and not self.read_only:
+            of_dir = self.path / "object_frames"
+            of_store.save(of_dir)
+            self._object_frames = ObjectFrameStore.open(of_dir, read_only=False)
+        else:
+            self._object_frames = of_store
+
+    def save_object_frames(self) -> Path:
+        """Persist object-centric reference frames to native mmap files."""
+        if self.read_only:
+            raise PermissionError("Cannot save object frames on a read-only CorticalStore")
+        of_dir = self.path / "object_frames"
+        self.object_frames.save(of_dir)
+        self._object_frames.close()
+        self._object_frames = ObjectFrameStore.open(of_dir, read_only=False)
+        return of_dir
+
+    def lookup_object_pose(self, frame_id: int, pose_id: int) -> PoseRecord | None:
+        return self.object_frames.lookup_pose(frame_id, pose_id)
+
+    def move_object_pose(self, pose_id: int, action_id: int) -> tuple[TransitionPrediction, ...]:
+        return self.object_frames.move(pose_id, action_id)
+
+    def predict_object_emissions(
+        self,
+        pose_id: int,
+        observed_pose_features: Mapping[int, int] | Sequence[tuple[int, int]] | None = None,
+        *,
+        use_dependencies: bool = True,
+    ) -> tuple[EmissionPrediction, ...]:
+        return self.object_frames.predict_emissions(
+            pose_id,
+            observed_pose_features,
+            use_dependencies=use_dependencies,
+        )
+
+    def score_object_hypotheses(
+        self,
+        hypotheses: Sequence[tuple[int, int]],
+        observations: int | Sequence[int] | Mapping[int, int],
+        *,
+        context_pose_features: Mapping[int, int] | None = None,
+        use_dependencies: bool = True,
+    ) -> list[HypothesisScore]:
+        return self.object_frames.score_hypotheses(
+            hypotheses,
+            observations,
+            context_pose_features=context_pose_features,
+            use_dependencies=use_dependencies,
+        )
 
     @property
     def typed_synapses(self) -> TypedSynapses:
@@ -1800,7 +1879,7 @@ class CorticalStore:
                     if int(entry.stem.removeprefix("hot_")) >= self._manifest["first_log"]:
                         shutil.copyfile(entry, tmp / entry.name)
                 shutil.copyfile(self.path / MANIFEST, tmp / MANIFEST)
-                for sub in ("role_binding", "event_frames"):
+                for sub in ("role_binding", "event_frames", "object_frames"):
                     src_sub = self.path / sub
                     if src_sub.is_dir():
                         shutil.copytree(src_sub, tmp / sub, copy_function=_link_or_copy)

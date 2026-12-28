@@ -23,6 +23,14 @@ from monty_lang.storage.metadata import (
     StorageError,
     StoreLockedError,
 )
+from monty_lang.storage.object_frames import (
+    EmissionPrediction,
+    HypothesisScore,
+    ObjectFrameRecord,
+    ObjectFrameStore,
+    PoseRecord,
+    TransitionPrediction,
+)
 from monty_lang.storage.records import ConceptRecord, EdgeRecord
 from monty_lang.storage.role_binding import RolePermutationTable
 from monty_lang.storage.typed_synapses import TypedNeighbor, TypedSynapses
@@ -36,18 +44,24 @@ __all__ = [
     "ConstructionRecord",
     "CorticalStore",
     "EdgeRecord",
+    "EmissionPrediction",
     "EncoderMetadata",
     "EventFrameRecord",
     "EventFrameStore",
     "EventInstanceRecord",
+    "HypothesisScore",
     "IncompatibleVectorSpaceError",
     "InstanceComparison",
+    "ObjectFrameRecord",
+    "ObjectFrameStore",
+    "PoseRecord",
     "RolePermutationTable",
     "RoleQueryResult",
     "SearchHit",
     "StorageCorruptionError",
     "StorageError",
     "StoreLockedError",
+    "TransitionPrediction",
     "TypedNeighbor",
     "TypedSynapses",
 ]
