@@ -1,5 +1,11 @@
 """Cortical brain memory: mapped prototypes, SDR index, signed synapses, symbols, hot delta."""
 
+from monty_lang.storage.action_models import (
+    ActionModelRecord,
+    ActionModelStore,
+    ActionOutcomeRecord,
+    HypothesisBeam,
+)
 from monty_lang.storage.cortical_store import (
     DEFAULT_ROLE,
     CompactionReport,
@@ -37,6 +43,9 @@ from monty_lang.storage.typed_synapses import TypedNeighbor, TypedSynapses
 
 __all__ = [
     "DEFAULT_ROLE",
+    "ActionModelRecord",
+    "ActionModelStore",
+    "ActionOutcomeRecord",
     "AlignmentRecord",
     "ClaimVerification",
     "CompactionReport",
@@ -49,6 +58,7 @@ __all__ = [
     "EventFrameRecord",
     "EventFrameStore",
     "EventInstanceRecord",
+    "HypothesisBeam",
     "HypothesisScore",
     "IncompatibleVectorSpaceError",
     "InstanceComparison",

@@ -24,9 +24,21 @@ import numpy as np
 import numpy.typing as npt
 
 from monty_lang.envs.sympy_verifier import PERTURBATION_UP_ROLE
+from monty_lang.learning.active_inference import (
+    ActiveEnvironment,
+    ActiveInferenceConfig,
+    ActiveInferenceEngine,
+    PolicyName,
+    RecognitionResult,
+)
 from monty_lang.learning.cognitive_roles import (
     UNIVERSAL_TO_LEGACY,
     resolve_role_for_ltm,
+)
+from monty_lang.learning.column_voting import (
+    CalibratedColumnVoter,
+    MultiModalObservation,
+    VotingResult,
 )
 from monty_lang.learning.cortical_intent import (
     Finder,
@@ -66,6 +78,7 @@ from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
 from monty_lang.naming import slugify as _slugify
 from monty_lang.storage import DEFAULT_ROLE, CorticalStore, EncoderMetadata
+from monty_lang.storage.action_models import ActionModelStore
 from monty_lang.storage.event_frames import (
     ClaimVerification,
     EventFrameStore,
@@ -1151,6 +1164,59 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
             context_pose_features=context_pose_features,
             use_dependencies=use_dependencies,
         )
+
+    def compile_action_models(
+        self,
+        *,
+        action_costs: Mapping[str, float] | None = None,
+        default_cost: float = 1.0,
+        default_reliability: float = 0.95,
+        persist: bool = True,
+    ) -> ActionModelStore:
+        """Compile Stage 5 mmap ActionModelStore from Stage 4 object frames (0 LLMs)."""
+        am_store = ActionModelStore.from_object_frames(
+            self.store.object_frames,
+            action_costs=action_costs,
+            default_cost=default_cost,
+            default_reliability=default_reliability,
+        )
+        self.store.set_action_models(am_store, persist=persist)
+        return self.store.action_models
+
+    def recognize_active(
+        self,
+        env: ActiveEnvironment,
+        *,
+        initial_pose: str | None = "root",
+        policy: PolicyName = "eig",
+        max_steps: int = 10,
+        config: ActiveInferenceConfig | None = None,
+        record_trace: bool = False,
+    ) -> RecognitionResult:
+        """Run Stage 5 closed-loop active hypothesis testing over compiled action models."""
+        engine = ActiveInferenceEngine(
+            self.store.action_models,
+            object_frames=self.store.object_frames if self.store.object_frames.num_frames > 0 else None,
+            config=config,
+        )
+        return engine.recognize(
+            env,
+            initial_pose=initial_pose,
+            policy=policy,
+            max_steps=max_steps,
+            record_trace=record_trace,
+        )
+
+    def vote_columns(
+        self,
+        observation: MultiModalObservation,
+        candidates: Sequence[str],
+        *,
+        voter: CalibratedColumnVoter,
+        rounds: int | None = None,
+    ) -> VotingResult:
+        """Run Stage 5 3-column calibrated probabilistic voting."""
+        return voter.vote(observation, candidates, rounds=rounds)
 
     def graph_summary(self) -> dict[str, Any]:
         """The whole graph, or the most reinforced part of a large one."""

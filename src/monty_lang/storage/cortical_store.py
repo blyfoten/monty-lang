@@ -33,6 +33,7 @@ from typing import Any, Literal, NamedTuple, Self
 import numpy as np
 import numpy.typing as npt
 
+from monty_lang.storage.action_models import ActionModelStore
 from monty_lang.storage.delta import DeltaBuffer, DeltaView
 from monty_lang.storage.event_frames import (
     ClaimVerification,
@@ -198,6 +199,7 @@ class CorticalStore:
         self._role_binding: RolePermutationTable | None = None
         self._event_frames: EventFrameStore | None = None
         self._object_frames: ObjectFrameStore | None = None
+        self._action_models: ActionModelStore | None = None
         # Tests set this to interrupt compaction at a named step.
         self._fault_hook: Callable[[str], None] = lambda step: None
 
@@ -417,6 +419,9 @@ class CorticalStore:
             if self._object_frames is not None:
                 self._object_frames.close()
                 self._object_frames = None
+            if self._action_models is not None:
+                self._action_models.close()
+                self._action_models = None
             self._release_lock()
 
     def __enter__(self) -> Self:
@@ -976,6 +981,39 @@ class CorticalStore:
         self._object_frames.close()
         self._object_frames = ObjectFrameStore.open(of_dir, read_only=False)
         return of_dir
+
+    @property
+    def action_models(self) -> ActionModelStore:
+        """Stage 5 native mmap compiled action-outcome statistics store."""
+        if self._action_models is None:
+            am_dir = self.path / "action_models"
+            if ActionModelStore.exists(am_dir):
+                self._action_models = ActionModelStore.open(am_dir, read_only=self.read_only)
+            else:
+                self._action_models = ActionModelStore.empty()
+                self._action_models.read_only = self.read_only
+        return self._action_models
+
+    def set_action_models(self, am_store: ActionModelStore, *, persist: bool = True) -> None:
+        """Attach a compiled ActionModelStore and optionally persist to mmap files."""
+        if self._action_models is not None:
+            self._action_models.close()
+        if persist and not self.read_only:
+            am_dir = self.path / "action_models"
+            am_store.save(am_dir)
+            self._action_models = ActionModelStore.open(am_dir, read_only=False)
+        else:
+            self._action_models = am_store
+
+    def save_action_models(self) -> Path:
+        """Persist Stage 5 action models to native mmap files."""
+        if self.read_only:
+            raise PermissionError("Cannot save action models on a read-only CorticalStore")
+        am_dir = self.path / "action_models"
+        self.action_models.save(am_dir)
+        self._action_models.close()
+        self._action_models = ActionModelStore.open(am_dir, read_only=False)
+        return am_dir
 
     def lookup_object_pose(self, frame_id: int, pose_id: int) -> PoseRecord | None:
         return self.object_frames.lookup_pose(frame_id, pose_id)
@@ -1879,7 +1917,7 @@ class CorticalStore:
                     if int(entry.stem.removeprefix("hot_")) >= self._manifest["first_log"]:
                         shutil.copyfile(entry, tmp / entry.name)
                 shutil.copyfile(self.path / MANIFEST, tmp / MANIFEST)
-                for sub in ("role_binding", "event_frames", "object_frames"):
+                for sub in ("role_binding", "event_frames", "object_frames", "action_models"):
                     src_sub = self.path / sub
                     if src_sub.is_dir():
                         shutil.copytree(src_sub, tmp / sub, copy_function=_link_or_copy)
