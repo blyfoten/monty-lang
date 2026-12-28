@@ -72,6 +72,8 @@ class CorpusItem:
     edges: list[tuple[str, str, int]] = field(default_factory=list)
     # (source key, target key, relation, polarity), resolved after the whole corpus is read
     keyed_edges: list[tuple[str, str, str, int]] = field(default_factory=list)
+    # (target title, weight) Wikipedia links and categories, resolved to synapses after the read
+    links: list[tuple[str, float, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -87,7 +89,10 @@ class IngestReport:
     edges_unresolved: int = 0
     contradictions: int = 0
     resumed_after: int = 0
+    wiki_synapses: int = 0
+    wiki_links_unresolved: int = 0
     embed_and_store_seconds: float = 0.0
+    synapse_seconds: float = 0.0
     compact_seconds: float = 0.0
     remote_calls: int = 0
     store: dict[str, Any] = field(default_factory=dict)
@@ -188,6 +193,137 @@ def wikitext_lead(wikitext: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+
+# A disambiguation template standing on its own: ``{{disambig}}``, ``{{disambiguation|...}}``,
+# ``{{hndis}}``, ``{{geodis}}``. Inline cleanup tags such as ``{{Disambiguation needed}}`` and
+# hatnotes such as ``{{other uses}}`` or ``{{about}}`` do not match.
+_DISAMBIG_TEMPLATE = re.compile(
+    r"\{\{\s*(?:disambig(?:uation)?|disamb|hndis|geodis|(?:human|place) name disambiguation)"
+    r"\s*(?:\|[^{}]*)?\}\}",
+    re.IGNORECASE,
+)
+_DISAMBIG_TITLE = re.compile(r"\(\s*disambiguation\s*\)\s*$", re.IGNORECASE)
+# Opening prose that announces a list of meanings instead of defining the subject.
+_DISAMBIG_INTRO = re.compile(
+    r"\b(?:may|might|can|could|must)\s+(?:also\s+)?(?:refer|mean|stand|signify)\b"
+    r"|\b(?:may|might|can|could)\s+be\b\s*(?::|any|one|either|several|a few)?"
+    r"|\b(?:several|many|multiple|different|various|numerous|following|two|three|four|five|six|"
+    r"seven|eight|nine|ten|twelve|twenty|more than one)\b[^.!?]{0,60}?"
+    r"\b(?:meanings?|uses|things|places|people|persons|names?|refer|senses|definitions)\b"
+    r"|\bname (?:of|for|given to) (?:several|many|multiple|\w+ (?:different|other))\b"
+    r"|\bthere (?:are|were|have been) \w+\b|\buses (?:of|for)\b|\bstands? for\b"
+    r"|\bdisambiguation\b|\b(?:is|are) the names? of\b",
+    re.IGNORECASE,
+)
+
+
+def is_disambiguation_page(title: str, wikitext: str) -> bool:
+    """True for pages that only list meanings, not for real articles with a disambiguation tag.
+
+    A title ending in ``(disambiguation)`` is always a disambiguation page. Otherwise a standalone
+    disambiguation template only counts when the opening prose (before the first list or section)
+    is missing or announces several meanings, so articles such as *Cup* that define their subject
+    and then list other meanings are kept.
+    """
+    if _DISAMBIG_TITLE.search(title):
+        return True
+    if not _DISAMBIG_TEMPLATE.search(wikitext):
+        return False
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", wikitext[:_MAX_WIKITEXT_CHARS], flags=re.DOTALL)
+    text = _strip_balanced(text, "{{", "}}")
+    text = _replace_links(text)
+    intro: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^[*#:;]", stripped) or re.match(r"^=+", stripped):
+            break
+        if stripped:
+            intro.append(stripped)
+    prose = html.unescape(re.sub(r"<[^<>]*>|'{2,}", "", " ".join(intro))).strip()
+    prose = re.sub(r"\s+", " ", prose)
+    if len(re.sub(r"[^\w]", "", prose)) < 3:
+        return True
+    # Only the opening sentence decides: a real article may define its subject and then say
+    # "X may also mean:" before listing other meanings.
+    first = re.split(r"(?<=[.!?])\s+", prose, maxsplit=1)[0]
+    if re.search(r"\bmeans\s*:\s*$|\brefers to\s*:\s*$", first, re.IGNORECASE):
+        return True
+    return bool(_DISAMBIG_INTRO.search(first))
+
+
+_SKIP_LINK_PREFIXES = frozenset({
+    "file", "image", "media", "wikipedia", "wp", "help", "template", "portal", "special",
+    "user", "user talk", "talk", "mediawiki", "module", "draft", "timedtext", "book",
+    "wiktionary", "wikt", "commons", "meta", "wikidata", "d", "q", "s", "b", "v", "n",
+    "voy", "species", "incubator", "mw", "c", "m",
+})
+_LANGUAGE_PREFIX = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]+)*$")
+
+
+def _top_level_links(text: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(position, body)`` of every top-level ``[[...]]`` link."""
+    depth, start = 0, 0
+    for m in re.finditer(r"\[\[|\]\]", text):
+        if m.group() == "[[":
+            if depth == 0:
+                start = m.end()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                yield start, text[start : m.start()]
+
+
+def _link_target(body: str) -> tuple[str, str] | None:
+    """``(kind, title)`` of a link body, or ``None`` when the link is not an article link."""
+    target = body.split("|", 1)[0].strip().lstrip(":").strip()
+    if not target or target.startswith("#"):
+        return None
+    target = target.split("#", 1)[0].strip()
+    kind = "link"
+    if ":" in target:
+        prefix, rest = target.split(":", 1)
+        key = re.sub(r"[\s_]+", " ", prefix.strip().lower())
+        if key == "category":
+            kind, target = "category", rest.strip()
+        elif key in _SKIP_LINK_PREFIXES or _LANGUAGE_PREFIX.match(key):
+            return None
+    target = re.sub(r"[\s_]+", " ", html.unescape(target)).strip()
+    if not target or not re.search(r"[^\W_]", target):
+        return None
+    return kind, target
+
+
+def extract_wikilinks(
+    wikitext: str, *, max_links: int = 40, max_categories: int = 8
+) -> list[tuple[str, float, str]]:
+    """Outgoing article links and categories of one page, in document order.
+
+    Links before the first section heading (the lead, including the infobox) weigh ``1.0`` and
+    later links ``0.5``. Categories weigh ``0.5``. Each target appears once, keeping its strongest
+    weight, and at most ``max_links`` article links and ``max_categories`` categories are kept.
+    """
+    text = wikitext[:_MAX_WIKITEXT_CHARS] if len(wikitext) > _MAX_WIKITEXT_CHARS else wikitext
+    text = re.sub(r"<!--.*?(?:-->|\Z)", lambda m: " " * len(m.group()), text, flags=re.DOTALL)
+    heading = re.search(r"^=+[^=\n]", text, flags=re.MULTILINE)
+    lead_end = heading.start() if heading else len(text)
+    best: dict[tuple[str, str], float] = {}
+    for position, body in _top_level_links(text):
+        parsed = _link_target(body)
+        if parsed is None:
+            continue
+        kind, target = parsed
+        weight = 0.5 if kind == "category" or position >= lead_end else 1.0
+        key = (kind, target.casefold())
+        if key not in best:
+            best[key] = weight
+        else:
+            best[key] = max(best[key], weight)
+    links = [(t, w, "wikilink") for (k, t), w in best.items() if k == "link"][:max_links]
+    categories = [(t, w, "category") for (k, t), w in best.items() if k == "category"][:max_categories]
+    return links + categories
+
+
 def read_wikipedia(fh: BinaryIO, report: IngestReport, *, language: str) -> Iterator[CorpusItem]:
     """Stream articles and redirects from a MediaWiki ``pages-articles`` XML dump."""
 
@@ -212,14 +348,14 @@ def read_wikipedia(fh: BinaryIO, report: IngestReport, *, language: str) -> Iter
         if redirect:
             yield CorpusItem(title, redirect_to=redirect)
             continue
-        is_disambiguation = title.endswith("(disambiguation)") or re.search(
-            r"\{\{\s*(?:disambig|disambiguation|hndis|geodis)\b", wikitext, re.IGNORECASE
-        )
-        lead = "" if is_disambiguation else wikitext_lead(wikitext)
+        lead = "" if is_disambiguation_page(title, wikitext) else wikitext_lead(wikitext)
         if not lead:
             report.skipped += 1
             continue
-        yield CorpusItem(title, lead, family="wikipedia", source_key=f"wiki:{language}:{title}")
+        yield CorpusItem(
+            title, lead, family="wikipedia", source_key=f"wiki:{language}:{title}",
+            links=extract_wikilinks(wikitext),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -476,15 +612,20 @@ def _concept_slug(name: str) -> str:
     return f"concept_{hashlib.blake2b(name.encode(), digest_size=4).hexdigest()}"
 
 
+_LINK_SPOOL = "wiki_links.tsv"
+
+
 def _to_records(
     items: list[CorpusItem], store: CorticalStore
-) -> tuple[list[ConceptRecord], list[EdgeRecord], list[tuple[str, str, str, int, str]]]:
+) -> tuple[
+    list[ConceptRecord], list[EdgeRecord], list[tuple[str, str, str, int, str]], list[tuple[str, str, float, str]]
+]:
     """Assign concept IDs without ever overwriting an unrelated concept of the same name."""
     unique = {item.source_key: item for item in items}
     known = store.by_source(unique)
     slugs = {key: _concept_slug(item.name) for key, item in unique.items()}
     taken = set(store.ids_of(slugs.values()))
-    records, edges, pending = [], [], []
+    records, edges, pending, links = [], [], [], []
     for key, item in unique.items():
         cid = known.get(key)
         if cid is None:
@@ -517,7 +658,46 @@ def _to_records(
                     )
                 )
         pending += [(s, t, relation, pol, key) for s, t, relation, pol in item.keyed_edges]
-    return records, edges, pending
+        links += [(cid, _concept_slug(t), weight, relation) for t, weight, relation in item.links]
+    return records, edges, pending, links
+
+
+def _resolve_wiki_links(store: CorticalStore, spool: Path) -> tuple[int, int]:
+    """Turn spooled Wikipedia links into synapses: ``(written, unresolved)``.
+
+    Runs after every article and redirect is stored, so a link resolves no matter where its target
+    (or a redirect alias of it) appears in the dump. Targets that are not concepts are looked up as
+    aliases; unknown or ambiguous targets are dropped, and no new concepts are created.
+    """
+    if not spool.is_file():
+        return 0, 0
+    best: dict[tuple[str, str], tuple[float, str]] = {}
+    unresolved = 0
+    cache: dict[str, str | None] = {}
+
+    def resolve(slug: str) -> str | None:
+        if slug not in cache:
+            if store.id_of(slug) is not None:
+                cache[slug] = slug
+            else:
+                cache[slug] = store.resolve_alias(slug)
+        return cache[slug]
+
+    with spool.open(encoding="utf-8") as fh:
+        for line in fh:
+            source, target, weight, relation = line.rstrip("\n").split("\t")
+            resolved = resolve(target)
+            if resolved is None or resolved == source or store.id_of(source) is None:
+                unresolved += 1
+                continue
+            key = (source, resolved)
+            value = (float(weight), relation)
+            if key not in best or value[0] > best[key][0]:
+                best[key] = value
+    edges = [(s, t, w, r) for (s, t), (w, r) in best.items()]
+    written = store.add_synapses(edges)
+    spool.unlink(missing_ok=True)
+    return written, unresolved
 
 
 def ingest_items(
@@ -552,6 +732,9 @@ def ingest_items(
     t0 = time.perf_counter()
 
     source = itertools.islice(items, report.resumed_after, limit)
+    spool = store.path / _LINK_SPOOL
+    if spool.exists() and report.resumed_after == 0:
+        spool.unlink()  # left over from an ingest that did not finish resolving
 
     def batches() -> Iterator[tuple[tuple[int, list[CorpusItem]], list[str]]]:
         seen = report.resumed_after
@@ -565,7 +748,7 @@ def ingest_items(
             yield (seen, batch), texts
 
     for (seen, batch), vectors in _embed_batches(batches(), bridge, workers):
-        records, edges, pending = _to_records(
+        records, edges, pending, links = _to_records(
             [i for i in batch if i.redirect_to is None], store
         )
         redirects = [
@@ -583,6 +766,9 @@ def ingest_items(
             keep_text=keep_text,
             progress=(progress_key, seen) if resume_key is not None else None,
         )
+        if links:
+            with spool.open("a", encoding="utf-8") as fh:
+                fh.writelines(f"{a}\t{b}\t{w}\t{r}\n" for a, b, w, r in links)
         report.items_read += len(batch)
         report.concepts_written += len(records)
         report.redirects += len(redirects)
@@ -591,6 +777,9 @@ def ingest_items(
 
     _, report.edges_unresolved = store.resolve_pending_edges()
     report.embed_and_store_seconds = round(time.perf_counter() - t0, 3)
+    t1 = time.perf_counter()
+    report.wiki_synapses, report.wiki_links_unresolved = _resolve_wiki_links(store, spool)
+    report.synapse_seconds = round(time.perf_counter() - t1, 3)
     compaction = store.compact()
     report.compact_seconds = compaction.seconds if compaction else 0.0
     report.edges_added = store.count("synapses") - edges_before

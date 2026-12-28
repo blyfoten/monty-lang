@@ -890,6 +890,37 @@ class CorticalStore:
                 self._tag(json.dumps(context, sort_keys=True)) if context else -1,
             )
 
+    def add_synapses(
+        self, edges: Iterable[tuple[str, str, float, str]], *, chunk: int = 100_000
+    ) -> int:
+        """Write many associative synapses ``(source, target, weight, relation)`` in bulk.
+
+        Both endpoints must already exist; unknown endpoints and self-loops are skipped, so no
+        concepts are created. Polarity is ``+1``. An existing synapse of the same polarity keeps
+        the larger weight; one of the opposite polarity is left untouched. Returns the number of
+        synapses written or strengthened. The writes are logged, so they survive a crash, and the
+        next ``compact()`` folds them into the memory-mapped CSR matrices.
+        """
+        written = 0
+        rows = list(edges)
+        for start in range(0, len(rows), chunk):
+            with self.transaction():
+                hot = self._hot
+                relations: dict[str, int] = {}
+                for source, target, weight, relation in rows[start : start + chunk]:
+                    a, b = hot.id_of(source), hot.id_of(target)
+                    if a is None or b is None or a == b:
+                        continue
+                    old = hot.synapses.get(a, b)
+                    if old is not None and (old.polarity != 1 or old.weight >= weight):
+                        continue
+                    if relation not in relations:
+                        relations[relation] = self._tag(relation)
+                    context = old.context if old is not None else -1
+                    self._do("syn", 0, a, b, 1, float(weight), relations[relation], context)
+                    written += 1
+        return written
+
     def delete_edge(self, source: str, target: str) -> bool:
         with self.transaction():
             a, b = self._hot.id_of(source), self._hot.id_of(target)

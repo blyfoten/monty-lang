@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from typer.testing import CliRunner
 
@@ -23,8 +24,10 @@ from monty_lang.pipelines.bulk_ingest import (
     CorpusItem,
     IngestReport,
     detect_format,
+    extract_wikilinks,
     ingest_corpus,
     ingest_items,
+    is_disambiguation_page,
     synthetic_items,
     wikitext_lead,
 )
@@ -365,3 +368,127 @@ def test_cli_reports_errors_plainly(tmp_path: Path) -> None:
         result = runner.invoke(app, args)
         assert result.exit_code != 0, args
         assert result.exception is None or isinstance(result.exception, SystemExit), args
+
+
+# -- Wikipedia synapses and the disambiguation filter -------------------------------------------
+
+
+def test_wikilink_extraction_weights_filters_and_cap() -> None:
+    text = (
+        "{{Infobox|country=[[Sweden]]}}\n"
+        "'''Stockholm''' is the [[capital]] of [[Sweden|the Swedish nation]]. "
+        "See [[stockholm|itself]], [[fr:Stockholm]], [[wikt:city|city]], [[#History]], "
+        "[[File:A.jpg|thumb|A [[caption link]]]], [[Template:Foo]], [[Help:Contents]].\n"
+        "== History ==\n"
+        "Founded by [[Birger Jarl]] near [[Capital|the capital]].\n"
+        "[[Category:Capitals in Europe]]\n[[Category:Stockholm| ]]\n"
+    )
+    links = extract_wikilinks(text)
+    assert links == [
+        ("sweden", 1.0, "wikilink"),
+        ("capital", 1.0, "wikilink"),  # lead wins over the later body mention
+        ("stockholm", 1.0, "wikilink"),
+        ("birger jarl", 0.5, "wikilink"),
+        ("capitals in europe", 0.5, "category"),
+        ("stockholm", 0.5, "category"),
+    ]
+    many = "Lead [[First]].\n== Body ==\n" + " ".join(f"[[Target {i}]]" for i in range(80))
+    many += " " + " ".join(f"[[Category:Cat {i}]]" for i in range(20))
+    capped = extract_wikilinks(many)
+    assert sum(k == "wikilink" for _, _, k in capped) == 40
+    assert sum(k == "category" for _, _, k in capped) == 8
+    assert capped[0] == ("first", 1.0, "wikilink")
+    assert capped[1] == ("target 0", 0.5, "wikilink")
+
+
+def test_disambiguation_filter_keeps_real_articles_with_tags() -> None:
+    creativity = (
+        "'''Creativity''' is the ability to make something new.\n"
+        "It is known as ingenuity{{Disambiguation needed|date=November 2026}} in economics."
+    )
+    cup = (
+        "{{wiktionary|cup}}\nA '''cup''' is any kind of [[container]] for drinking. These include:\n"
+        "#[[teacup]]\n'''Cup''' may also mean:\n#[[Measuring cup]]\n{{disambig}}"
+    )
+    hatnote = "{{other uses}}\n'''Wave''' is an oscillation. {{about|waves}}"
+    mercury = "{{wiktionary}}\n'''Mercury''' could mean:\n*[[Mercury (planet)]]\n{{disambig}}"
+    listing = "'''Britain''' may mean:\n* Great Britain\n{{disambiguation}}"
+    assert not is_disambiguation_page("Creativity", creativity)
+    assert not is_disambiguation_page("Cup", cup)
+    assert not is_disambiguation_page("Wave", hatnote)
+    assert is_disambiguation_page("Mercury", mercury)
+    assert is_disambiguation_page("Britain", listing)
+    assert is_disambiguation_page("Springfield (disambiguation)", "'''Springfield''' is a city.")
+
+
+def _linked_wiki() -> str:
+    return _wiki(
+        # Links forward to pages that appear later, and to a redirect alias.
+        _page(
+            "Alpha",
+            "'''Alpha''' links to [[Beta]] and [[Gamma alias]] and [[Alpha]] and [[Nowhere]].\n"
+            "== Later ==\n[[Delta]] and [[Category:Beta]].",
+        ),
+        _page("Beta", "'''Beta''' is the second letter."),
+        _page("Gamma", "'''Gamma''' is the third letter, after [[Beta]]."),
+        _page("Gamma alias", "#REDIRECT [[Gamma]]", redirect="Gamma"),
+        _page("Delta", "'''Delta''' is the fourth letter."),
+        _page("Cup", "A '''cup''' is a container.{{Disambiguation needed}}\n{{disambig}}"),
+        _page("Mercury", "'''Mercury''' could mean:\n*[[Beta]]\n{{disambiguation}}"),
+    )
+
+
+def test_wikipedia_links_become_csr_synapses(
+    tmp_path: Path, store: CorticalStore, bridge: LLMBridge
+) -> None:
+    path = tmp_path / "wiki.xml"
+    path.write_text(_linked_wiki())
+    report = ingest_corpus(store, bridge, path)
+    assert store.get("cup") is not None
+    assert store.get("mercury") is None
+    edges = {(e.source, e.target): e for e in store.iter_edges()}
+    assert ("alpha", "beta") in edges  # forward reference
+    assert ("alpha", "gamma") in edges  # redirect alias resolved
+    assert ("gamma", "beta") in edges
+    assert ("alpha", "alpha") not in edges  # self-loop dropped
+    assert edges["alpha", "beta"].polarity == 1
+    assert edges["alpha", "beta"].relation == "wikilink"
+    assert report.wiki_synapses == len(edges) >= 4
+    assert report.wiki_links_unresolved >= 1  # [[Nowhere]]
+    assert not (store.path / "wiki_links.tsv").exists()
+
+    store.compact()
+    store.close()
+    with CorticalStore.open(tmp_path / "brain", read_only=True) as cold:
+        alpha = cold.id_of("alpha")
+        beta = cold.id_of("beta")
+        assert alpha is not None and beta is not None
+        forward = {cold.label_of(n): syn.weight for n, syn in cold.synapses.neighbors(alpha)}
+        assert forward["beta"] == 1.0
+        assert forward["delta"] == 0.5
+        backward = {cold.label_of(n) for n, _ in cold.synapses.neighbors(beta, backward=True)}
+        assert {"alpha", "gamma"} <= backward
+        reached, pos, _ = cold.synapses.propagate(
+            np.array([alpha]), np.array([1.0]), np.array([0.0])
+        )
+        assert beta in reached.tolist() and float(pos.max()) > 0
+        reached2, _, _ = cold.synapses.propagate(reached, pos, np.zeros_like(pos))
+        assert cold.id_of("gamma") is not None
+        assert reached2.size >= 1
+
+
+def test_category_links_only_existing_concepts(
+    tmp_path: Path, store: CorticalStore, bridge: LLMBridge
+) -> None:
+    path = tmp_path / "wiki.xml"
+    path.write_text(
+        _wiki(
+            _page("Biology", "'''Biology''' studies life."),
+            _page("Cell", "'''Cell''' is the unit of life. [[Category:Biology]] [[Category:Missing topic]]"),
+        )
+    )
+    before_missing = None
+    ingest_corpus(store, bridge, path)
+    assert store.get_edge("cell", "biology") is not None
+    assert store.get_edge("cell", "biology").relation == "category"  # type: ignore[union-attr]
+    assert store.get("missing_topic") is before_missing
