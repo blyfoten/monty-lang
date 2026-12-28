@@ -1403,5 +1403,55 @@ def explore(
     console.print(f"[dim]Saved explored brain & transcript to {out_file}[/dim]")
 
 
+@app.command("understanding-proof")
+def understanding_proof_cmd(
+    backend: Annotated[BackendType, typer.Option(help="LLM/embedding backend.")] = "mock",
+    project: Annotated[str, typer.Option(help="GCP project ID (defaults to .env).")] = "",
+    location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
+    embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
+    base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
+    output_dir: Annotated[Path, typer.Option(help="Output directory for proof JSON.")] = Path("runs/understanding_proof"),
+) -> None:
+    """Run the 5-part 0-LLM Understanding Proof benchmark (Flat Vector vs Level-1 vs Full Monty)."""
+    from monty_lang.eval.understanding_proof import run_understanding_proof
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = LLMBridgeConfig(
+        backend=backend,
+        project=project,
+        location=location,
+        embedding_model=embedding_model,
+        embedding_dim=768 if backend == "vertex" else 256,
+        base_url=base_url,
+    )
+    bridge = LLMBridge(cfg)
+    console.rule(f"[bold green]0-LLM Understanding Proof Benchmark (backend={backend})")
+    rep = run_understanding_proof(bridge)
+
+    tbl = Table(title="Flat Low-Level Memory vs. Monty Level-1 vs. Full Monty (0 LLM Chat Calls!)")
+    tbl.add_column("Test")
+    tbl.add_column("Flat Vector", justify="right")
+    tbl.add_column("Monty L1 Only", justify="right")
+    tbl.add_column("Full Monty + REM", justify="right")
+    for t in rep.tests:
+        tbl.add_row(
+            t.title,
+            f"{t.flat_vector_acc * 100:.0f}%",
+            f"{t.monty_l1_acc * 100:.0f}%",
+            f"[bold green]{t.full_monty_acc * 100:.0f}%[/bold green]",
+        )
+    tbl.add_section()
+    tbl.add_row(
+        "[bold]OVERALL MEAN[/bold]",
+        f"[bold]{rep.overall_flat_vector_acc * 100:.1f}%[/bold]",
+        f"[bold]{rep.overall_monty_l1_acc * 100:.1f}%[/bold]",
+        f"[bold green]{rep.overall_full_monty_acc * 100:.1f}%[/bold green]",
+    )
+    console.print(tbl)
+    out_file = output_dir / "understanding_proof.json"
+    out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
+    console.print(f"[dim]Saved proof report to {out_file} ({rep.elapsed_seconds}s, 0 LLM chat calls)[/dim]")
+
+
 if __name__ == "__main__":
     app()

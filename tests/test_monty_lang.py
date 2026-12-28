@@ -1181,3 +1181,97 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
     assert final_status["llm_calls_used"] <= 5
     stopped = session.stop_forager()
     assert "forager" in stopped
+
+
+def test_understanding_proof_semantic_fusion_and_cortical_xray(tmp_path) -> None:
+    from monty_lang.eval.understanding_proof import run_understanding_proof
+    from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
+    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+    from monty_lang.llm_bridge.client import LLMBridge, LLMBridgeConfig
+    from monty_lang.web.server import PlaygroundSession
+
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=128)
+    bridge = LLMBridge(cfg)
+
+    # 1. Cross-fork semantic entity fusion (rotor_assembly_rotation -> rotor_rotation)
+    kg_a = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_b = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_a.concept_descs["rotor_rotation"] = "Spinning motion of the generator rotor shaft."
+    kg_a.concept_descs["alternating_current"] = "Oscillating electrical current induced in stator coils."
+    kg_a.edges[("rotor_rotation", "alternating_current")] = CausalEdge(
+        "rotor_rotation",
+        "alternating_current",
+        "induces",
+        1,
+        "Rotor rotation induces alternating current.",
+        "ep_a",
+        episodes=["ep_a"],
+        source_models=["model_a"],
+    )
+    kg_b.concept_descs["rotor_assembly_rotation"] = "Spinning motion of the turbine rotor assembly shaft."
+    kg_b.concept_descs["alternating_current"] = "Alternating electrical current generated in windings."
+    kg_b.edges[("rotor_assembly_rotation", "alternating_current")] = CausalEdge(
+        "rotor_assembly_rotation",
+        "alternating_current",
+        "induces",
+        1,
+        "Rotor assembly rotation induces alternating current.",
+        "ep_b",
+        episodes=["ep_b"],
+        source_models=["model_b"],
+    )
+    m_stats = kg_a.merge_from(kg_b, semantic_fusion=True)
+    assert any(
+        f["incoming"] == "rotor_assembly_rotation" and f["canonical"] == "rotor_rotation"
+        for f in m_stats["fused_entities"]
+    )
+    assert len(m_stats["cross_model_consensus"]) == 1
+
+    # 2. Full 5-part 0-LLM Understanding Proof benchmark
+    rep = run_understanding_proof(bridge)
+    assert rep.llm_chat_calls_at_test_time == 0
+    assert len(rep.tests) == 5
+    assert rep.overall_full_monty_acc > rep.overall_flat_vector_acc
+    assert rep.overall_full_monty_acc >= 0.85
+    # Test 2 (backward diagnosis + competing causes), Test 3 (structural analogy), Test 4 (lie detection)
+    by_id = {t.test_id: t for t in rep.tests}
+    assert by_id["test_2_causal_counterfactuals"].full_monty_acc == 1.0
+    assert by_id["test_3_structural_analogy"].full_monty_acc == 1.0
+    assert by_id["test_4_lie_detection"].full_monty_acc == 1.0
+
+    # 3. Cortical Column X-Ray & Live TBP Ablations
+    sdr = SparseSDRMontyAgent(
+        bridge, num_lms=3, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42
+    )
+    for cid, txt in {
+        "electric_motor": "Converts electrical current into mechanical shaft rotation.",
+        "water_pump": "Uses a spinning impeller to raise fluid pressure and flow.",
+        "solar_panel": "Converts sunlight photons directly into direct electric current.",
+    }.items():
+        sdr.start_episode(mode="train", target_name=cid)
+        sdr.step_text("identity", txt)
+        sdr.end_episode()
+    sdr.run_sparse_nrem()
+    sdr.start_episode(mode="eval")
+    sdr.step_text("identity", "Converts electrical current into mechanical shaft rotation.")
+    xray = sdr.get_cortical_xray()
+    assert len(xray["columns"]) == 3
+    assert len(xray["columns"][0]["query_sdr_bits"]) == 12
+    assert len(xray["columns"][0]["anatomy"]) >= 1
+
+    # Verify live ablation toggling works
+    ab = sdr.set_tbp_ablations(
+        lateral_voting=False,
+        displacement_edges=False,
+        nrem_planes=False,
+        active_lm_mask=[True, False, False],
+    )
+    assert ab["lateral_voting"] is False
+    assert ab["active_lm_mask"] == [True, False, False]
+
+    # 4. PlaygroundSession X-Ray & Proof wiring
+    session = PlaygroundSession(cfg, runs_root=tmp_path)
+    x_res = session.get_cortical_xray()
+    assert "xray" in x_res
+    p_res = session.run_understanding_proof_live()
+    assert p_res["proof"]["llm_chat_calls_at_test_time"] == 0

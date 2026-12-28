@@ -357,6 +357,7 @@
       <button class="tab-btn" onclick="openTab('tabAudio', this)">5. Audio Ear</button>
       <button class="tab-btn" onclick="openTab('tabRead', this)">6. Read &amp; Multi-Hop</button>
       <button class="tab-btn" onclick="openTab('tabExplore', this)">7. Curious Explorer</button>
+      <button class="tab-btn" onclick="openTab('tabProof', this); refreshCorticalXray();">8. Proof &amp; X-Ray</button>
     </div>
 
     <!-- DEFAULT TAB: Unified Natural Chat with Monty -->
@@ -821,6 +822,49 @@
           </div>
         </div>
         <div id="foragerFeed" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <!-- TAB 8: 0-LLM Understanding Proof & Cortical Column X-Ray -->
+    <div id="tabProof" class="tab-pane">
+      <div class="card">
+        <h3>
+          <span>5-Part "Understanding Proof" Benchmark (Strict 0-LLM Exam!)</span>
+          <span class="badge badge-novel">0 LLM CHAT CALLS</span>
+        </h3>
+        <div class="muted" style="margin-bottom:10px;">
+          Tests whether Monty's higher-level cortical model actually <b>understands</b> abstract structure rather than doing low-level vector memorization. Compares <b>Flat Vector Memory (RAG)</b> vs. <b>Monty Level-1 Columns</b> vs. <b>Full Monty + Causal Graph + Level-2 REM Schemas</b> across unseen schema transfer, 3-hop counterfactuals &amp; backward root-cause diagnosis, disjoint-vocabulary analogies, anti-parrot lie detection, and live column ablations.
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="btnRunProof" class="green" onclick="runUnderstandingProof()">Run 5-Part 0-LLM Understanding Proof</button>
+          <span class="muted" id="proofMeta">Click to run live against your active embedding backend (0 LLM chat calls).</span>
+        </div>
+        <div id="proofSummary"></div>
+        <div id="proofDetails" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>Live Cortical Column X-Ray &amp; TBP Falsification Toggles</span>
+          <button class="sm ghost" onclick="refreshCorticalXray()">Refresh X-Ray</button>
+        </h3>
+        <div class="muted" style="margin-bottom:10px;">
+          Inspect the exact <b>2,048-bit SDR spikes (64×32)</b>, candidate pruning funnel, and 5-term evidence anatomy inside each cortical column. Toggle TBP mechanisms OFF below and fire a test clue to watch margin/recognition degrade live!
+        </div>
+        <div class="row" style="margin-bottom:10px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;flex-wrap:wrap;gap:12px;">
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="abVote" checked onchange="applyTbpAblations()" /> Lateral Voting</label>
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="abEdges" checked onchange="applyTbpAblations()" /> Displacement Edges</label>
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="abNrem" checked onchange="applyTbpAblations()" /> NREM Sibling Planes</label>
+          <span class="muted">| Columns:</span>
+          <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="abLm0" checked onchange="applyTbpAblations()" /> LM_0</label>
+          <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="abLm1" checked onchange="applyTbpAblations()" /> LM_1</label>
+          <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="abLm2" checked onchange="applyTbpAblations()" /> LM_2</label>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="xrayProbeInput" class="grow" placeholder="Fire a live sensory clue into the columns (e.g. 'engine that converts mechanical rotation into electrical current')..." value="engine that converts mechanical rotation into electrical current" />
+          <button class="primary" onclick="fireXrayProbe()">Probe Columns</button>
+        </div>
+        <div id="xrayOutput"></div>
       </div>
     </div>
   </div>
@@ -1976,6 +2020,216 @@ async function stopAutoForager() {
     renderForagerStatus(res.forager);
     showToast('Stop signal sent to Auto-Curiosity Forager.');
   } catch (err) { showToast('Forager stop error: ' + err.message); }
+}
+
+// =========================================================================
+// TAB 8: 0-LLM Understanding Proof & Live Cortical Column X-Ray
+// =========================================================================
+async function runUnderstandingProof() {
+  const btn = document.getElementById('btnRunProof');
+  const meta = document.getElementById('proofMeta');
+  const sumEl = document.getElementById('proofSummary');
+  const detEl = document.getElementById('proofDetails');
+  if (btn) btn.disabled = true;
+  if (meta) meta.textContent = 'Running 5-part 0-LLM exam (Flat Vector vs Level-1 vs Full Monty)...';
+  try {
+    const res = await api('/api/proof/run', 'POST', {});
+    const p = res.proof;
+    if (res.state) renderState(res.state);
+    const pct = v => `${Math.round((v || 0) * 100)}%`;
+    if (meta) {
+      meta.textContent = `Completed in ${p.elapsed_seconds}s · Backend: ${p.backend} (${p.embedding_model}) · LLM Chat Calls: ${p.llm_chat_calls_at_test_time} · REM Schemas Mined: ${p.schemas_mined_count}`;
+    }
+    const ab = p.ablation_summary || {};
+    sumEl.innerHTML = `
+      <div class="metric-row" style="margin-bottom:10px;">
+        <div class="metric" style="border-color:var(--red);">
+          <div class="lbl">Flat Vector Memory (Low-Level)</div>
+          <div class="val" style="color:var(--red);">${pct(p.overall_flat_vector_acc)}</div>
+        </div>
+        <div class="metric" style="border-color:var(--amber);">
+          <div class="lbl">Monty Level-1 Columns Only</div>
+          <div class="val" style="color:var(--amber);">${pct(p.overall_monty_l1_acc)}</div>
+        </div>
+        <div class="metric" style="border-color:var(--green);">
+          <div class="lbl">Full Monty + Causal + REM Schemas</div>
+          <div class="val" style="color:var(--green);">${pct(p.overall_full_monty_acc)}</div>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Understanding Test (0 LLM at Test Time)</th>
+            <th>Flat Vector</th>
+            <th>Monty L1</th>
+            <th>Full Monty</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${(p.tests || []).map(t => `
+            <tr>
+              <td><b>${esc(t.title)}</b><div class="muted">${esc(t.description)}</div></td>
+              <td style="color:var(--red);font-weight:700;">${pct(t.flat_vector_acc)}</td>
+              <td style="color:var(--amber);font-weight:700;">${pct(t.monty_l1_acc)}</td>
+              <td style="color:var(--green);font-weight:700;">${pct(t.full_monty_acc)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+      <div class="verdict CONFIRMED" style="margin-top:8px;">
+        <b>TBP Column Ablation Margin Gain:</b>
+        Single-Column Ablated margin = <code>${ab.single_col_ablated_margin ?? 0}</code> →
+        Full 3-Column TBP (Voting + Edges + NREM) margin = <code>${ab.full_3col_tbp_margin ?? 0}</code>
+        (<b>${(ab.margin_gain_from_tbp ?? 0) >= 0 ? '+' : ''}${ab.margin_gain_from_tbp ?? 0}</b> sharpness gain!)
+      </div>`;
+
+    detEl.innerHTML = (p.tests || []).map(t => `
+      <details class="step-card" style="cursor:pointer;">
+        <summary style="font-size:12.5px;font-weight:700;">
+          ${esc(t.title)} — Full Monty: <span style="color:var(--green);">${pct(t.full_monty_acc)}</span> vs Flat Vector: <span style="color:var(--red);">${pct(t.flat_vector_acc)}</span> (${t.num_cases} cases)
+        </summary>
+        <div style="margin-top:8px;">
+          ${(t.cases || []).map(c => `
+            <div style="padding:6px 8px;margin-top:5px;background:#0d1326;border:1px solid var(--border);border-radius:6px;font-size:11.5px;font-family:var(--mono);">
+              <div><b>${esc(c.prompt || c.claim || c.query || c.target || '')}</b></div>
+              <div class="muted" style="margin-top:2px;">
+                Expected: <code>${esc(String(c.expected ?? c.expected_match ?? c.target ?? ''))}</code> ·
+                Full Monty: <b style="color:${c.full_monty_ok ? 'var(--green)' : 'var(--red)'};">${c.full_monty_ok ? 'PASS' : 'FAIL'}</b>
+                (${esc(String(c.full_monty_answer ?? c.full_monty_verdict ?? c.full_monty_template ?? c.monty_l1_pred ?? ''))}) ·
+                Flat Vector: <b style="color:${c.flat_ok ? 'var(--green)' : 'var(--red)'};">${c.flat_ok ? 'PASS' : 'FAIL'}</b>
+                ${c.flat_cosine !== undefined ? `(cos=${c.flat_cosine} -> ${esc(c.flat_verdict)})` : c.flat_vector_answer !== undefined ? `(${esc(String(c.flat_vector_answer))})` : c.flat_pred !== undefined ? `(${esc(String(c.flat_pred))})` : ''}
+              </div>
+            </div>`).join('')}
+        </div>
+      </details>`).join('');
+    showToast('5-Part 0-LLM Understanding Proof completed!');
+  } catch (err) {
+    if (meta) meta.textContent = 'Error: ' + err.message;
+    showToast('Proof benchmark error: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function drawSdrRaster(canvasId, sdrSize, queryBits, storedBits) {
+  const cv = document.getElementById(canvasId);
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const cols = 64;
+  const rows = Math.max(1, Math.ceil((sdrSize || 2048) / cols));
+  const cell = 5;
+  cv.width = cols * cell;
+  cv.height = rows * cell;
+  ctx.fillStyle = '#090e1d';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+
+  const qSet = new Set(queryBits || []);
+  const sSet = new Set(storedBits || []);
+  for (let b = 0; b < (sdrSize || 2048); b++) {
+    const r = Math.floor(b / cols);
+    const c = b % cols;
+    const inQ = qSet.has(b);
+    const inS = sSet.has(b);
+    if (inQ && inS) ctx.fillStyle = '#34d399';       // Green: matching cortical minicolumn!
+    else if (inQ) ctx.fillStyle = '#38bdf8';         // Cyan: query-only spike
+    else if (inS) ctx.fillStyle = '#f59e0b';         // Amber: stored memory bit
+    else ctx.fillStyle = '#141e36';                  // Inactive minicolumn
+    ctx.fillRect(c * cell + 1, r * cell + 1, cell - 1, cell - 1);
+  }
+}
+
+function renderCorticalXray(payload) {
+  const out = document.getElementById('xrayOutput');
+  if (!out || !payload || !payload.xray) return;
+  const x = payload.xray;
+  const ab = x.ablations || {};
+  if (document.getElementById('abVote')) document.getElementById('abVote').checked = ab.lateral_voting !== false;
+  if (document.getElementById('abEdges')) document.getElementById('abEdges').checked = ab.displacement_edges !== false;
+  if (document.getElementById('abNrem')) document.getElementById('abNrem').checked = ab.nrem_planes !== false;
+  const mask = ab.active_lm_mask || [true, true, true];
+  ['abLm0', 'abLm1', 'abLm2'].forEach((id, i) => {
+    const el = document.getElementById(id);
+    if (el && i < mask.length) el.checked = !!mask[i];
+  });
+
+  const cols = x.columns || [];
+  if (!cols.length || !cols.some(c => (c.anatomy || []).length > 0)) {
+    out.innerHTML = `<div class="muted">No cortical step captured yet — click <b>Probe Columns</b> above (or send a clue in Tab 1) to inspect the live 2,048-bit SDR spikes and 5-term evidence anatomy!</div>`;
+    return;
+  }
+
+  out.innerHTML = `
+    <div class="muted" style="margin-bottom:8px;font-size:11.5px;">
+      SDR Legend: <span style="color:#34d399;font-weight:700;">■ Green = Active Overlap</span> ·
+      <span style="color:#38bdf8;font-weight:700;">■ Cyan = Input Spike Only</span> ·
+      <span style="color:#f59e0b;font-weight:700;">■ Amber = Stored Top-Concept Bit</span>
+    </div>
+    ${cols.map((col, idx) => `
+      <div class="step-card" style="opacity:${col.active ? 1 : 0.45};">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:12px;">
+          <span><b>${esc(col.lm_id)}</b> ${col.active ? '<span class="badge badge-novel">ACTIVE</span>' : '<span class="badge" style="color:var(--red);">LESIONED</span>'} · Role: <code>${esc(col.role || '—')}</code></span>
+          <span class="muted">Pruned: <b>${col.candidates_checked || 0}/${col.total_concepts || 0}</b> (${col.pruned_pct || 0}% skipped) · SDR Overlap: <b>${col.overlap_count || 0}/${col.sdr_k || 24}</b> · Pre→Post Vote: <code>${esc(col.pre_vote_top || '—')}</code> → <code>${esc(col.post_vote_top || '—')}</code></span>
+        </div>
+        <div style="margin-top:8px;display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start;">
+          <canvas id="sdrCanvas_${idx}" style="border:1px solid var(--border);border-radius:6px;"></canvas>
+          <div style="flex:1;min-width:260px;">
+            <table>
+              <thead><tr><th>Hypothesis</th><th>Cos</th><th>SDR</th><th>NREM</th><th>Edge</th><th>Vote</th><th>Total</th></tr></thead>
+              <tbody>
+                ${(col.anatomy || []).map(a => `
+                  <tr>
+                    <td><b>${esc(a.concept_id)}</b></td>
+                    <td>${a.sensory_cosine}</td>
+                    <td>${a.sdr_overlap}</td>
+                    <td>${a.nrem_sibling_planes}</td>
+                    <td>${a.displacement_edge}</td>
+                    <td style="color:${a.peer_vote_delta >= 0 ? 'var(--green)' : 'var(--red)'};">${a.peer_vote_delta >= 0 ? '+' : ''}${a.peer_vote_delta}</td>
+                    <td><b>${a.total_evidence}</b></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>`).join('')}`;
+
+  cols.forEach((col, idx) => {
+    drawSdrRaster(`sdrCanvas_${idx}`, col.sdr_size || 2048, col.query_sdr_bits || [], col.top_stored_sdr_bits || []);
+  });
+}
+
+async function refreshCorticalXray() {
+  try {
+    const res = await api('/api/xray', 'GET');
+    renderCorticalXray(res);
+  } catch (err) { /* ignore */ }
+}
+
+async function applyTbpAblations() {
+  const payload = {
+    lateral_voting: document.getElementById('abVote')?.checked ?? true,
+    displacement_edges: document.getElementById('abEdges')?.checked ?? true,
+    nrem_planes: document.getElementById('abNrem')?.checked ?? true,
+    active_lm_mask: [
+      document.getElementById('abLm0')?.checked ?? true,
+      document.getElementById('abLm1')?.checked ?? true,
+      document.getElementById('abLm2')?.checked ?? true,
+    ],
+  };
+  try {
+    const res = await api('/api/xray/ablations', 'POST', payload);
+    renderCorticalXray(res);
+    showToast('Updated live TBP ablation switches — click Probe Columns to test!');
+  } catch (err) { showToast('Ablation update error: ' + err.message); }
+}
+
+async function fireXrayProbe() {
+  const text = (document.getElementById('xrayProbeInput')?.value || '').trim();
+  if (!text) return;
+  try {
+    await api('/api/episode/reset', 'POST', {});
+    const stepRes = await api('/api/episode/clue', 'POST', { text, role: 'identity' });
+    if (stepRes.state) renderState(stepRes.state);
+    await refreshCorticalXray();
+  } catch (err) { showToast('X-Ray probe error: ' + err.message); }
 }
 </script>
 </body>

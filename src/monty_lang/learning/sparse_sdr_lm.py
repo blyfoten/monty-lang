@@ -27,6 +27,7 @@ import pickle
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -158,6 +159,11 @@ class SparseSDRRelationalLM:
         self._prev_role: str | None = None
         self._prev_raw_vec: npt.NDArray[np.float32] | None = None
         self._last_candidates_checked: int = 0
+        # Live TBP ablation toggles & cortical column X-Ray telemetry
+        self.enable_nrem_planes: bool = True
+        self.enable_displacement_edges: bool = True
+        self.enable_lateral_voting: bool = True
+        self._last_xray: dict[str, Any] = {}
 
     @property
     def num_concepts(self) -> int:
@@ -573,14 +579,15 @@ class SparseSDRRelationalLM:
 
             # Vectorized float32 cosine ONLY on the shortlisted candidates!
             cos_scores = store.vectors[cand_rows] @ bound  # (K,)
-            step_ev = (
-                self.node_weight * cos_scores
-                + self.sdr_weight * (2.0 * sdr_overlaps - 0.10)
-            )
+            sensory_term = self.node_weight * cos_scores
+            sdr_term = self.sdr_weight * (2.0 * sdr_overlaps - 0.10)
+            nrem_term = np.zeros(cand_rows.size, dtype=np.float32)
+            edge_bonus = np.zeros(cand_rows.size, dtype=np.float32)
 
             # Vectorized NREM inter-sibling contrastive planes ONLY on shortlisted candidates!
             if (
-                store.sib_midpoints is not None
+                getattr(self, "enable_nrem_planes", True)
+                and store.sib_midpoints is not None
                 and store.sib_normals is not None
                 and store.sib_counts is not None
             ):
@@ -591,13 +598,16 @@ class SparseSDRRelationalLM:
                 signed = np.sum(diff * norms, axis=2)  # (K, S)
                 max_s = signed.shape[1]
                 mask = np.arange(max_s)[None, :] < cnts[:, None]
-                step_ev = step_ev + 0.45 * np.sum(signed * mask, axis=1)
+                nrem_term = (0.45 * np.sum(signed * mask, axis=1)).astype(np.float32)
 
             # Directed edge displacement match ONLY on shortlisted candidates!
-            edge_entry = self._edges.get(edge_key) if edge_key is not None else None
+            edge_entry = (
+                self._edges.get(edge_key)
+                if (edge_key is not None and getattr(self, "enable_displacement_edges", True))
+                else None
+            )
             if edge_entry is not None and delta_vec is not None:
                 emap, emat = edge_entry
-                edge_bonus = np.zeros(cand_rows.size, dtype=np.float32)
                 e_idx_list = []
                 pos_list = []
                 for pos, r in enumerate(cand_rows.tolist()):
@@ -609,12 +619,62 @@ class SparseSDRRelationalLM:
                 if e_idx_list:
                     dots = emat[e_idx_list] @ delta_vec
                     edge_bonus[pos_list] = self.edge_weight * dots
-                step_ev = step_ev + edge_bonus
+
+            step_ev = sensory_term + sdr_term + nrem_term + edge_bonus
 
             # Accumulate evidence into sparse STM map
-            for r, ev in zip(cand_rows.tolist(), step_ev.tolist(), strict=True):
+            row_to_pos: dict[int, int] = {}
+            for pos, (r, ev) in enumerate(zip(cand_rows.tolist(), step_ev.tolist(), strict=True)):
                 cid = store.row_to_cid[r]
                 self._evidence[cid] = self._evidence.get(cid, 0.0) + float(ev)
+                row_to_pos[cid] = pos
+
+            # Capture compact glass-box Cortical Column X-Ray telemetry for top-5 active hypotheses
+            ranked_pre = sorted(self._evidence.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            q_bits = [int(b) for b in q_sdr.tolist()]
+            q_bit_set = set(q_bits)
+            top_stored_bits: list[int] = []
+            overlap_bits: list[int] = []
+            if ranked_pre:
+                top_cid = ranked_pre[0][0]
+                top_row = store.cid_to_row.get(top_cid)
+                if top_row is not None:
+                    top_stored_bits = [int(b) for b in store.sdr_idx[top_row].tolist()]
+                    overlap_bits = sorted(b for b in top_stored_bits if b in q_bit_set)
+
+            anatomy: list[dict[str, Any]] = []
+            for cid, tot_ev in ranked_pre:
+                pos = row_to_pos.get(cid)
+                anatomy.append(
+                    {
+                        "concept_id": self.id_to_name[cid],
+                        "sensory_cosine": round(float(sensory_term[pos]), 3) if pos is not None else 0.0,
+                        "sdr_overlap": round(float(sdr_term[pos]), 3) if pos is not None else 0.0,
+                        "nrem_sibling_planes": round(float(nrem_term[pos]), 3) if pos is not None else 0.0,
+                        "displacement_edge": round(float(edge_bonus[pos]), 3) if pos is not None else 0.0,
+                        "peer_vote_delta": 0.0,
+                        "pre_vote_evidence": round(float(tot_ev), 3),
+                        "total_evidence": round(float(tot_ev), 3),
+                    }
+                )
+
+            self._last_xray = {
+                "lm_id": self.lm_id,
+                "role": role,
+                "sdr_size": self.sdr_size,
+                "sdr_k": self.sdr_k,
+                "total_concepts": int(m),
+                "candidates_checked": int(cand_rows.size),
+                "pruned_pct": round(100.0 * (1.0 - cand_rows.size / max(m, 1)), 2),
+                "query_sdr_bits": q_bits,
+                "top_stored_sdr_bits": top_stored_bits,
+                "overlap_bits": overlap_bits,
+                "overlap_count": len(overlap_bits),
+                "pre_vote_top": self.id_to_name[ranked_pre[0][0]] if ranked_pre else None,
+                "post_vote_top": self.id_to_name[ranked_pre[0][0]] if ranked_pre else None,
+                "vote_flipped_winner": False,
+                "anatomy": anatomy,
+            }
 
         self._prev_role = role
         self._prev_raw_vec = raw_sub
@@ -633,17 +693,36 @@ class SparseSDRRelationalLM:
         return {cid: 2.0 * ((ev - vmin) / span) - 1.0 for cid, ev in ranked}
 
     def receive_votes(self, peer_votes: list[dict[int, float]]) -> None:
-        if not peer_votes:
+        if not peer_votes or not getattr(self, "enable_lateral_voting", True):
             return
         union_cids: set[int] = set()
         for pv in peer_votes:
             union_cids.update(pv.keys())
+        vote_deltas: dict[int, float] = {}
         for cid in union_cids:
             scores = [pv[cid] for pv in peer_votes if cid in pv]
             if scores:
-                self._evidence[cid] = self._evidence.get(cid, 0.0) + (
-                    self.vote_weight * float(np.mean(scores))
-                )
+                delta = self.vote_weight * float(np.mean(scores))
+                self._evidence[cid] = self._evidence.get(cid, 0.0) + delta
+                vote_deltas[cid] = delta
+
+        # Update X-Ray telemetry with lateral voting deltas & pre-vs-post rank shift
+        xray = getattr(self, "_last_xray", None)
+        if xray:
+            for row in xray.get("anatomy") or []:
+                cid = self.name_to_id.get(row["concept_id"])
+                if cid is not None:
+                    dv = vote_deltas.get(cid, 0.0)
+                    row["peer_vote_delta"] = round(float(dv), 3)
+                    row["total_evidence"] = round(float(self._evidence.get(cid, row["pre_vote_evidence"])), 3)
+            ranked_post = sorted(self._evidence.items(), key=lambda kv: kv[1], reverse=True)
+            post_top = self.id_to_name[ranked_post[0][0]] if ranked_post else None
+            xray["post_vote_top"] = post_top
+            xray["vote_flipped_winner"] = bool(
+                post_top is not None
+                and xray.get("pre_vote_top") is not None
+                and post_top != xray.get("pre_vote_top")
+            )
 
     def run_sparse_nrem(
         self,
@@ -1141,6 +1220,67 @@ class SparseSDRMontyAgent:
                 best_role = role
         return best_role
 
+    def _active_lms(self) -> list[SparseSDRRelationalLM]:
+        mask = getattr(self, "active_lm_mask", None)
+        if not mask or len(mask) != len(self.lms):
+            return list(self.lms)
+        active = [lm for lm, ok in zip(self.lms, mask, strict=True) if ok]
+        return active if active else [self.lms[0]]
+
+    def set_tbp_ablations(
+        self,
+        *,
+        lateral_voting: bool | None = None,
+        displacement_edges: bool | None = None,
+        nrem_planes: bool | None = None,
+        active_lm_mask: list[bool] | None = None,
+    ) -> dict[str, Any]:
+        """Toggle TBP cortical mechanisms live for interactive falsification / ablation."""
+        for lm in self.lms:
+            if lateral_voting is not None:
+                lm.enable_lateral_voting = bool(lateral_voting)
+            if displacement_edges is not None:
+                lm.enable_displacement_edges = bool(displacement_edges)
+            if nrem_planes is not None:
+                lm.enable_nrem_planes = bool(nrem_planes)
+        if active_lm_mask is not None and len(active_lm_mask) == len(self.lms):
+            clean = [bool(x) for x in active_lm_mask]
+            if not any(clean):
+                clean[0] = True
+            self.active_lm_mask = clean
+        return self.get_tbp_ablations()
+
+    def get_tbp_ablations(self) -> dict[str, Any]:
+        lm0 = self.lms[0]
+        mask = getattr(self, "active_lm_mask", None)
+        if not mask or len(mask) != len(self.lms):
+            mask = [True] * len(self.lms)
+        return {
+            "lateral_voting": bool(getattr(lm0, "enable_lateral_voting", True)),
+            "displacement_edges": bool(getattr(lm0, "enable_displacement_edges", True)),
+            "nrem_planes": bool(getattr(lm0, "enable_nrem_planes", True)),
+            "active_lm_mask": list(mask),
+        }
+
+    def get_cortical_xray(self) -> dict[str, Any]:
+        """Return live per-column SDR spikes, pruning ratio, and 5-term evidence anatomy."""
+        mask = getattr(self, "active_lm_mask", None)
+        if not mask or len(mask) != len(self.lms):
+            mask = [True] * len(self.lms)
+        cols = []
+        for idx, lm in enumerate(self.lms):
+            x = dict(getattr(lm, "_last_xray", None) or {})
+            x.setdefault("lm_id", lm.lm_id)
+            x.setdefault("sdr_size", lm.sdr_size)
+            x.setdefault("sdr_k", lm.sdr_k)
+            x.setdefault("total_concepts", lm.num_concepts)
+            x["active"] = bool(mask[idx])
+            cols.append(x)
+        return {
+            "ablations": self.get_tbp_ablations(),
+            "columns": cols,
+        }
+
     def step_embedding(
         self,
         role: str,
@@ -1148,12 +1288,13 @@ class SparseSDRMontyAgent:
         *,
         use_sparse_index: bool = True,
     ) -> HypothesisSnapshot:
-        for lm in self.lms:
+        active = self._active_lms()
+        for lm in active:
             lm.receive(role, embedding, use_sparse_index=use_sparse_index)
 
-        if len(self.lms) > 1:
-            votes = [lm.send_out_vote(top_k=64) for lm in self.lms]
-            for i, lm in enumerate(self.lms):
+        if len(active) > 1 and getattr(active[0], "enable_lateral_voting", True):
+            votes = [lm.send_out_vote(top_k=64) for lm in active]
+            for i, lm in enumerate(active):
                 peers = [v for j, v in enumerate(votes) if j != i and v]
                 lm.receive_votes(peers)
 
@@ -1161,7 +1302,7 @@ class SparseSDRMontyAgent:
 
     def inspect_hypotheses(self) -> HypothesisSnapshot:
         combined: dict[int, float] = {}
-        for lm in self.lms:
+        for lm in self._active_lms():
             for cid, ev in lm._evidence.items():
                 combined[cid] = combined.get(cid, 0.0) + float(ev)
 

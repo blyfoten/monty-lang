@@ -1515,6 +1515,62 @@ class PlaygroundSession:
             }
         return {"forager": self.forager.status.to_dict(), "state": self.get_state()}
 
+    def get_cortical_xray(self) -> dict[str, Any]:
+        """Return live per-column 2048-bit SDR spikes, pruning ratio, and 5-term evidence anatomy."""
+        if isinstance(self.agent, SparseSDRMontyAgent):
+            return {
+                "is_sparse_sdr": True,
+                "xray": self.agent.get_cortical_xray(),
+                "telemetry": self._snapshot_telemetry(),
+            }
+        return {
+            "is_sparse_sdr": False,
+            "xray": {
+                "ablations": {
+                    "lateral_voting": True,
+                    "displacement_edges": True,
+                    "nrem_planes": True,
+                    "active_lm_mask": [True] * len(self.agent.lms),
+                },
+                "columns": [
+                    {
+                        "lm_id": lm.lm_id,
+                        "active": True,
+                        "total_concepts": len(lm.ltm),
+                        "candidates_checked": len(lm.ltm),
+                        "pruned_pct": 0.0,
+                        "anatomy": [],
+                    }
+                    for lm in self.agent.lms
+                ],
+            },
+            "telemetry": self._snapshot_telemetry(),
+        }
+
+    def set_tbp_ablations(
+        self,
+        *,
+        lateral_voting: bool | None = None,
+        displacement_edges: bool | None = None,
+        nrem_planes: bool | None = None,
+        active_lm_mask: list[bool] | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(self.agent, SparseSDRMontyAgent):
+            self.agent.set_tbp_ablations(
+                lateral_voting=lateral_voting,
+                displacement_edges=displacement_edges,
+                nrem_planes=nrem_planes,
+                active_lm_mask=active_lm_mask,
+            )
+        return self.get_cortical_xray()
+
+    def run_understanding_proof_live(self) -> dict[str, Any]:
+        """Run the 5-part 0-LLM Understanding Proof benchmark live against this session's bridge."""
+        from monty_lang.eval.understanding_proof import run_understanding_proof
+
+        rep = run_understanding_proof(self.bridge)
+        return {"proof": rep.to_dict(), "state": self.get_state()}
+
 
 def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestHandler]:
     html_path = Path(__file__).parent / "index.html"
@@ -1593,6 +1649,9 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                         return
                     if parsed.path == "/api/forager/status":
                         self._send_json(session.get_forager_status())
+                        return
+                    if parsed.path == "/api/xray":
+                        self._send_json(session.get_cortical_xray())
                         return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -1761,6 +1820,19 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                         return
                     if parsed.path == "/api/forager/stop":
                         self._send_json(session.stop_forager())
+                        return
+                    if parsed.path == "/api/xray/ablations":
+                        self._send_json(
+                            session.set_tbp_ablations(
+                                lateral_voting=payload.get("lateral_voting"),
+                                displacement_edges=payload.get("displacement_edges"),
+                                nrem_planes=payload.get("nrem_planes"),
+                                active_lm_mask=payload.get("active_lm_mask"),
+                            )
+                        )
+                        return
+                    if parsed.path == "/api/proof/run":
+                        self._send_json(session.run_understanding_proof_live())
                         return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

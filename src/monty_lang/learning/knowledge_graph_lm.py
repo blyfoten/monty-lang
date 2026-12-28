@@ -460,10 +460,119 @@ class ConnectedMontyBrain:
         engine = SchemaInductionEngine(self.bridge)
         return engine.propose_hypothesis(topic, self)
 
-    def merge_from(self, other: ConnectedMontyBrain) -> dict[str, Any]:
-        """Merge another forked ConnectedMontyBrain, tracking cross-LLM consensus & conflicts."""
+    def _resolve_merge_fusion_map(
+        self,
+        other: ConnectedMontyBrain,
+        *,
+        semantic_fusion: bool = True,
+    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        """Map incoming fork nodes onto semantically equivalent existing nodes (0 LLM chat calls)."""
+        remap: dict[str, str] = {}
+        fused: list[dict[str, Any]] = []
+        existing_ids = list(self.concept_descs.keys())
+        if not semantic_fusion or not existing_ids:
+            return {cid: cid for cid in other.concept_descs}, fused
+
+        def _head_stem(slug: str) -> str:
+            toks = [t for t in slug.split("_") if t]
+            if not toks:
+                return ""
+            h = toks[-1]
+            return h[:-1] if len(h) > 4 and h.endswith("s") and not h.endswith("ss") else h
+
+        def _tok_set(slug: str) -> set[str]:
+            return {
+                (t[:-1] if len(t) > 4 and t.endswith("s") and not t.endswith("ss") else t)
+                for t in slug.split("_")
+                if len(t) >= 2
+            }
+
+        incoming_new = [c for c in other.concept_descs if c not in self.concept_descs]
+        for c in other.concept_descs:
+            if c in self.concept_descs:
+                remap[c] = c
+
+        if not incoming_new:
+            return remap, fused
+
+        # Optional semantic embedding matrix when running on a real neural embedding backend
+        sim_mat: np.ndarray | None = None
+        if self.bridge.config.backend != "mock":
+            ex_texts = [
+                f"{c.replace('_', ' ')}: {self.concept_descs[c][:140]}" for c in existing_ids
+            ]
+            in_texts = [
+                f"{c.replace('_', ' ')}: {other.concept_descs[c][:140]}" for c in incoming_new
+            ]
+            ex_vecs = self.bridge.embed(ex_texts)
+            in_vecs = self.bridge.embed(in_texts)
+            ex_n = np.linalg.norm(ex_vecs, axis=1, keepdims=True)
+            in_n = np.linalg.norm(in_vecs, axis=1, keepdims=True)
+            ex_u = ex_vecs / np.where(ex_n > 1e-8, ex_n, 1.0)
+            in_u = in_vecs / np.where(in_n > 1e-8, in_n, 1.0)
+            sim_mat = in_u @ ex_u.T
+
+        ex_heads = [_head_stem(c) for c in existing_ids]
+        ex_toks = [_tok_set(c) for c in existing_ids]
+
+        for i, inc in enumerate(incoming_new):
+            inc_head = _head_stem(inc)
+            inc_toks = _tok_set(inc)
+            best_target: str | None = None
+            best_score = 0.0
+
+            for j, ex_cid in enumerate(existing_ids):
+                same_head = bool(inc_head and inc_head == ex_heads[j])
+                inter = len(inc_toks & ex_toks[j])
+                union = max(len(inc_toks | ex_toks[j]), 1)
+                jacc = inter / union
+                subset_match = bool(
+                    same_head
+                    and len(inc_toks) >= 2
+                    and len(ex_toks[j]) >= 2
+                    and (inc_toks <= ex_toks[j] or ex_toks[j] <= inc_toks)
+                )
+                if sim_mat is not None:
+                    cos = float(sim_mat[i, j])
+                    # Require high semantic cosine + compatible head noun or high token overlap
+                    if (same_head and cos >= 0.78) or (jacc >= 0.5 and cos >= 0.80) or cos >= 0.90:
+                        score = cos + (0.05 if same_head else 0.0)
+                        if score > best_score:
+                            best_score = score
+                            best_target = ex_cid
+                elif subset_match:
+                    score = 0.85 + 0.1 * jacc
+                    if score > best_score:
+                        best_score = score
+                        best_target = ex_cid
+
+            if best_target is not None:
+                remap[inc] = best_target
+                fused.append(
+                    {
+                        "incoming": inc,
+                        "canonical": best_target,
+                        "similarity": round(best_score, 4),
+                    }
+                )
+            else:
+                remap[inc] = inc
+
+        return remap, fused
+
+    def merge_from(
+        self,
+        other: ConnectedMontyBrain,
+        *,
+        semantic_fusion: bool = True,
+    ) -> dict[str, Any]:
+        """Merge another forked ConnectedMontyBrain with semantic entity fusion & consensus tracking."""
+        remap, fused_entities = self._resolve_merge_fusion_map(
+            other, semantic_fusion=semantic_fusion
+        )
         new_nodes = 0
-        for cid, desc in other.concept_descs.items():
+        for raw_cid, desc in other.concept_descs.items():
+            cid = remap.get(raw_cid, raw_cid)
             if cid not in self.concept_descs:
                 self.concept_descs[cid] = desc
                 new_nodes += 1
@@ -475,7 +584,8 @@ class ConnectedMontyBrain:
                 self.agent.step_text("identity", f"{cid.replace('_', ' ')}: {desc}")
                 self.agent.end_episode()
 
-        for cid, t_lbl in other.concept_types.items():
+        for raw_cid, t_lbl in other.concept_types.items():
+            cid = remap.get(raw_cid, raw_cid)
             if cid not in self.concept_types or not self.concept_types[cid]:
                 self.concept_types[cid] = t_lbl
 
@@ -484,7 +594,11 @@ class ConnectedMontyBrain:
         cross_model_consensus: list[dict[str, Any]] = []
         cross_model_conflicts: list[dict[str, Any]] = []
 
-        for (src, tgt), o_edge in other.edges.items():
+        for (raw_src, raw_tgt), o_edge in other.edges.items():
+            src = remap.get(raw_src, raw_src)
+            tgt = remap.get(raw_tgt, raw_tgt)
+            if src == tgt:
+                continue
             existing = self.edges.get((src, tgt))
             o_eps = list(getattr(o_edge, "episodes", None) or [])
             o_models = list(getattr(o_edge, "source_models", None) or [])
@@ -550,6 +664,7 @@ class ConnectedMontyBrain:
         schemas_after = self.run_rem_schema_mining()
         return {
             "new_nodes": new_nodes,
+            "fused_entities": fused_entities,
             "edges_added": edges_added,
             "consensus_reinforced": consensus_reinforced,
             "cross_model_consensus": cross_model_consensus,
@@ -727,6 +842,323 @@ class ConnectedMontyBrain:
             "start_grounding_margin": start_margin,
             "effects": effects,
         }
+
+    def diagnose_root_causes(
+        self,
+        target_clue: str,
+        *,
+        observed_direction: int = -1,
+        max_hops: int = 5,
+    ) -> dict[str, Any]:
+        """0-LLM Backward Causal Diagnosis: trace a symptom upstream to root faults & fix levers."""
+        target_id, margin = self.ground_concept(target_clue)
+        if not target_id:
+            return {"target_concept": None, "causes": [], "root_levers": [], "llm_chat_calls": 0}
+
+        obs_sign = -1 if observed_direction < 0 else 1
+        rev_adj: dict[str, list[CausalEdge]] = {}
+        in_deg: dict[str, int] = {}
+        for edge in self.edges.values():
+            rev_adj.setdefault(edge.target, []).append(edge)
+            in_deg[edge.target] = in_deg.get(edge.target, 0) + 1
+
+        queue: deque[tuple[str, int, int, list[str]]] = deque([(target_id, 0, 1, [target_id])])
+        visited: set[str] = {target_id}
+        causes: list[dict[str, Any]] = []
+
+        while queue:
+            curr, depth, pol, rev_path = queue.popleft()
+            if depth >= max_hops:
+                continue
+            for edge in rev_adj.get(curr, []):
+                if edge.source in visited:
+                    continue
+                visited.add(edge.source)
+                n_pol = pol * edge.polarity
+                n_rev_path = [*rev_path, edge.source]
+                fwd_path = list(reversed(n_rev_path))
+                # If target moved obs_sign and path polarity is n_pol:
+                # cause moving in (obs_sign * n_pol) explains the symptom;
+                # pushing cause in (-obs_sign * n_pol) counteracts / fixes the symptom!
+                fault_pol = obs_sign * n_pol
+                fix_pol = -fault_pol
+                is_root = in_deg.get(edge.source, 0) == 0
+                causes.append(
+                    {
+                        "cause_concept": edge.source,
+                        "hops": depth + 1,
+                        "is_root": is_root,
+                        "path_polarity": n_pol,
+                        "fault_direction": "decreased" if fault_pol < 0 else "increased",
+                        "fault_polarity": fault_pol,
+                        "remediation_direction": "increase" if fix_pol > 0 else "decrease",
+                        "remediation_polarity": fix_pol,
+                        "path": fwd_path,
+                    }
+                )
+                queue.append((edge.source, depth + 1, n_pol, n_rev_path))
+
+        causes.sort(key=lambda c: (not c["is_root"], -c["hops"]))
+        root_levers = [c for c in causes if c["is_root"]]
+        return {
+            "target_concept": target_id,
+            "target_grounding_margin": margin,
+            "observed_direction": "decreased" if obs_sign < 0 else "increased",
+            "causes": causes,
+            "root_levers": root_levers,
+            "llm_chat_calls": 0,
+        }
+
+    def evaluate_competing_causes(
+        self,
+        interventions: list[tuple[str, int]],
+        target_clue: str,
+        *,
+        max_hops: int = 5,
+    ) -> dict[str, Any]:
+        """0-LLM Competing-Cause Analysis: detect when simultaneous upstream pushes conflict."""
+        target_id, _ = self.ground_concept(target_clue)
+        contributions: list[dict[str, Any]] = []
+        pos_count = 0
+        neg_count = 0
+
+        for cause_clue, push_dir in interventions:
+            push_sign = -1 if push_dir < 0 else 1
+            res = self.reason_multihop(
+                start_clue=cause_clue, target_clue=target_clue, max_hops=max_hops
+            )
+            if res.found:
+                effect_sign = push_sign * res.net_polarity
+                if effect_sign > 0:
+                    pos_count += 1
+                else:
+                    neg_count += 1
+                contributions.append(
+                    {
+                        "cause": res.start_concept,
+                        "push": "increase" if push_sign > 0 else "decrease",
+                        "hops": res.hops,
+                        "effect_on_target": "increases" if effect_sign > 0 else "decreases",
+                        "effect_polarity": effect_sign,
+                    }
+                )
+
+        if pos_count > 0 and neg_count > 0:
+            verdict = "AMBIGUOUS_COMPETING_CAUSES"
+        elif pos_count > 0:
+            verdict = "INCREASES"
+        elif neg_count > 0:
+            verdict = "DECREASES"
+        else:
+            verdict = "UNKNOWN"
+
+        return {
+            "target_concept": target_id,
+            "verdict": verdict,
+            "positive_drivers": pos_count,
+            "negative_drivers": neg_count,
+            "contributions": contributions,
+            "llm_chat_calls": 0,
+        }
+
+    def verify_causal_claim(
+        self,
+        source_clue: str,
+        claimed_polarity: int,
+        target_clue: str,
+        *,
+        max_hops: int = 4,
+    ) -> dict[str, Any]:
+        """0-LLM Causal Truth Verification: catches sign-flips AND reversed cause/effect roles."""
+        want_sign = -1 if claimed_polarity < 0 else 1
+        fwd = self.reason_multihop(
+            start_clue=source_clue, target_clue=target_clue, max_hops=max_hops
+        )
+        if fwd.found:
+            if fwd.net_polarity == want_sign:
+                return {
+                    "verdict": "SUPPORTED",
+                    "source": fwd.start_concept,
+                    "target": fwd.target_concept,
+                    "hops": fwd.hops,
+                    "expected_polarity": fwd.net_polarity,
+                    "claimed_polarity": want_sign,
+                    "edge_chain": fwd.edge_chain,
+                    "llm_chat_calls": 0,
+                }
+            return {
+                "verdict": "CONTRADICTED_SIGN_FLIP",
+                "source": fwd.start_concept,
+                "target": fwd.target_concept,
+                "hops": fwd.hops,
+                "expected_polarity": fwd.net_polarity,
+                "claimed_polarity": want_sign,
+                "edge_chain": fwd.edge_chain,
+                "llm_chat_calls": 0,
+            }
+
+        # No forward path -> check if the claim REVERSED cause and effect!
+        rev = self.reason_multihop(
+            start_clue=target_clue, target_clue=source_clue, max_hops=max_hops
+        )
+        if rev.found:
+            return {
+                "verdict": "CONTRADICTED_ROLE_REVERSAL",
+                "source": rev.target_concept,
+                "target": rev.start_concept,
+                "hops": rev.hops,
+                "actual_direction": f"{rev.start_concept} -> {rev.target_concept}",
+                "edge_chain": rev.edge_chain,
+                "llm_chat_calls": 0,
+            }
+
+        return {
+            "verdict": "UNKNOWN",
+            "source": fwd.start_concept,
+            "target": fwd.target_concept,
+            "hops": 0,
+            "llm_chat_calls": 0,
+        }
+
+    def _extract_structural_signatures(
+        self, root_id: str, *, max_hops: int = 4
+    ) -> dict[str, np.ndarray]:
+        """Build vocabulary-free topological signature vectors for every node reachable from root."""
+        adj = self._build_adjacency()
+        queue: deque[tuple[str, int, int]] = deque([(root_id, 0, 1)])
+        depths: dict[str, int] = {root_id: 0}
+        root_pol: dict[str, int] = {root_id: 1}
+        sub_edges: list[CausalEdge] = []
+
+        while queue:
+            curr, d, pol = queue.popleft()
+            if d >= max_hops:
+                continue
+            for edge in adj.get(curr, []):
+                sub_edges.append(edge)
+                if edge.target not in depths:
+                    depths[edge.target] = d + 1
+                    root_pol[edge.target] = pol * edge.polarity
+                    queue.append((edge.target, d + 1, pol * edge.polarity))
+
+        max_d = max(depths.values(), default=1) or 1
+        in_pos: dict[str, int] = {}
+        in_neg: dict[str, int] = {}
+        out_pos: dict[str, int] = {}
+        out_neg: dict[str, int] = {}
+        seen_e: set[tuple[str, str]] = set()
+        for e in sub_edges:
+            if (e.source, e.target) in seen_e:
+                continue
+            seen_e.add((e.source, e.target))
+            if e.polarity > 0:
+                out_pos[e.source] = out_pos.get(e.source, 0) + 1
+                in_pos[e.target] = in_pos.get(e.target, 0) + 1
+            else:
+                out_neg[e.source] = out_neg.get(e.source, 0) + 1
+                in_neg[e.target] = in_neg.get(e.target, 0) + 1
+
+        sigs: dict[str, np.ndarray] = {}
+        for node, d in depths.items():
+            is_root = 1.0 if d == 0 else 0.0
+            is_leaf = 1.0 if (out_pos.get(node, 0) + out_neg.get(node, 0)) == 0 else 0.0
+            # Purely topological & signed feature vector (0 lexical info!)
+            sigs[node] = np.array(
+                [
+                    2.5 * (d / max_d),
+                    2.0 * is_root,
+                    2.0 * is_leaf,
+                    1.5 * float(root_pol.get(node, 1)),
+                    float(in_pos.get(node, 0)),
+                    1.4 * float(in_neg.get(node, 0)),
+                    float(out_pos.get(node, 0)),
+                    1.4 * float(out_neg.get(node, 0)),
+                ],
+                dtype=np.float64,
+            )
+        return sigs
+
+    def align_structural_analogy(
+        self,
+        source_root_clue: str,
+        target_root_clue: str,
+        *,
+        max_hops: int = 4,
+    ) -> dict[str, Any]:
+        """0-LLM Cross-Domain Structural Alignment: map roles across domains using topology alone."""
+        src_root, _ = self.ground_concept(source_root_clue)
+        tgt_root, _ = self.ground_concept(target_root_clue)
+        if not src_root or not tgt_root:
+            return {"aligned": False, "mapping": [], "llm_chat_calls": 0}
+
+        src_sigs = self._extract_structural_signatures(src_root, max_hops=max_hops)
+        tgt_sigs = self._extract_structural_signatures(tgt_root, max_hops=max_hops)
+        if len(src_sigs) < 2 or len(tgt_sigs) < 2:
+            return {"aligned": False, "mapping": [], "llm_chat_calls": 0}
+
+        # Compute pairwise topological similarity (1 / (1 + L2_dist)) -> greedy 1-to-1 matching
+        pairs: list[tuple[float, str, str]] = []
+        for sn, sv in src_sigs.items():
+            for tn, tv in tgt_sigs.items():
+                dist = float(np.linalg.norm(sv - tv))
+                sim = 1.0 / (1.0 + dist)
+                pairs.append((sim, sn, tn))
+        pairs.sort(key=lambda x: x[0], reverse=True)
+
+        used_s: set[str] = set()
+        used_t: set[str] = set()
+        mapping: list[dict[str, Any]] = []
+        for sim, sn, tn in pairs:
+            if sn in used_s or tn in used_t:
+                continue
+            used_s.add(sn)
+            used_t.add(tn)
+            mapping.append(
+                {
+                    "source_node": sn,
+                    "target_node": tn,
+                    "structural_similarity": round(sim, 4),
+                }
+            )
+
+        mean_sim = round(
+            sum(m["structural_similarity"] for m in mapping) / max(len(mapping), 1), 4
+        )
+        return {
+            "aligned": True,
+            "source_root": src_root,
+            "target_root": tgt_root,
+            "mean_structural_similarity": mean_sim,
+            "mapping": mapping,
+            "llm_chat_calls": 0,
+        }
+
+    def solve_structural_analogy(
+        self,
+        source_root_clue: str,
+        source_query_clue: str,
+        target_root_clue: str,
+        *,
+        max_hops: int = 4,
+    ) -> dict[str, Any]:
+        """0-LLM Analogical Query: 'source_root : source_query :: target_root : ?'."""
+        aln = self.align_structural_analogy(
+            source_root_clue, target_root_clue, max_hops=max_hops
+        )
+        q_node, _ = self.ground_concept(source_query_clue)
+        if not aln.get("aligned") or not q_node:
+            return {"found": False, "answer": None, "alignment": aln, "llm_chat_calls": 0}
+        for row in aln["mapping"]:
+            if row["source_node"] == q_node:
+                return {
+                    "found": True,
+                    "query_node": q_node,
+                    "answer": row["target_node"],
+                    "structural_similarity": row["structural_similarity"],
+                    "alignment": aln,
+                    "llm_chat_calls": 0,
+                }
+        return {"found": False, "answer": None, "alignment": aln, "llm_chat_calls": 0}
 
     def graph_summary(self) -> dict[str, Any]:
         return {
