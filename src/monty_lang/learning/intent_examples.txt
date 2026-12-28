@@ -1,0 +1,351 @@
+# Training sentences for the Cortical Intent Column, one per line: action | words
+#   <c> cause  <e> effect  <t> topic  <a> <b> <d> analogy terms: any concept
+#   word+ word-  the word moves something up / down     word~  negation     word=  "X is ..."
+#   word@t  points back into the conversation (@e effect, @c cause, @cc both causes, @o the other)
+#   (x|y)  alternatives, "_" joins several words into one alternative
+diagnose | why did <e> (drop-|fall-|decrease-|slow-_down|decline-|crash-|sink-|weaken-|shrink-|go_down-) ?
+diagnose | why did <e> (spike+|rise+|increase+|jump+|climb+|grow+|surge+|speed+_up|heat+_up|go_up+) ?
+diagnose | why did <e> (drop-|spike+|fall-|rise+) and how do i (fix|repair|solve) it ?
+diagnose | why is <e> (falling-|rising+|dropping-|increasing+|low-|high+|too_low-|too_high+) ?
+diagnose | why has <e> (dropped-|fallen-|risen+|increased+|decreased-|gone_up+|gone_down-) ?
+diagnose | why did it@t (drop-|spike+|fall-|rise+|increase+|decrease-) ?
+diagnose | why is it@t (dropping-|rising+|falling-|so_low-|so_high+) ?
+diagnose | what caused+ <e> to (fall-|drop-|rise+|spike+|increase+|decrease-) ?
+diagnose | what (causes+|makes+|made+) (that@t|it@t|this@t) (to_drop-|to_rise+|fall-|increase+) ?
+diagnose | what is causing+ <e> to (drop-|rise+|fall-|increase+) ?
+diagnose | what made+ <e> (drop-|fall-|rise+|spike+) ?
+diagnose | <e> (dropped-|fell-|spiked+|rose+|is_down-|is_up+) , how (can|do|should) i fix it ?
+diagnose | <e> (spiked+|dropped-|fell-|rose+|jumped+|crashed-|went_up+|went_down-) .
+diagnose | diagnose why <e> (fell-|dropped-|rose+|spiked+|decreased-|increased+)
+diagnose | diagnose (the_drop-|the_fall-|the_rise+|the_spike+) (in|of) <e>
+diagnose | (diagnose|troubleshoot|debug) <e>
+diagnose | (and|so|then|ok) how (do|can|should) i (fix|repair|solve|correct) (it@t|that@t|this@t) ?
+diagnose | how (do|can|should) i (fix|repair|solve|correct) (it@t|that@t|this@t) ?
+diagnose | how (do|can|should) i (fix|repair|correct|restore) <e> ?
+diagnose | how do i (fix|repair) that (symptom@e|problem@e|effect@e) ?
+diagnose | what is wrong with <e> ?
+diagnose | what is the (root_cause|reason|source) (of|for|behind) <e> ?
+diagnose | what is the root cause of the (drop-|rise+|fall-|spike+) in <e> ?
+diagnose | why ?
+diagnose | what (drives|affects|influences|controls|causes) <e> ?
+improve | how (do|can|should|could) i (reduce-|lower-|decrease-|cut-|slow-|stop-|limit-|weaken-) <e> ?
+improve | how (do|can|should|could) i (increase+|raise+|boost+|speed_up+|improve+|strengthen+|grow+|restore+) <e> ?
+improve | how (do|can) i (reduce-|increase+|raise+|lower-) (it@t|that@t) ?
+improve | how do i make <e> (rise+|fall-|go_up+|go_down-|higher+|lower-|faster+|slower-) ?
+improve | what would (reduce-|raise+|lower-|increase+|cut-|boost+) <e> ?
+improve | i want (more+|less-|higher+|lower-) <e>
+verify | does <c> (increase+|raise+|boost+|heat+_up|open+|activate+|widen+|drive+|cause+|trigger+|speed_up+|strengthen+|accelerate+) <e> ?
+verify | does <c> (decrease-|lower-|reduce-|cut-|slow-_down|suppress-|block-|close-|weaken-|cool-|dim-|shrink-|halve-) <e> ?
+verify | does <c> really (increase+|decrease-|raise+|lower-|slow-_down|speed_up+|reduce-|cause+) <e> ?
+verify | does (faster+|slower-|higher+|lower-|more+|less-|warmer+|cooler-) <c> (increase+|raise+|heat+_up|decrease-|lower-|reduce-) <e> ?
+verify | does <c> (cause+|make+) <e> (to_drop-|to_rise+|fall-|rise+|to_increase+|to_decrease-|go_up+|go_down-) ?
+verify | does <c> really (increase+|decrease-|raise+|lower-|reduce-) (it@t|that@t) ?
+verify | does <c> (increase+|decrease-|raise+|lower-|reduce-|cause+) (it@t|that@t|this@t) ?
+verify | does (it@t|that@t|this@t) really (increase+|slow-_down|raise+|lower-|decrease-|heat+_up) <e> ?
+verify | does (it@t|that@t) (increase+|decrease-|raise+|lower-|cause+) <e> ?
+verify | is it true that <c> (increases+|decreases-|raises+|lowers-|opens+|reduces-|halves-|doubles+|closes-|cuts-) <e> ?
+verify | is it true that (faster+|slower-|higher+|lower-|more+|less-) <c> (increases+|decreases-|raises+|lowers-) <e> ?
+verify | is it true that (raising+|lowering-|heating+|cooling-|increasing+|reducing-|doubling+|halving-|tripling+) <c> (raises+|lowers-|increases+|decreases-|halves-|doubles+) <e> ?
+verify | is it (true|correct|right) that <c> does not~ (increase+|lower-|raise+|decrease-|reduce-) <e> ?
+verify | true or false : <c> (raises+|lowers-|increases+|decreases-|reduces-|opens+) <e> .
+verify | true or false : (heating+|cooling-|raising+|lowering-|opening+|closing-|increasing+) <c> (lowers-|raises+|increases+|decreases-) <e> .
+verify | true or false : (heating+|raising+|lowering-) <c> (lowers-|raises+|increases+) <e> on <x> .
+verify | true or false : (heating+|raising+) <c> (increases+|lowers-) <e> (downstream|overall) .
+verify | (doesn't~|wouldn't|isn't) <c> (increase+|lower-|raise+|decrease-) <e> ?
+verify | wait , wouldn't (doubling+|halving-|tripling+|shortening-|lengthening+|stretching+|squeezing-) <c> (require|need) (more+|less-) <e> ?
+verify | wouldn't (doubling+|halving-|tripling+|cutting-) <c> (raise+|lower-|double+|halve-|cut-) <e> ?
+verify | (confirm|verify|check) that <c> (raises+|lowers-|increases+|decreases-|reduces-) <e>
+verify | is <c> (raising+|lowering-|increasing+|reducing-) <e> ?
+verify | would (more+|less-|raising+|lowering-) <c> (raise+|lower-|increase+|decrease-) <e> ?
+verify | does <c> have two <e> ?
+verify | does <c> have <e> ?
+verify | wait , wouldn't (tripling+|doubling+|halving-) a lever <c> (require|need) (more+|less-) <e> ?
+verify | (can|will) <c> (raise+|lower-|increase+|decrease-|reduce-|cause+) <e> ?
+analogy | <a> is to <b> as <d> is to (?|what_?|which_?)
+analogy | <a> is to <b> as <d> is to ... ?
+analogy | <a> : <b> :: <d> : ?
+analogy | <a> : <b> as <d> : ?
+analogy | what is to <d> as <b> is to <a> ?
+analogy | in <d> , what (corresponds|maps|compares) to <b> in <a> ?
+analogy | what (corresponds|maps) to <b> of <a> in <d> ?
+analogy | what in <d> plays the role of <b> in <a> ?
+analogy | if <a> goes with <b> , what goes with <d> ?
+compare | compare <c> and <c>
+compare | compare <c> (with|to|versus|against) <c>
+compare | compare <c> and <c> (on|for) <e>
+compare | (compare|contrast) (them@cc|both@cc|those_two@cc|these@cc)
+compare | <c> (versus|vs|or) <c> ?
+compare | which matters more , <c> or <c> ?
+compare | how (do|does) <c> and <c> compare ?
+predict | what happens to <e> if <c> (increases+|decreases-|rises+|drops-|goes_up+|goes_down-|falls-|stops-|doubles+) ?
+predict | what happens to <e> (when|if) i (raise+|lower-|increase+|decrease-|reduce-|stop-|cut-|boost+) <c> ?
+predict | what happens to <e> if <c> and <c> both (go_up+|go_down-|increase+|decrease-|rise+|fall-|drop-) ?
+predict | what happens to <e> if <c> (increases+|decreases-|rises+) and <c> (decreases-|increases+|falls-) ?
+predict | what happens (if|when) <c> (increases+|decreases-|rises+|drops-|goes_up+|goes_down-|falls-|stops-) ?
+predict | what happens (if|when) i (raise+|lower-|increase+|decrease-|cut-) <c> ?
+predict | what happens (if|when) (it@t|that@t) (increases+|decreases-|rises+|drops-|goes_up+|goes_down-|falls-) ?
+predict | if <c> (increases+|decreases-|rises+|drops-|goes_up+|goes_down-|falls-|stops-) , what happens to <e> ?
+predict | if <c> (increases+|decreases-|rises+|falls-) (while|and|but) <c> (decreases-|increases+|falls-|rises+) , what happens to <e> ?
+predict | if both <c> and <c> (increase+|decrease-|rise+|fall-|go_up+|go_down-) , what happens to <e> ?
+predict | if <c> (increases+|drops-|rises+|falls-) , what happens ?
+predict | what if <c> (increases+|decreases-|rises+|drops-|goes_up+|goes_down-|falls-|stops-) ?
+predict | what if (it@t|that@t|this@t) (decreases-|increases+|drops-|rises+|goes_up+|goes_down-) ?
+predict | what if (they@cc|both@cc|those_two@cc) (increase+|decrease-|rise+|drop-|go_up+|go_down-|fall-) ?
+predict | what if they@cc both (go_down-|go_up+|increase+|decrease-|drop-|rise+) ?
+predict | what if both@cc (increase+|decrease-|go_up+|go_down-|rise+|fall-) ?
+predict | what if <c> (increases+|decreases-|rises+|falls-) and the other one@o (decreases-|increases+|falls-|rises+) ?
+predict | what if the other one@o (decreases-|increases+|drops-|rises+) ?
+predict | what (does|will|would) <c> (cause|affect|do|influence|change) ?
+predict | what does it@t (cause|affect|do|influence) ?
+predict | what is the (effect|impact|influence) of <c> on <e> ?
+predict | what (is|are) the (effect|effects|impact|consequences) of <c> ?
+predict | what is downstream of <c> ?
+predict | how does <c> (affect|influence|change|impact) <e> ?
+predict | what follows from (more+|less-|higher+|lower-) <c> ?
+recall | what is <t> ?
+recall | what is a <t> ?
+recall | what is an <t> ?
+recall | what are <t> ?
+recall | what are the parts of <t> ?
+recall | who (is|was|won|made|wrote) <t> ?
+recall | when did <t> happen ?
+recall | where is <t> ?
+recall | tell me (about|more_about) <t>
+recall | tell me (about|more_about) (it@t|that@t|this@t)
+recall | tell me about that (lever@c|cause@c|driver@c|symptom@e|effect@e|problem@e)
+recall | what about <t> ?
+recall | (and|so) what about <t> ?
+recall | (what|how|and_what) about the other one@o ?
+recall | tell me about the other one@o
+recall | (explain|describe|define|recall) <t>
+recall | (explain|describe) (it@t|that@t)
+recall | how does <t> work ?
+recall | how do <t> work ?
+recall | can you (explain|describe) <t> ?
+recall | what is (it@t|that@t) ?
+recall | <t>
+recall | <t> ?
+clue | a <t> that is <x>
+clue | a <t> with <x> for <x>
+clue | <t> of <x> in <x>
+clue | <t> for <x> and <x>
+recall | the best <t> for <x>
+clue | a <t> <x> (used|made|built) for <x>
+clue | something that <t> <x>
+clue | something <t> inside <x>
+clue | (it|this|that) (has|uses|contains|needs) <t> and <x>
+clue | (it|this|that) is (made|built) of <t>
+clue | it (stores|moves|keeps|turns|makes) <t> (in|into|with|when) <x>
+clue | a <t> (that|which) (keeps|has|moves|makes|turns) <x>
+clue | <t> that (keeps|has|moves|makes|turns) <x> (in|into|when) <x>
+clue | the <t> (in|inside|on|of) a <x>
+clue | used for <t> and <x>
+recall | what is the opposite of <t> ?
+recall | which <t> has a <x> that is <x> ?
+recall | what did you do the other day ?
+recall | do you (know|remember) <t> ?
+recall | (hello|hi|hey|thanks|thank_you|good_morning)
+recall | hello there
+teach | (remember|learn|note|know) that <t> is= a <x>
+teach | (remember|learn|note) that <t> is= a <x> <x> that is <x> and it <x> .
+teach | (remember|learn|note) that a <t> is= <x> .
+teach | (remember|note) that <t> are= <x>
+teach | (remember|learn|note) that <t> is= a <x> for <x> in <x> .
+teach | (remember|learn|note) that <t> is= a <x> that <x> <x> in <x> .
+teach | (remember|learn|note) : <t> is= a <x>
+teach | remember <t> is= <x>
+teach | teach you that <t> is= a <x>
+teach | here is a new fact : <t> is= a <x>
+teach | fyi <t> is= a <x>
+teach | (remember|learn|note) that <c> (raises+|increases+|boosts+|heats+|opens+|widens+|triggers+|drives+|causes+|accelerates+|strengthens+|activates+|amplifies+|expands+|improves+|tightens+|grows+|pumps+) <e> .
+teach | (remember|learn|note) that <c> (lowers-|decreases-|reduces-|cuts-|slows-|suppresses-|blocks-|weakens-|cools-|dims-|closes-|degrades-|stops-|limits-|prevents-|shrinks-|drops-|inhibits-|chokes-) <e> .
+teach | (remember|learn|note) that <c> (raises+|lowers-|increases+|reduces-) <e> in <x> .
+teach | (remember|learn|note) that (raising+|heating+|lowering-|cooling-) <c> (raises+|lowers-|increases+|reduces-) <e> .
+teach | (remember|note) that <c> does not~ (raise+|lower-|increase+|reduce-) <e> .
+teach | <c> (raises+|increases+|boosts+|heats+|opens+|widens+|triggers+|drives+|causes+|accelerates+|strengthens+|activates+|excites+|induces+|charges+|feeds+) <e> .
+teach | <c> (drives+|activates+|feeds+|causes+|powers+|fuels+|excites+|stimulates+|elevates+) <e>
+teach | <c> (lowers-|decreases-|reduces-|cuts-|slows-|suppresses-|blocks-|weakens-|cools-|dims-|closes-|degrades-|prevents-|quenches-|drains-) <e> .
+teach | (more+|less-|higher+|lower-|faster+|slower-) <c> (raises+|lowers-|increases+|decreases-|reduces-|cuts-) <e> .
+teach | (increasing+|raising+|heating+|opening+|lowering-|closing-|reducing-|decreasing-) <c> (raises+|lowers-|increases+|decreases-|reduces-) <e> .
+teach | when <c> (rises+|increases+|falls-|drops-) , <e> (falls-|rises+|drops-|increases+) .
+opposite | (what|how|and_what|and_how) about the opposite ?
+opposite | what if the opposite (happens|happened|is_true) ?
+opposite | what if the opposite (happens|happened) to <e> ?
+opposite | what if <c> does the opposite ?
+opposite | and the opposite ?
+opposite | the other way (up|around_the_sign) ?
+reverse | (what|how|and_what|and_how) about the reverse ?
+reverse | what about the other way (around|round) ?
+reverse | and (the_reverse|in_reverse|vice_versa) ?
+reverse | what about the other direction ?
+reverse | is the reverse true ?
+sleep | (please|ok|now) (run|start|do) sleep consolidation (now|please|today) .
+sleep | (go_to_sleep|take_a_nap|sleep_now|run_sleep|run_nrem|run_rem|consolidate_memory|consolidate_your_memories)
+sleep | please (sleep|nap|consolidate|dream) now
+solve | (can_you|please|could_you) (solve|rearrange|isolate) <x> = <x> for <x> ?
+solve | (solve|rearrange|isolate|compute|calculate) <x> = <x> for <x>
+solve | (solve|rearrange) <x> = <x> * <x> / 2 for <x>
+solve | (solve|compute) <x> * <x> ^ 2 / 2 = <x>
+solve | <x> = <x> * <x> + 2
+solve | <x> = <x> * ( <x> - 3 ) + 8
+solve | <x> / <x> ( 3 * <x> ^ 4 )
+solve | (solve|isolate) 2 <x> + 3 = 7
+solve | (differentiate|integrate|derive) <x> ^ 2
+diagnose | what (could|might|may) be (behind|causing|driving) the (sudden|recent|big|slow) (loss-|drop-|rise+|surge+|jump+|decline-) (of|in) <e> ?
+diagnose | (our|my|the) <e> has (gone|been|gotten) (way|really|very) (up+|down-|low-|high+) , any idea why ?
+diagnose | for (what|which) reason (would|did|does) <e> (collapse-|rise+|fall-|climb+) ?
+diagnose | <e> keeps (falling-|rising+|climbing+|dropping-) . what is responsible ?
+diagnose | explain the (recent|sudden|strange) (surge+|drop-|rise+|dip-) in <e> .
+diagnose | something made <e> (climb+|fall-|drop-|rise+) (overnight|today|yesterday|last_week) , what was it ?
+diagnose | help me (find|understand|locate) the (root_cause|cause|reason) of (low-|high+|falling-|rising+) <e>
+diagnose | how come <e> is so (sluggish-|slow-|high+|low-|fast+|weak-) today ?
+diagnose | (which|what) (factor|thing|part) is (lowering-|raising+|reducing-|increasing+) <e> ?
+diagnose | (explain|understand|see) why <e> (is_low-|went_up+|went_down-|is_high+)
+diagnose | (i|we) noticed that <e> (went_down-|went_up+|dropped-|rose+) . why ?
+diagnose | (i|we) have a problem : <e> is (too_low-|too_high+|falling-|rising+)
+diagnose | who or what is to blame for the (loss-|rise+|drop-|growth+) (of|in) <e> ?
+diagnose | what brought <e> (down-|up+) ?
+diagnose | what (triggered|explains|started) the (rise+|fall-|jump+|decline-) (in|of) <e> ?
+diagnose | where does the (rise+|fall-|loss-|excess+) (in|of) <e> come from ?
+diagnose | why does <e> keep (going_up+|going_down-|dropping-|rising+) ?
+diagnose | why are <e> (falling-|rising+|down-|up+) ?
+improve | what can (i|we) do to (boost+|raise+|cut-|lower-) <e> ?
+improve | (i|we) need (less-|more+|lower-|higher+) <e> , what should (i|we) change ?
+improve | (give|show) me a way to (raise+|lower-|reduce-|increase+) <e>
+improve | what is the best (lever|way|method) (for|to) (cutting-|cut-|raising+|raise+) <e> ?
+improve | (we|i) want <e> (higher+|lower-|faster+|weaker-) . (suggestions|ideas|any_advice) ?
+improve | how (can|do) we get <e> to (rise+|fall-|go_up+|go_down-) ?
+improve | how (can|do) we get (more+|less-|higher+|lower-) <e> ?
+improve | (help|let) me (increase+|reduce-|raise+|lower-) <e>
+improve | what (could|should|must) (i|we) adjust to (increase+|decrease-|lift+|lower-) <e> ?
+improve | (please|can_you|could_you) (increase+|reduce-|raise+|lower-) <e>
+improve | are there ways to (increase+|reduce-|improve+|limit-) <e> ?
+improve | (which|what) change would (raise+|lower-|boost+|cut-) <e> ?
+predict | suppose (that|the) <c> (ramps_up+|falls-|increases+|shuts_down-) , then what ?
+predict | what would a (stronger+|weaker-|faster+|slower-) <c> do to <e> ?
+predict | what would (more+|less-|higher+|lower-) <c> (mean|do) for <e> ?
+predict | if (i|we|you) (turn_down-|turn_up+|raise+|lower-) <c> , how does <e> (react|respond|change|behave) ?
+predict | describe the (consequences|effects|results) of (increasing+|decreasing-|raising+|lowering-) <c>
+predict | imagine <c> (fails-|rises+|stops-|grows+) ; what follows ?
+predict | (imagine|assume|say) <c> (rises+|drops-|grows+|shrinks-) . what then ?
+predict | what are the (downstream|likely|other) (effects|results|consequences) of <c> (going_up+|going_down-|rising+|falling-) ?
+predict | when <c> (rises+|falls-|increases+|decreases-) , where does that leave <e> ?
+predict | how will <e> (respond|react|change) (once|when|if|after) <c> (shrinks-|grows+|drops-|rises+) ?
+predict | how would <e> (respond|react|change) to (more+|less-|a_rise_in+|a_drop_in-) <c> ?
+predict | when (i|we) (increase+|reduce-|raise+|cut-) <c> , what (happens|changes) ?
+predict | what (changes|results|occurs) (when|if) <c> (rises+|falls-|is_raised+|is_reduced-) ?
+predict | (tell_me|explain|show_me) what happens to <e> (when|if) <c> (rises+|falls-|goes_up+|goes_down-)
+predict | (forecast|estimate|simulate) the effect of (more+|less-|higher+|lower-) <c> on <e>
+predict | (forecast|simulate|estimate) (a_rise+|a_fall-|an_increase+|a_decrease-) in <c>
+predict | will <e> change if <c> (rises+|falls-|goes_up+|goes_down-) ?
+predict | what (would|could|might) happen (if|when) <c> (increased+|decreased-|rose+|fell-|failed-) ?
+predict | what (would|could|might) happen to <e> (if|when) <c> (increased+|decreased-|rose+|fell-) ?
+predict | <c> (went_up+|went_down-|rose+|fell-) . what does that mean for <e> ?
+predict | what do you expect from (more+|less-|higher+|lower-) <c> ?
+verify | can you (confirm|verify|check) that <c> (reduces-|raises+|increases+|lowers-) <e> ?
+verify | (i|we) (heard|read|think|believe) <c> (cools-|raises+|lowers-|heats+) <e> . (correct|right|true) ?
+verify | (i|we) (heard|read|think|believe) that <c> (cools-|raises+|lowers-|heats+) <e> . is that (correct|right|true) ?
+verify | is <c> actually able to (lower-|raise+|reduce-|increase+) <e> ?
+verify | (someone|he|she|they) (claims|says|told_me|thinks) that <c> (slows-|raises+|lowers-|boosts+) <e> , is that (right|true|correct) ?
+verify | (someone|a_friend|the_manual|my_boss) (claims|said|told_me|thinks) <c> (slows-|raises+|lowers-|boosts+) <e> . (true|right|really) ?
+verify | am i (right|correct|wrong) in thinking (that|the) <c> (reduces-|raises+|lowers-|increases+) <e> ?
+verify | would you (agree|say) that <c> (hurts-|helps+|lowers-|raises+) <e> ?
+verify | fact check : <c> (boosts+|lowers-|raises+|cuts-) <e>
+verify | (surely|obviously|certainly) <c> does not~ (increase+|lower-|raise+|reduce-) <e> ?
+verify | (surely|obviously) <c> doesn't~ (increase+|lower-|raise+|reduce-) <e> ?
+verify | <c> (raises+|lowers-|increases+|reduces-) <e> , (correct|true|doesn't_it|isn't_that_so|yes) ?
+verify | <c> (raises+|lowers-|increases+|reduces-) <e> ?
+verify | is it (right|possible|the_case|accurate) that <c> (raises+|lowers-|increases+|reduces-) <e> ?
+verify | (could|might|should|will) <c> (raise+|lower-|increase+|reduce-|cool-|warm+) <e> ?
+verify | (could|might) <c> (really|actually) (raise+|lower-|increase+|cut-) <e> ?
+verify | (tell_me|find_out|see|test) (if|whether) <c> (raises+|lowers-|increases+|reduces-) <e>
+verify | (is|are) <e> (raised+|lowered-|increased+|reduced-) by <c> ?
+verify | does (raising+|lowering-|increasing+|reducing-) <c> (raise+|lower-|increase+|reduce-) <e> ?
+compare | put <c> and <c> side by side
+compare | what if (i|we) (run|use|combine) <c> and <c> together ?
+compare | <c> (versus|vs|or) <c> , (who|which|what) wins ?
+compare | (which|who) (is_stronger|wins|is_better|has_more_effect) , <c> or <c> ?
+compare | what is the (difference|balance|contest) between <c> and <c> ?
+compare | what happens when <c> and <c> (act|work|run) (together|at_once|at_the_same_time) ?
+compare | (contrast|rank|evaluate) <c> (and|with|versus) <c>
+compare | does <c> (outweigh|beat|cancel) <c> ?
+compare | is <c> (better|worse|more_important|more_powerful) than <c> ?
+compare | <c> and <c> together : what is the (net_effect|outcome|sum) ?
+compare | (which|who) of (them@cc|the_two@cc|these@cc) (wins|is_stronger|matters_more) ?
+analogy | if <a> maps to <b> , what does <d> map to ?
+analogy | <d> plays the role of <a> ; what plays the role of <b> ?
+analogy | what is the <d> (equivalent|version|analogue) of <b> in the <a> system ?
+analogy | what is the (equivalent|analogue) of <b> of <a> in <d> ?
+analogy | <a> goes with <b> like <d> goes with (what|which) ?
+analogy | (which|what) (thing|element) in <d> is like <b> in <a> ?
+analogy | <b> belongs to <a> . what belongs to <d> ?
+recall | give me the (definition|details|meaning) of <t>
+recall | (i'd|i_would) like to (hear|know|learn) more (on|about) <t>
+recall | (any|some) (information|details|facts) (on|about) <t> ?
+recall | remind me what <t> is
+recall | remind me (about|of) <t>
+recall | what do you (know|remember) about <t> ?
+recall | (can|could|would) you (tell_me|teach_me) (about|more_about) <t> ?
+recall | what (does|did) <t> (mean|look_like) ?
+recall | (what's|who's|where's) <t> ?
+recall | (show|give) me <t>
+recall | what (kind|sort) of thing is <t> ?
+recall | (have|did) you (heard|learned|learn) (of|about) <t> ?
+recall | (i|we) want to (know|learn|hear) about <t>
+recall | (please|now|just) (explain|describe|summarize) <t>
+teach | (please|now|just) (note|remember|learn|store) that <t> is= a <x>
+teach | here's a new fact : <t> is= a <x>
+teach | (store|save|record|memorize) this : <t> is= a <x>
+teach | (store|save|record|memorize) this : <c> (raises+|lowers-|boosts+|cuts-) <e>
+teach | (keep_in_mind|be_aware|don't_forget|bear_in_mind) that <t> is= a <x>
+teach | (keep_in_mind|be_aware|don't_forget|bear_in_mind) that <c> (raises+|lowers-|boosts+|cuts-) <e>
+teach | you (should|must|need_to) (know|learn|remember) that <c> (lowers-|raises+|cuts-|boosts+) <e>
+teach | you (should|must|need_to) (know|learn|remember) that <t> is= a <x>
+teach | (let_me_tell_you|let_me_teach_you|i_can_tell_you) that <t> is= a <x>
+teach | (i_learned|we_found|it_turns_out|i_discovered) that <c> (lowers-|raises+|cuts-|boosts+) <e>
+teach | new fact : <c> (lowers-|raises+|cuts-|boosts+) <e>
+teach | <t> is= a <x> that <x>
+teach | <t> is= a <x> <x> by <x>
+teach | the <t> is= a <x> for <x>
+teach | <t> are= <x> that <x>
+opposite | (and|but|so) if it were the (opposite|contrary|other_way_round) ?
+opposite | (now|please|ok) (flip|invert|negate) (that|it|this)
+opposite | (what|how) about the contrary ?
+opposite | (now|and) the (opposite|contrary|opposite_direction)
+opposite | what if it (were|was) the other way (up|round) ?
+opposite | what if that (went|moved|goes) the (other|opposite) way ?
+opposite | what if it does the opposite ?
+reverse | does it hold in the other direction ?
+reverse | (and|now) backwards ?
+reverse | what if cause and effect were swapped ?
+reverse | (swap|switch|exchange) (cause_and_effect|them|the_two)
+reverse | does (it|that|this) (work|hold|go) (backwards|both_ways|the_other_way_around) ?
+reverse | is it true (in_reverse|the_other_way_around|both_ways|backwards) ?
+reverse | (and|is_it) (vice_versa|the_other_way_around|conversely) ?
+sleep | time (for_a_nap|to_sleep|for_bed|to_rest)
+sleep | (go|get) (to|some) (sleep|rest) and consolidate your (memories|memory|knowledge)
+sleep | (start|begin|trigger|do) (the_nightly|a|your|the) (sleep|nap|rem|nrem) (cycle|phase|consolidation)
+sleep | (sleep|nap|dream|rest) (now|please|well)
+recall | (ok|yes|no|now|sure|right|well|a|the|please|bye|cool|great)
+recall | (ok|yes|no|sure|well) (thanks|then|.|!)
+recall | (?|.|...|!|-|()
+sleep | (consolidate|replay|tidy_up) (your_memory|everything|the_day|your_knowledge)
+solve | work out <x> from 3 * <x> + 2 = 11
+solve | (please|can_you) (compute|find) the (derivative|integral) of <x> ^ 3
+solve | find <x> (given|if|when) <x> = <x> * <x> ^ 2 / 2
+solve | what is <x> if 2 * <x> - 1 = 9 ?
+solve | (make|express) <x> the subject of <x> = <x> * <x>
+clue | a small <t> that <x> <x>
+clue | long <t> carrying <x>
+clue | <t> that turns <x> into <x> for a <x>
+clue | a (large|small|thin|heavy|long|round) <t> (for|with|that|carrying) <x>
+clue | <t> carrying <x> (to|from|through) <x>
+clue | <t> made of <x>
+clue | the thing that <t> <x>
+clue | device (that|which) <t> <x>
+clue | a (tool|device|machine|part) for <t> <x>
+verify | does (it@t|that@t|this@t) really (slow-_down|speed+_up|heat+_up|cool-_down) <e> ?
+verify | (can|could|would|will) <c> (slow-_down|speed+_up|heat+_up|cool-_down) <e> ?
+predict | if <c> (slows-_down|speeds+_up|heats+_up|cools-_down) , what happens to <e> ?
+teach | (remember|learn|note) that <c> (slows-_down|speeds+_up|heats+_up|cools-_down) <e> .
+improve | how (do|can) i (slow-_down|speed+_up|heat+_up|cool-_down) <e> ?

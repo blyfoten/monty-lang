@@ -17,7 +17,6 @@ import numpy.typing as npt
 from monty_lang.storage.metadata import (
     QuantizationMode,
     StorageCorruptionError,
-    fsync_file,
 )
 
 SimilarityMetric = Literal["cosine", "dot"]
@@ -145,11 +144,6 @@ class QuantizedMemmapWriter:
         for fh, arr, dtype in zip(self._files, rows, dtypes, strict=True):
             fh.write(np.ascontiguousarray(arr, dtype=dtype).tobytes())
         self.num_rows += int(rows.norms.size)
-
-    def finalize(self) -> None:
-        self.close()
-        for path in self._paths:
-            fsync_file(path)
 
     def close(self) -> None:
         for fh in self._files:

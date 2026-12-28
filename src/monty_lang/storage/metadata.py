@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 QuantizationMode = Literal["int8", "float16"]
 
-SCHEMA_VERSION = 1
+FORMAT_VERSION = 2
 
 # Vertex AI and the Gemini API serve the same embedding models, so their vectors are comparable.
 _BACKEND_SPACES = {"vertex": "genai", "gemini": "genai", "local_sdr": "local"}

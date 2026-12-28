@@ -25,24 +25,22 @@ losslessly merges all instances back into one unified Hive-Mind brain + REM sche
 
 from __future__ import annotations
 
-import copy
+import itertools
 import threading
 import time
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
-from monty_lang.learning.cognitive_roles import lead_fact_from_card
-from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
-from monty_lang.learning.relational_lm import RelationalMontyAgent
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+from monty_lang.learning.cognitive_roles import lead_fact_from_card as lead_fact
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
-from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
+from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer, ExplorationReport
 
 GapSource = Literal[
     "dangling_causal_node",
@@ -51,6 +49,8 @@ GapSource = Literal[
     "shallow_ltm_concept",
 ]
 ForageMode = Literal["balanced", "frontier", "analogy"]
+
+_MAX_FRONTIER_EDGES = 5_000  # the most reinforced synapses are searched for open ends
 
 
 @dataclass
@@ -76,7 +76,7 @@ class ForagerConfig:
     forage_mode: ForageMode = "balanced"
     focus_topic: str = ""  # Optional anchor topic keeping foraging on-theme
     tutor_models: list[str] = field(default_factory=lambda: ["gemini-helium"])
-    autosave_kg_path: str | None = None
+    autosave_path: str | None = None
 
 
 @dataclass
@@ -113,9 +113,35 @@ class ForagerStatus:
         return asdict(self)
 
 
-def _build_card_context_hint(
+def _facts(brain: CorticalBrain, cid: str) -> dict[str, str]:
+    record = brain.store.get(cid)
+    return dict(record.facts) if record is not None else {}
+
+
+def _is_open(brain: CorticalBrain, cid: str, visited: set[str]) -> bool:
+    """An unvisited, isolated concept whose context is still unknown."""
+    record = brain.store.get(cid)
+    pretty = cid.replace("_", " ").strip()
+    return (
+        record is not None and not record.is_novel and "context" not in record.facts
+        and len(pretty) >= 4 and cid not in visited and pretty.lower() not in visited
+        and not brain.is_causal(cid)
+    )
+
+
+def _near(brain: CorticalBrain, text: str, limit: int) -> list[tuple[str, float]]:
+    """Concepts ranked by the evidence their columns gather for ``text``."""
+    if not brain.num_concepts:
+        return []
+    brain.start_episode(mode="eval")
+    snap = brain.step_text("identity", text)
+    brain.end_episode()
+    return sorted((snap.all_evidences or {}).items(), key=lambda kv: -kv[1])[:limit]
+
+
+def _context_hint(
     cid: str,
-    concept_cards: dict[str, dict[str, Any]],
+    brain: CorticalBrain,
     focus_topic: str,
     extra: str = "",
 ) -> str:
@@ -125,53 +151,36 @@ def _build_card_context_hint(
         parts.append(f"domain theme: {focus_topic.strip()}")
     if extra.strip():
         parts.append(extra.strip())
-    card = concept_cards.get(cid) or {}
-    facts = card.get("facts") or {}
+    facts = _facts(brain, cid)
     if facts:
-        lead = lead_fact_from_card(facts).strip()
+        lead = lead_fact(facts).strip()
         if lead and lead != "(stored in LTM)":
             parts.append(f"LTM sense: {lead[:160]}")
     return "; ".join(parts)
 
 
 def _pick_dangling_causal_node(
-    *,
-    bridge: LLMBridge,
-    kg_brain: ConnectedMontyBrain,
-    concept_cards: dict[str, dict[str, Any]],
-    visited_topics: set[str],
-    focus_topic: str,
-    focus_vec: np.ndarray | None,
-    in_deg: dict[str, int],
-    out_deg: dict[str, int],
+    brain: CorticalBrain, visited_topics: set[str], focus_topic: str, focus_vec: np.ndarray | None
 ) -> GapPick | None:
-    """Find the strongest dangling causal endpoint (in_deg >= 1, out_deg == 0) with parent grounding."""
-    incoming_edges: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
-    for (src, tgt), edge in kg_brain.edges.items():
-        incoming_edges[tgt].append((src, edge.relation, edge.polarity))
-
+    """Find the strongest effect that causes nothing itself, with its causes as grounding."""
     dangling: list[tuple[float, str, str, str]] = []
-    for node, ind in in_deg.items():
-        if out_deg.get(node, 0) != 0:
-            continue
+    for node in dict.fromkeys(e.target for e in brain.store.strongest_edges(_MAX_FRONTIER_EDGES)):
         pretty = node.replace("_", " ").strip()
         if node in visited_topics or pretty.lower() in visited_topics or len(pretty) < 4:
             continue
-        card = concept_cards.get(node, {})
-        if "context" in (card.get("facts") or {}):
+        if brain.edges_from(node) or "context" in _facts(brain, node):
             continue
 
-        parents = incoming_edges.get(node, [])
+        parents = brain.edges_to(node)
         parent_desc = ", ".join(
-            f"'{s.replace('_', ' ')}' {r.replace('_', ' ')} '{pretty}'"
-            for s, r, _ in parents[:2]
+            f"'{e.source.replace('_', ' ')}' {e.relation.replace('_', ' ')} '{pretty}'"
+            for e in parents[:2]
         )
-        node_desc = kg_brain.concept_descs.get(node, "").strip()
-        score = float(ind) + (0.5 if len(node.split("_")) >= 2 else 0.0)
+        node_desc = brain.concept_descs.get(node, "").strip()
+        score = float(len(parents)) + (0.5 if len(node.split("_")) >= 2 else 0.0)
 
-        if focus_vec is not None and not bridge.config.is_offline:
-            probe_txt = f"{pretty} ({parent_desc}): {node_desc[:120]}"
-            nv = bridge.embed([probe_txt])[0]
+        if focus_vec is not None and brain.bridge is not None and not brain.bridge.config.is_offline:
+            nv = brain.bridge.embed([f"{pretty} ({parent_desc}): {node_desc[:120]}"])[0]
             nn = float(np.linalg.norm(nv))
             sim = float(np.dot(focus_vec, nv / nn)) if nn > 1e-8 else 0.0
             # Strict theme gate prevents chasing off-sense nodes (e.g. Python/crypto drift)
@@ -184,132 +193,43 @@ def _pick_dangling_causal_node(
             extra_bits.append(f"causal parent link: {parent_desc}")
         if node_desc:
             extra_bits.append(f"known description: {node_desc[:140]}")
-        ctx_hint = _build_card_context_hint(
-            node, concept_cards, focus_topic, extra="; ".join(extra_bits)
-        )
         reason = (
-            f"Dangling causal endpoint (in_deg={ind}, out_deg=0, missing context) — "
+            f"Dangling causal endpoint (in_deg={len(parents)}, out_deg=0, missing context) — "
             f"grounded via {parent_desc or 'LTM'}!"
         )
-        dangling.append((score, pretty, reason, ctx_hint))
+        hint = _context_hint(node, brain, focus_topic, extra="; ".join(extra_bits))
+        dangling.append((score, pretty, reason, hint))
 
     if not dangling:
         return None
-    dangling.sort(key=lambda x: x[0], reverse=True)
-    _, chosen, why, ctx_hint = dangling[0]
-    return GapPick(
-        gap_source="dangling_causal_node",
-        topic=chosen,
-        reason=why,
-        context_hint=ctx_hint,
-    )
+    _, chosen, why, hint = max(dangling, key=lambda x: x[0])
+    return GapPick(gap_source="dangling_causal_node", topic=chosen, reason=why, context_hint=hint)
 
 
 def _pick_analogy_sibling(
-    *,
-    bridge: LLMBridge,
-    kg_brain: ConnectedMontyBrain,
-    concept_cards: dict[str, dict[str, Any]],
-    visited_topics: set[str],
-    explored_roots: list[str],
-    focus_topic: str,
-    main_agent: RelationalMontyAgent | SparseSDRMontyAgent | None,
-    in_deg: dict[str, int],
-    out_deg: dict[str, int],
+    bridge: LLMBridge, brain: CorticalBrain, visited_topics: set[str], root_topic: str, focus_topic: str
 ) -> GapPick | None:
-    """Query Monty's 10k SDR LTM for a parallel sibling mechanism to fuel Level-2 REM schemas."""
-    if not explored_roots:
-        return None
-    root_topic = explored_roots[-1]
+    """Find an isolated concept parallel to the last explored root, to fuel Level-2 REM schemas."""
     root_slug = root_topic.replace(" ", "_").lower()
-    root_desc = (
-        kg_brain.concept_descs.get(root_slug)
-        or lead_fact_from_card((concept_cards.get(root_slug) or {}).get("facts"))
-        or root_topic
-    )
+    root_desc = brain.concept_descs.get(root_slug) or lead_fact(_facts(brain, root_slug))
     query_txt = f"{root_topic}: {root_desc[:140]}"
     if focus_topic.strip():
         query_txt = f"{focus_topic.strip()} — parallel mechanism to {query_txt}"
 
-    # Exclude direct causal neighbors of root_slug so we pick a PARALLEL sibling, not a child!
-    direct_neighbors = {root_slug}
-    for src, tgt in kg_brain.edges:
-        if src == root_slug:
-            direct_neighbors.add(tgt)
-        elif tgt == root_slug:
-            direct_neighbors.add(src)
-
-    # Fast path: query Monty's 10k Sparse SDR inverted index across ALL concepts!
-    if main_agent is not None and not bridge.config.is_offline:
-        try:
-            main_agent.start_episode(mode="eval")
-            snap = main_agent.step_text("identity", query_txt)
-            main_agent.end_episode()
-            ranked = sorted(
-                (snap.all_evidences or {}).items(),
-                key=lambda kv: kv[1],
-                reverse=True,
-            )
-            for cid, ev in ranked[:80]:
-                pretty = cid.replace("_", " ").strip()
-                if (
-                    cid in visited_topics
-                    or pretty.lower() in visited_topics
-                    or cid in direct_neighbors
-                    or cid in out_deg
-                    or cid in in_deg
-                    or len(pretty) < 4
-                ):
-                    continue
-                card = concept_cards.get(cid, {})
-                if card.get("is_novel"):
-                    continue
-                if "context" in (card.get("facts") or {}):
-                    continue
-                ctx_hint = _build_card_context_hint(
-                    cid,
-                    concept_cards,
-                    focus_topic,
-                    extra=f"parallel sibling mechanism to '{root_topic}'",
-                )
-                return GapPick(
-                    gap_source="analogy_sibling",
-                    topic=pretty,
-                    reason=(
-                        f"Parallel 10k SDR sibling near '{root_topic}' "
-                        f"(evidence={ev:.2f}) to fuel Level-2 REM schema induction"
-                    ),
-                    context_hint=ctx_hint,
-                )
-        except (ValueError, RuntimeError, KeyError, IndexError):
-            pass
-
-    # Fallback (also covers offline mock mode cleanly): pick an unvisited shallow sibling card!
-    for cid, card in concept_cards.items():
-        pretty = cid.replace("_", " ").strip()
-        if (
-            cid in visited_topics
-            or pretty.lower() in visited_topics
-            or cid in direct_neighbors
-            or cid in out_deg
-            or cid in in_deg
-            or card.get("is_novel")
-            or len(pretty) < 4
-        ):
+    ranked = [] if bridge.config.is_offline else _near(brain, query_txt, 80)
+    # Fallback (also covers offline mock mode cleanly): any unvisited shallow concept.
+    candidates = itertools.chain(ranked, ((cid, None) for cid in brain.known_concepts))
+    for cid, evidence in candidates:
+        if cid == root_slug or not _is_open(brain, cid, visited_topics):
             continue
-        if "context" in (card.get("facts") or {}):
-            continue
-        ctx_hint = _build_card_context_hint(
-            cid,
-            concept_cards,
-            focus_topic,
-            extra=f"parallel sibling mechanism to '{root_topic}'",
-        )
+        near = f"near '{root_topic}'" + (f" (evidence={evidence:.2f})" if evidence is not None else "")
         return GapPick(
             gap_source="analogy_sibling",
-            topic=pretty,
-            reason=f"Parallel LTM sibling near '{root_topic}' to fuel Level-2 REM schema induction",
-            context_hint=ctx_hint,
+            topic=cid.replace("_", " ").strip(),
+            reason=f"Parallel LTM sibling {near} to fuel Level-2 REM schema induction",
+            context_hint=_context_hint(
+                cid, brain, focus_topic, extra=f"parallel sibling mechanism to '{root_topic}'"
+            ),
         )
     return None
 
@@ -317,22 +237,14 @@ def _pick_analogy_sibling(
 def pick_next_internal_gap(
     *,
     bridge: LLMBridge,
-    kg_brain: ConnectedMontyBrain,
-    concept_cards: dict[str, dict[str, Any]],
+    brain: CorticalBrain,
     visited_topics: set[str],
     focus_topic: str = "",
-    main_agent: RelationalMontyAgent | SparseSDRMontyAgent | None = None,
     forage_mode: ForageMode = "balanced",
     cycle_index: int = 1,
     explored_roots: list[str] | None = None,
 ) -> GapPick | None:
     """0-LLM Internal Curiosity Gap Selector: inspect Monty's own LTM to pick what to learn next."""
-    in_deg: dict[str, int] = defaultdict(int)
-    out_deg: dict[str, int] = defaultdict(int)
-    for src, tgt in kg_brain.edges:
-        out_deg[src] += 1
-        in_deg[tgt] += 1
-
     focus_vec: np.ndarray | None = None
     if focus_topic.strip():
         v = bridge.embed([focus_topic.strip()])[0]
@@ -340,148 +252,52 @@ def pick_next_internal_gap(
         focus_vec = (v / n) if n > 1e-8 else v
 
     roots = list(explored_roots or [])
-    prefer_analogy = (
-        bool(roots)
-        and (
-            forage_mode == "analogy"
-            or (forage_mode == "balanced" and cycle_index % 2 == 0)
-        )
+    prefer_analogy = bool(roots) and (
+        forage_mode == "analogy" or (forage_mode == "balanced" and cycle_index % 2 == 0)
     )
 
     # --- PRIORITY A (Analogy cycle): Seek parallel sibling to fuel Level-2 REM schemas ---
     if prefer_analogy:
-        sib = _pick_analogy_sibling(
-            bridge=bridge,
-            kg_brain=kg_brain,
-            concept_cards=concept_cards,
-            visited_topics=visited_topics,
-            explored_roots=roots,
-            focus_topic=focus_topic,
-            main_agent=main_agent,
-            in_deg=in_deg,
-            out_deg=out_deg,
-        )
+        sib = _pick_analogy_sibling(bridge, brain, visited_topics, roots[-1], focus_topic)
         if sib is not None:
             return sib
 
     # --- PRIORITY B: Dangling Causal Frontier Nodes (in_deg >= 1, out_deg == 0) ---
-    dangling_pick = _pick_dangling_causal_node(
-        bridge=bridge,
-        kg_brain=kg_brain,
-        concept_cards=concept_cards,
-        visited_topics=visited_topics,
-        focus_topic=focus_topic,
-        focus_vec=focus_vec,
-        in_deg=in_deg,
-        out_deg=out_deg,
-    )
-    if dangling_pick is not None:
-        return dangling_pick
+    dangling = _pick_dangling_causal_node(brain, visited_topics, focus_topic, focus_vec)
+    if dangling is not None:
+        return dangling
 
-    # --- PRIORITY C: Interest Horizon (Monty's 10k SDR LTM neighbors near focus_topic) ---
+    # --- PRIORITY C: Interest Horizon (LTM neighbors near focus_topic) ---
     anchor = focus_topic.strip()
-    if not anchor and kg_brain.concept_descs:
-        recent_nodes = list(kg_brain.concept_descs.keys())[-4:]
-        anchor = ", ".join(n.replace("_", " ") for n in recent_nodes)
+    if not anchor:
+        recent = [brain.store.label_of(int(i)) for i in brain.store.live_ids()[-4:]]
+        anchor = ", ".join(n.replace("_", " ") for n in recent if n)
 
-    if anchor and main_agent is not None and not bridge.config.is_offline:
-        try:
-            main_agent.start_episode(mode="eval")
-            snap = main_agent.step_text("identity", anchor)
-            main_agent.end_episode()
-            ranked = sorted(
-                (snap.all_evidences or {}).items(),
-                key=lambda kv: kv[1],
-                reverse=True,
-            )
-            for cid, ev in ranked[:60]:
-                pretty = cid.replace("_", " ").strip()
-                if (
-                    cid in visited_topics
-                    or pretty.lower() in visited_topics
-                    or cid in out_deg
-                    or cid in in_deg
-                    or len(pretty) < 4
-                ):
-                    continue
-                card = concept_cards.get(cid, {})
-                if card.get("is_novel"):
-                    continue
-                if "context" in (card.get("facts") or {}):
-                    continue
-                ctx_hint = _build_card_context_hint(cid, concept_cards, focus_topic)
+    if anchor and not bridge.config.is_offline:
+        for cid, ev in _near(brain, anchor, 60):
+            if _is_open(brain, cid, visited_topics):
                 return GapPick(
                     gap_source="interest_horizon",
-                    topic=pretty,
+                    topic=cid.replace("_", " ").strip(),
                     reason=(
-                        f"Monty 10k SDR LTM neighbor near '{anchor[:45]}' "
-                        f"(evidence={ev:.2f}, 0 causal edges yet)"
+                        f"LTM neighbor near '{anchor[:45]}' (evidence={ev:.2f}, 0 causal edges yet)"
                     ),
-                    context_hint=ctx_hint,
+                    context_hint=_context_hint(cid, brain, focus_topic),
                 )
-        except (ValueError, RuntimeError, KeyError, IndexError):
-            pass  # Fall back to card scan if SDR index is empty or unavailable
 
-    shallow_candidates: list[str] = []
-    for cid, card in concept_cards.items():
-        if cid in visited_topics or cid in out_deg or cid in in_deg:
-            continue
-        if card.get("is_novel"):
-            continue
-        facts = card.get("facts") or {}
-        if "context" in facts:
-            continue
-        if len(cid) >= 5 and "_" in cid:
-            shallow_candidates.append(cid)
-        if len(shallow_candidates) >= 80:
-            break
-
-    if not shallow_candidates:
-        for cid, card in concept_cards.items():
-            if (
-                cid not in visited_topics
-                and cid not in out_deg
-                and not card.get("is_novel")
-                and len(cid) >= 5
-            ):
-                shallow_candidates.append(cid)
-            if len(shallow_candidates) >= 60:
-                break
-
-    if shallow_candidates:
-        if anchor and not bridge.config.is_offline:
-            a_vec = bridge.embed([anchor])[0]
-            a_norm = float(np.linalg.norm(a_vec))
-            if a_norm > 1e-8:
-                a_vec = a_vec / a_norm
-                c_texts = [
-                    f"{c.replace('_', ' ')}: {lead_fact_from_card(concept_cards[c].get('facts'))}"[:140]
-                    for c in shallow_candidates[:40]
-                ]
-                c_vecs = bridge.embed(c_texts)
-                norms = np.linalg.norm(c_vecs, axis=1, keepdims=True)
-                norms = np.where(norms > 1e-8, norms, 1.0)
-                sims = (c_vecs / norms) @ a_vec
-                best_idx = int(np.argmax(sims))
-                best_cid = shallow_candidates[best_idx]
-                return GapPick(
-                    gap_source="interest_horizon",
-                    topic=best_cid.replace("_", " "),
-                    reason=(
-                        f"Shallow 10k LTM neighbor near '{anchor[:45]}' "
-                        f"(sim={float(sims[best_idx]):.2f}, 0 causal edges yet)"
-                    ),
-                    context_hint=_build_card_context_hint(best_cid, concept_cards, focus_topic),
-                )
-        best_cid = shallow_candidates[0]
-        return GapPick(
-            gap_source="shallow_ltm_concept",
-            topic=best_cid.replace("_", " "),
-            reason=f"Shallow LTM concept '{best_cid}' has 0 causal edges and no context coordinate yet",
-            context_hint=_build_card_context_hint(best_cid, concept_cards, focus_topic),
-        )
-
-    return None
+    isolated = (cid for cid in brain.known_concepts if _is_open(brain, cid, visited_topics))
+    shallow = next((c for c in isolated if len(c) >= 5 and "_" in c), None)
+    if shallow is None:
+        isolated = (cid for cid in brain.known_concepts if _is_open(brain, cid, visited_topics))
+        shallow = next((c for c in isolated if len(c) >= 5), None)
+    if shallow is None:
+        return None
+    return GapPick(
+        gap_source="shallow_ltm_concept",
+        topic=shallow.replace("_", " "),
+        reason=f"Shallow LTM concept '{shallow}' has 0 causal edges and no context coordinate yet",
+        context_hint=_context_hint(shallow, brain, focus_topic),
+    )
 
 
 class ContinuousCuriosityForager:
@@ -491,15 +307,11 @@ class ContinuousCuriosityForager:
         self,
         *,
         bridge: LLMBridge,
-        kg_brain: ConnectedMontyBrain,
-        main_agent: RelationalMontyAgent | SparseSDRMontyAgent | None,
-        concept_cards: dict[str, dict[str, Any]],
+        brain: CorticalBrain,
         lock: threading.Lock | None = None,
     ) -> None:
         self.bridge = bridge
-        self.kg_brain = kg_brain
-        self.main_agent = main_agent
-        self.concept_cards = concept_cards
+        self.brain = brain
         self._lock = lock
 
         self._stop_event = threading.Event()
@@ -563,27 +375,12 @@ class ContinuousCuriosityForager:
                     break
 
                 # Step 1: 0-LLM internal gap selection with sense grounding!
-                if self._lock is not None:
-                    with self._lock:
-                        pick = pick_next_internal_gap(
-                            bridge=self.bridge,
-                            kg_brain=self.kg_brain,
-                            concept_cards=self.concept_cards,
-                            visited_topics=self._visited,
-                            focus_topic=config.focus_topic,
-                            main_agent=self.main_agent,
-                            forage_mode=config.forage_mode,
-                            cycle_index=c_idx,
-                            explored_roots=self._explored_roots,
-                        )
-                else:
+                with self._lock or nullcontext():
                     pick = pick_next_internal_gap(
                         bridge=self.bridge,
-                        kg_brain=self.kg_brain,
-                        concept_cards=self.concept_cards,
+                        brain=self.brain,
                         visited_topics=self._visited,
                         focus_topic=config.focus_topic,
-                        main_agent=self.main_agent,
                         forage_mode=config.forage_mode,
                         cycle_index=c_idx,
                         explored_roots=self._explored_roots,
@@ -613,16 +410,9 @@ class ContinuousCuriosityForager:
                 )
 
                 t0 = time.perf_counter()
-                explorer = CuriosityExplorer(
-                    self.bridge,
-                    tutor_bridge=tutor_bridge,
-                    kg_brain=self.kg_brain,
-                    main_agent=self.main_agent,
-                    concept_cards=self.concept_cards,
-                    seed=42,
-                )
-                rep = explorer.explore(
+                rep = self._explore(
                     topic,
+                    tutor_bridge,
                     max_turns=turn_cap,
                     dynamic_stop=config.dynamic_stop,
                     min_turns=min(int(config.min_turns_per_cycle), turn_cap),
@@ -630,8 +420,9 @@ class ContinuousCuriosityForager:
                 )
                 dt = round(time.perf_counter() - t0, 2)
 
-                if config.autosave_kg_path:
-                    self.kg_brain.save(Path(config.autosave_kg_path))
+                if config.autosave_path:
+                    with self._lock or nullcontext():
+                        self.brain.save(Path(config.autosave_path))
 
                 self.status.llm_calls_used += rep.turns_executed
                 self.status.cycles_completed = c_idx
@@ -671,6 +462,21 @@ class ContinuousCuriosityForager:
             self.status.running = False
             self.status.current_topic = ""
         return self.status
+
+    def _explore(self, topic: str, tutor: LLMBridge, **kwargs: Any) -> ExplorationReport:
+        """Explore in place, or on a fork while other threads keep using the shared brain."""
+        if self._lock is None:
+            return CuriosityExplorer(self.bridge, tutor_bridge=tutor, brain=self.brain).explore(topic, **kwargs)
+        with self._lock:
+            fork = self.brain.clone_fork()
+        try:
+            explorer = CuriosityExplorer(self.bridge, tutor_bridge=tutor, brain=fork)
+            report = explorer.explore(topic, **kwargs)
+            with self._lock:
+                self.brain.merge_from(fork, semantic_fusion=False, concepts=explorer.touched)
+        finally:
+            fork.close()
+        return report
 
     def start_background(self, config: ForagerConfig) -> ForagerStatus:
         """Launch bounded continuous curiosity foraging in a background daemon thread."""
@@ -751,97 +557,54 @@ class SwarmForagerReport:
         return asdict(self)
 
 
-def _eval_baseline_retention(
-    agent: SparseSDRMontyAgent,
-    concept_cards: dict[str, dict[str, Any]],
-    sample_cids: list[str],
-) -> float:
-    if not sample_cids:
-        return 1.0
-    hits = 0
-    for cid in sample_cids:
-        facts = (concept_cards.get(cid) or {}).get("facts") or {}
-        text = lead_fact_from_card(facts)
-        if not text or text == "(stored in LTM)":
+def recall_accuracy(brain: CorticalBrain, probe_ids: list[str]) -> float:
+    """1-step cortical recall (0 LLM) of the stored lead facts of ``probe_ids``."""
+    hits = total = 0
+    for cid in probe_ids:
+        facts = _facts(brain, cid)
+        if not facts:
             continue
-        agent.start_episode(mode="eval")
-        snap = agent.step_text("identity", f"{cid.replace('_', ' ')}: {text}")
-        agent.end_episode()
-        if snap.top_concept == cid:
-            hits += 1
-    return round(hits / max(len(sample_cids), 1), 4)
+        total += 1
+        brain.start_episode(mode="eval")
+        snap = brain.step_text("identity", f"{cid.replace('_', ' ')}: {lead_fact(facts)}")
+        brain.end_episode()
+        hits += snap.top_concept == cid
+    return round(hits / total, 4) if total else 1.0
 
 
 def run_parallel_swarm_forager(
     *,
     embed_bridge: LLMBridge,
-    base_agent: SparseSDRMontyAgent,
-    base_kg: ConnectedMontyBrain,
-    concept_cards: dict[str, dict[str, Any]],
+    brain: CorticalBrain,
     specs: list[SwarmForagerSpec],
     max_workers: int = 6,
     baseline_sample_size: int = 20,
     run_post_merge_nrem: bool = True,
-    save_merged_kg_path: str | Path | None = None,
+    save_merged_path: str | Path | None = None,
 ) -> SwarmForagerReport:
-    """Fork a Sparse SDR brain into N autonomous foraging instances, run in parallel, and merge."""
+    """Fork a brain into N autonomous foraging instances, run them in parallel, and merge."""
     if not specs:
         raise ValueError("Provide at least one SwarmForagerSpec.")
 
     t_start = time.perf_counter()
-    concepts_before = len(base_agent.known_concepts)
-    edges_before = len(base_kg.edges)
+    concepts_before = brain.num_concepts
+    edges_before = len(brain.edges)
 
     # Sample baseline concepts evenly across LTM before foraging to verify 0 forgetting!
-    known_list = [
-        cid for cid in base_agent.known_concepts if (concept_cards.get(cid) or {}).get("facts")
-    ]
-    step = max(1, len(known_list) // max(baseline_sample_size, 1))
-    sample_cids = known_list[::step][:baseline_sample_size]
-    ret_before = _eval_baseline_retention(embed_bridge_agent := base_agent, concept_cards, sample_cids)
-    _ = embed_bridge_agent
+    labels = list(brain.known_concepts)
+    step = max(1, len(labels) // max(baseline_sample_size * 4, 1))
+    sample_cids = [c for c in labels[::step] if _facts(brain, c)][:baseline_sample_size]
+    ret_before = recall_accuracy(brain, sample_cids)
 
-    # Pre-clone N independent forks cleanly on the main thread
-    fork_bundles: list[
-        tuple[SwarmForagerSpec, SparseSDRMontyAgent, ConnectedMontyBrain, dict[str, dict[str, Any]]]
-    ] = []
-    for sp in specs:
-        f_agent = base_agent.clone_fork(bridge=embed_bridge)
-        f_kg = ConnectedMontyBrain(
-            embed_bridge,
-            num_lms=base_kg.num_lms,
-            subspace_dim=base_kg.subspace_dim,
-            seed=base_kg.seed,
-        )
-        f_kg.concept_descs = dict(base_kg.concept_descs)
-        f_kg.concept_types = dict(base_kg.concept_types)
-        f_kg.edges = {k: copy.deepcopy(v) for k, v in base_kg.edges.items()}
-        f_kg.schemas = {k: copy.deepcopy(v) for k, v in base_kg.schemas.items()}
-        f_cards = {k: {"family": v.get("family", ""), "is_novel": v.get("is_novel", False), "facts": dict(v.get("facts") or {})} for k, v in concept_cards.items()}
-        fork_bundles.append((sp, f_agent, f_kg, f_cards))
+    # Fork on the main thread; mapped base files are shared copy-on-write.
+    forks = [(sp, brain.clone_fork(bridge=embed_bridge)) for sp in specs]
 
     def _run_one(
-        bundle: tuple[
-            SwarmForagerSpec,
-            SparseSDRMontyAgent,
-            ConnectedMontyBrain,
-            dict[str, dict[str, Any]],
-        ],
-    ) -> tuple[
-        SwarmInstanceResult,
-        SparseSDRMontyAgent,
-        ConnectedMontyBrain,
-        dict[str, dict[str, Any]],
-    ]:
-        sp, f_agent, f_kg, f_cards = bundle
+        bundle: tuple[SwarmForagerSpec, CorticalBrain],
+    ) -> tuple[SwarmInstanceResult, CorticalBrain]:
+        sp, fork = bundle
         t0 = time.perf_counter()
-        forager = ContinuousCuriosityForager(
-            bridge=embed_bridge,
-            kg_brain=f_kg,
-            main_agent=f_agent,
-            concept_cards=f_cards,
-        )
-        st = forager.run_sync(
+        st = ContinuousCuriosityForager(bridge=embed_bridge, brain=fork).run_sync(
             ForagerConfig(
                 max_cycles=sp.max_cycles,
                 max_total_llm_calls=sp.max_total_llm_calls,
@@ -854,7 +617,6 @@ def run_parallel_swarm_forager(
                 tutor_models=sp.tutor_models,
             )
         )
-        dt = round(time.perf_counter() - t0, 2)
         res = SwarmInstanceResult(
             instance_id=sp.instance_id,
             focus_topic=sp.focus_topic,
@@ -865,69 +627,45 @@ def run_parallel_swarm_forager(
             gap_sources=[c.gap_source for c in st.cycles],
             edges_learned=sum(c.verified_edges_added for c in st.cycles),
             self_contradictions_caught=sum(c.self_contradictions_caught for c in st.cycles),
-            elapsed_seconds=dt,
+            elapsed_seconds=round(time.perf_counter() - t0, 2),
             cycles=[asdict(c) for c in st.cycles],
         )
-        return res, f_agent, f_kg, f_cards
+        return res, fork
 
-    completed: list[
-        tuple[
-            SwarmInstanceResult,
-            SparseSDRMontyAgent,
-            ConnectedMontyBrain,
-            dict[str, dict[str, Any]],
-        ]
-    ] = []
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(fork_bundles))) as pool:
-        futs = [pool.submit(_run_one, b) for b in fork_bundles]
-        for fut in as_completed(futs):
-            completed.append(fut.result())
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(forks))) as pool:
+        completed = list(pool.map(_run_one, forks))  # in the order of the specs
 
-    # Deterministic order matching input specs
-    order = {sp.instance_id: i for i, sp in enumerate(specs)}
-    completed.sort(key=lambda item: order.get(item[0].instance_id, 999))
-
-    # Losslessly merge ALL N forks back into base_agent + base_kg + concept_cards!
     all_consensus: list[dict[str, Any]] = []
     all_conflicts: list[dict[str, Any]] = []
-    for _res, f_agent, f_kg, f_cards in completed:
-        base_agent.merge_from(f_agent, run_nrem=False)
-        kg_stats = base_kg.merge_from(f_kg)
-        all_consensus.extend(kg_stats.get("cross_model_consensus") or [])
-        all_conflicts.extend(kg_stats.get("cross_model_conflicts") or [])
-        for cid, card in f_cards.items():
-            if cid not in concept_cards:
-                concept_cards[cid] = card
-            else:
-                dst_facts = concept_cards[cid].setdefault("facts", {})
-                for rk, rv in (card.get("facts") or {}).items():
-                    dst_facts.setdefault(rk, rv)
+    for _, fork in completed:
+        stats = brain.merge_from(fork, run_nrem=False)
+        all_consensus.extend(stats["cross_model_consensus"])
+        all_conflicts.extend(stats["cross_model_conflicts"])
+        fork.close()
 
     if run_post_merge_nrem:
-        base_agent.run_sparse_nrem()
+        brain.run_sparse_nrem()
 
     # Run Level-2 Unsupervised REM Schema Induction across the merged multi-instance graph!
-    mined_schemas = base_kg.run_rem_schema_mining()
+    mined_schemas = brain.run_rem_schema_mining()
 
-    if save_merged_kg_path is not None:
-        base_kg.save(Path(save_merged_kg_path))
+    if save_merged_path is not None:
+        brain.save(Path(save_merged_path))
 
-    ret_after = _eval_baseline_retention(base_agent, concept_cards, sample_cids)
-    wall = round(time.perf_counter() - t_start, 2)
-
+    results = [result for result, _ in completed]
     return SwarmForagerReport(
-        num_instances=len(completed),
-        total_cycles=sum(r.cycles_completed for r, _, _, _ in completed),
-        total_llm_calls=sum(r.llm_calls_used for r, _, _, _ in completed),
-        wall_seconds=wall,
+        num_instances=len(results),
+        total_cycles=sum(r.cycles_completed for r in results),
+        total_llm_calls=sum(r.llm_calls_used for r in results),
+        wall_seconds=round(time.perf_counter() - t_start, 2),
         concepts_before=concepts_before,
-        concepts_after=len(base_agent.known_concepts),
+        concepts_after=brain.num_concepts,
         edges_before=edges_before,
-        edges_after=len(base_kg.edges),
+        edges_after=len(brain.edges),
         baseline_retention_before=ret_before,
-        baseline_retention_after=ret_after,
+        baseline_retention_after=recall_accuracy(brain, sample_cids),
         cross_model_consensus=all_consensus,
         cross_model_conflicts=all_conflicts,
         schemas_mined=mined_schemas,
-        instances=[r for r, _, _, _ in completed],
+        instances=results,
     )

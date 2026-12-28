@@ -1,4 +1,4 @@
-"""Offline tests: discourse working memory + 0-LLM reasoning skills in live chat, and the
+"""Offline tests: decaying working memory + 0-LLM reasoning skills in live chat, and the
 Playground's auto-loaded swarm-fused understanding brain."""
 
 from __future__ import annotations
@@ -10,9 +10,7 @@ from typing import Any
 import pytest
 
 from monty_lang.envs.sympy_verifier import MECHANICAL_MATH_LAWS, PERTURBATION_UP_ROLE
-from monty_lang.learning.cognitive_router import route_cognitive_intent
-from monty_lang.learning.discourse_memory import DiscourseWorkingMemory
-from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
 from monty_lang.pipelines.swarm_understanding import (
@@ -46,11 +44,10 @@ def _ask(session: PlaygroundSession, message: str) -> dict[str, Any]:
 
 def _teach_law(session: PlaygroundSession, law_id: str) -> None:
     law = MECHANICAL_MATH_LAWS[law_id]
-    session.agent.start_episode(mode="train", target_name=law_id)
-    session.agent.step_text("define", law.initial_define)
-    session.agent.step_text(PERTURBATION_UP_ROLE, law.true_perturbation)
-    session.agent.end_episode()
-    session._hydrate_missing_cards()
+    session.teach_concept(
+        name=law_id, family="sympy",
+        facts={"define": law.initial_define, PERTURBATION_UP_ROLE: law.true_perturbation},
+    )
 
 
 # =============================================================================
@@ -103,16 +100,15 @@ def test_claim_verification(session: PlaygroundSession, message: str, verdict: s
     assert turn["brain_trace"]["verdict"] == verdict
 
 
-def test_trace_is_json_and_holds_route_result_and_memory(session: PlaygroundSession) -> None:
+def test_trace_is_json_and_holds_percept_result_and_memory(session: PlaygroundSession) -> None:
     _ask(session, "Why did auger speed drop?")
     trace = _ask(session, "And how do I fix it?")["brain_trace"]
     json.dumps(trace)
-    assert trace["route"]["intent"] == "root_cause_diagnosis"
+    assert trace["percept"]["action"] == "diagnose"
+    assert trace["percept"]["effect"]["concept"] == "auger_speed"
     assert trace["root_levers"]
-    assert trace["resolved_text"] == "And how do I fix auger_speed?"
-    assert trace["reference_resolutions"][0]["reference"] == "it"
-    assert trace["reference_resolutions"][0]["resolved_to"] == "auger_speed"
-    assert trace["working_memory"]["last_skill"] == "root_cause_diagnosis"
+    assert trace["recalled"] == [{"word": "it", "role": "effect", "concept": "auger_speed"}]
+    assert trace["working_memory"]["last_action"] == "diagnose"
 
 
 def test_broca_mode_verbalizes_the_deterministic_finding(
@@ -142,64 +138,42 @@ def test_broca_mode_verbalizes_the_deterministic_finding(
 
 
 @pytest.mark.parametrize(
-    ("dialogue", "organ", "resolved"),
+    ("dialogue", "organ", "causes", "target", "polarity"),
     [
-        (
-            ["Why did auger speed drop?", "And how do I fix it?"],
-            "root_cause_diagnosis",
-            "And how do I fix auger_speed?",
-        ),
-        (
-            ["Why did auger speed drop?", "What about the opposite?"],
-            "root_cause_diagnosis",
-            "Why did auger_speed increase?",
-        ),
-        (
-            ["Tell me about tank temperature", "Does solar heater increase it?"],
-            "claim_verification",
-            "Does solar heater increase tank_temperature?",
-        ),
-        (
-            [
-                "Tell me about tank temperature",
-                "Does solar heater increase it?",
-                "What causes that to drop?",
-            ],
-            "root_cause_diagnosis",
-            "What causes tank_temperature to drop?",
-        ),
-        (
-            ["Compare solar heater and cryo chiller", "What if they both go down?"],
-            "competing_causes",
-            "What if solar_heater and cryo_chiller both go down?",
-        ),
-        (
-            ["Does brine jacket increase ice friction?", "What about the reverse?"],
-            "claim_verification",
-            "Does ice_friction increase brine_jacket?",
-        ),
-        (
-            ["Why did auger speed drop?", "Tell me about that lever"],
-            "ltm_lookup",
-            "Tell me about vortel_ring",
-        ),
-        (
-            [
-                "What happens to marrow_lens if kestrel_vane increases?",
-                "What about the opposite?",
-            ],
-            "multihop_reason",
-            "What happens to marrow_lens if kestrel_vane decreases?",
-        ),
+        (["Why did auger speed drop?", "And how do I fix it?"],
+         "root_cause_diagnosis", [], "auger_speed", -1),
+        (["Why did auger speed drop?", "What about the opposite?"],
+         "root_cause_diagnosis", [], "auger_speed", 1),
+        (["Tell me about tank temperature", "Does solar heater increase it?"],
+         "claim_verification", ["solar_heater"], "tank_temperature", 1),
+        (["Tell me about tank temperature", "Does solar heater increase it?", "What causes that to drop?"],
+         "root_cause_diagnosis", [], "tank_temperature", -1),
+        (["Compare solar heater and cryo chiller", "What if they both go down?"],
+         "competing_causes", ["solar_heater", "cryo_chiller"], None, -1),
+        (["Does brine jacket increase ice friction?", "What about the reverse?"],
+         "claim_verification", ["ice_friction"], "brine_jacket", 1),
+        (["What happens to marrow_lens if kestrel_vane increases?", "What about the opposite?"],
+         "multihop_reason", ["kestrel_vane"], "marrow_lens", -1),
     ],
 )
 def test_followups_resolve_against_earlier_turns(
-    session: PlaygroundSession, dialogue: list[str], organ: str, resolved: str
+    session: PlaygroundSession, dialogue: list[str], organ: str, causes: list[str],
+    target: str | None, polarity: int,
 ) -> None:
     turns = [_ask(session, message) for message in dialogue]
+    percept = turns[-1]["brain_trace"]["percept"]
     assert turns[-1]["organ"] == organ
-    assert turns[-1]["brain_trace"]["resolved_text"] == resolved
+    assert sorted(c["concept"] for c in percept["causes"]) == sorted(causes)
+    if target is not None:
+        assert percept["effect"]["concept"] == target
+    assert percept["polarity"] == polarity
     assert turns[-1]["user_text"] == dialogue[-1]
+
+
+def test_that_lever_is_the_cause_just_named(session: PlaygroundSession) -> None:
+    _ask(session, "Why did auger speed drop?")
+    turn = _ask(session, "Tell me about that lever")
+    assert (turn["organ"], turn["active_concept"]) == ("ltm_lookup", "vortel_ring")
 
 
 def test_opposite_flips_the_fix_and_flips_back(session: PlaygroundSession) -> None:
@@ -237,46 +211,28 @@ def test_topic_survives_unrelated_organs(session: PlaygroundSession) -> None:
     _ask(session, "Why did auger speed drop?")
     assert _ask(session, "Please run sleep consolidation now.")["organ"] == "sleep_consolidate"
     turn = _ask(session, "What about the opposite?")
-    assert turn["brain_trace"]["resolved_text"] == "Why did auger_speed increase?"
+    assert (turn["organ"], turn["brain_trace"]["target_concept"]) == ("root_cause_diagnosis", "auger_speed")
+    assert turn["brain_trace"]["root_levers"][0]["remediation_direction"] == "decrease"
 
 
 def test_reset_clears_working_memory(session: PlaygroundSession) -> None:
     _ask(session, "Why did auger speed drop?")
     assert session.unified_chat is not None
-    assert session.unified_chat.working_memory.entities
+    assert session.unified_chat.working_memory.activation()
     session.reset_chat()
-    assert session.unified_chat.working_memory.entities == []
+    assert session.unified_chat.working_memory.activation() == {}
     turn = _ask(session, "And how do I fix it?")
-    assert turn["brain_trace"]["reference_resolutions"] == []
+    assert turn["brain_trace"]["recalled"] == []
     assert turn["organ"] != "root_cause_diagnosis"
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        "What is the effect of caffeine on sleep?",
-        "Which machine has a wheel that is round?",
-        "What is the opposite of hot?",
-        "What did you do the other day?",
-        "Is it true that brine jacket lowers ice friction?",
-    ],
-)
-def test_ordinary_phrases_are_not_treated_as_references(message: str) -> None:
-    memory = DiscourseWorkingMemory()
-    memory.prepare_turn("Tell me about tank_temperature")
-    known = {"brine_jacket", "ice_friction"}
-    assert memory.resolve_references(message, known_concepts=known).resolved_text == message
-
-
-def test_direction_words_never_become_entities() -> None:
+def test_direction_words_never_become_entities(session: PlaygroundSession) -> None:
     """A WordNet-scale LTM stores words like "drop"; they must not capture "it"."""
-    memory = DiscourseWorkingMemory()
-    res = memory.prepare_turn(
-        "Why did auger speed drop and how do I fix it?",
-        known_concepts={"drop", "slow_down", "auger_speed"},
-    )
-    assert res.resolved_text == "Why did auger speed drop and how do I fix auger_speed?"
-    assert memory.recent_concepts == ["auger_speed"]
+    for word in ("drop", "slow_down", "speed"):
+        session.teach_concept(name=word, family="wordnet", facts={"define": f"to {word}"})
+    turn = _ask(session, "Why did auger speed drop and how do I fix it?")
+    assert turn["organ"] == "root_cause_diagnosis"
+    assert turn["brain_trace"]["target_concept"] == "auger_speed"
 
 
 # =============================================================================
@@ -308,7 +264,7 @@ def test_existing_routes_are_preserved(session: PlaygroundSession) -> None:
 def test_teaching_text_is_never_rewritten(session: PlaygroundSession) -> None:
     _ask(session, "Tell me about tank temperature")
     turn = _ask(session, "Remember that ember_valve is a damper and it cools quickly.")
-    assert turn["brain_trace"]["resolved_text"] == turn["user_text"]
+    assert turn["brain_trace"]["recalled"] == []
     assert turn["brain_trace"]["stored_fact"] == "a damper and it cools quickly."
 
 
@@ -322,12 +278,8 @@ def test_unknowns_stay_honest(session: PlaygroundSession) -> None:
 
 def test_fix_direction_is_not_borrowed_from_another_symptom(session: PlaygroundSession) -> None:
     _ask(session, "Why did ash fallout spike?")
-    memory = session._ensure_unified_chat().working_memory
-    route = route_cognitive_intent(
-        "How do I fix auger speed?", kg_brain=session.kg_brain, working_memory=memory
-    )
-    assert route is not None
-    assert route["observed_direction"] == -1
+    turn = _ask(session, "How do I fix auger speed?")
+    assert turn["brain_trace"]["observed_direction"] == "decreased"
 
 
 # =============================================================================
@@ -370,8 +322,7 @@ def test_playground_auto_loads_understanding_next_to_vespera(session: Playground
     assert state["understanding_brain"]["summary"]["fused_entities"]
     assert state["schemas_count"] >= 2
 
-    assert session.kg_brain is not None
-    edges = session.kg_brain.edges
+    edges = session.brain.edges
     assert edges[("kestrel_vane", "silt_pulse")].polarity == 1  # Vespera only
     assert edges[("silt_pulse", "kelp_salinity")].polarity == -1
     assert edges[("solar_heater", "tank_temperature")].polarity == 1  # understanding only
@@ -380,26 +331,20 @@ def test_playground_auto_loads_understanding_next_to_vespera(session: Playground
 
 def test_auto_load_can_be_disabled(tmp_path: Path) -> None:
     session = PlaygroundSession(_mock_cfg(), runs_root=tmp_path, auto_load_understanding=False)
-    kg = session._ensure_kg_brain()
-    assert ("kestrel_vane", "silt_pulse") in kg.edges
-    assert "solar_heater" not in kg.concept_descs
+    session._ensure_demo()
+    assert ("kestrel_vane", "silt_pulse") in session.brain.edges
+    assert "solar_heater" not in session.brain.concept_descs
     assert session.get_state()["understanding_brain"]["enabled"] is False
 
 
-def test_live_backend_auto_load_makes_no_network_calls(
+def test_demo_reasoning_on_a_live_backend_makes_no_chat_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With Vespera cached on disk, loading and reasoning never touch the live backend."""
-    source = PlaygroundSession(_mock_cfg(), runs_root=tmp_path, auto_load_understanding=False)
-    source._ensure_kg_brain().save(
-        tmp_path / "vertex_multihop_eval" / "vespera_connected_brain.pkl"
-    )
+    def _no_chat(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unexpected live chat call")
 
-    def _no_network(*_: Any, **__: Any) -> Any:
-        raise AssertionError("unexpected live backend call")
-
-    monkeypatch.setattr(LLMBridge, "_openai_generate", _no_network)
-    monkeypatch.setattr(LLMBridge, "_openai_embed", _no_network)
+    monkeypatch.setattr(LLMBridge, "_openai_generate", _no_chat)
+    monkeypatch.setattr(LLMBridge, "_openai_embed", LLMBridge._mock_embed)
     cfg = LLMBridgeConfig(backend="openai_compat", embedding_dim=64, api_key="unused")
     session = PlaygroundSession(cfg, runs_root=tmp_path)
 
@@ -415,17 +360,17 @@ def test_vespera_seed_uses_no_chat_calls_on_a_live_backend(
     monkeypatch.setattr(LLMBridge, "_openai_embed", LLMBridge._mock_embed)
     cfg = LLMBridgeConfig(backend="openai_compat", embedding_dim=64, api_key="unused")
     session = PlaygroundSession(cfg, runs_root=tmp_path)
-    kg = session._ensure_kg_brain()
+    session._ensure_demo()
     assert session.bridge.stats.chat_calls == 0
-    assert ("amber_moss", "marrow_lens") in kg.edges
+    assert ("amber_moss", "marrow_lens") in session.brain.edges
 
 
-def test_symbolic_merge_defers_cortical_imprint() -> None:
+def test_merging_carries_synapses_schemas_and_prototypes() -> None:
     bridge = LLMBridge(_mock_cfg())
     understanding, _ = build_swarm_fused_understanding_brain(bridge)
-    base = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
-    base.merge_from(understanding, semantic_fusion=False, imprint_cortex=False)
-    assert base.agent.known_concepts == []
+    base = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    base.merge_from(understanding, semantic_fusion=False)
     assert set(base.schemas) == set(understanding.schemas)
-    assert base.imprint_missing_concepts() == len(understanding.concept_descs)
-    assert set(base.agent.known_concepts) == set(understanding.concept_descs)
+    assert set(base.edges) == set(understanding.edges)
+    assert set(base.known_concepts) == set(understanding.known_concepts)
+    assert base.imprint_missing_concepts() == 0

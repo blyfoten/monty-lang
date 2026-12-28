@@ -11,13 +11,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import pickle
 import re
 import threading
 import time
-from collections import Counter
-from collections.abc import MutableMapping
-from contextlib import nullcontext
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +21,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 import sympy as sp
 from sympy.parsing.sympy_parser import (
     convert_xor,
@@ -34,11 +29,6 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
 )
 
-from monty_lang.envs.concept_bank_64 import CONCEPT_BANK_64
-from monty_lang.envs.curriculum_500 import (
-    _discover_cross_domain_links,
-    _slugify,
-)
 from monty_lang.envs.multihop_world import (
     VESPERA_CONTRADICTION_RUMORS,
     VESPERA_RAW_DOCUMENTS,
@@ -48,35 +38,17 @@ from monty_lang.envs.sympy_solver_env import (
     SymPyMotorEnvironment,
     SymPyProblem,
 )
-from monty_lang.envs.sympy_verifier import (
-    MECHANICAL_MATH_LAWS,
-    PERTURBATION_DOWN_ROLE,
-    PERTURBATION_UP_ROLE,
-)
 from monty_lang.learning.cognitive_roles import (
     UNIVERSAL_ROLES,
     UNIVERSAL_SOCRATIC_QUESTIONS,
     lead_fact_from_card,
-    resolve_role_for_ltm,
 )
-from monty_lang.learning.knowledge_graph_lm import (
-    ConnectedMontyBrain,
-    verbalize_proof_with_broca,
-)
-from monty_lang.learning.relational_lm import RelationalMontyAgent
-from monty_lang.learning.scalable_brain import (
-    ScalableMontyAgent,
-    ScalableMontyBrain,
-    StoreCards,
-    open_store_for,
-)
+from monty_lang.learning.cortical_brain import CorticalBrain, canonical_role
+from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
 from monty_lang.learning.sleep import SleepConsolidator
-from monty_lang.learning.sparse_sdr_lm import (
-    SparseSDRMontyAgent,
-    SparseSDRRelationalLM,
-)
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
-from monty_lang.llm_bridge.config import LLMBridgeConfig, is_local_backend
+from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.audio_htm_monty import (
     AUDIO_BENCHMARK_CONCEPTS,
     AuditoryHTMFrontEnd,
@@ -107,19 +79,8 @@ from monty_lang.sensors.audio_cochlea import (
     wav_bytes_to_float,
 )
 from monty_lang.storage import CorticalStore, IncompatibleVectorSpaceError, StorageError
-from monty_lang.storage.cortical_store import DB_NAME as STORE_DB_NAME
 
 logger = logging.getLogger(__name__)
-
-_ROLE_QUESTIONS: dict[str, str] = {
-    "define": "What kind of object, mechanism, or concept is it fundamentally?",
-    "parts": "What key components, parts, or internal structure make it up?",
-    "cause": "What triggers, drives, or causes it to happen?",
-    "effect": "What measurable effect, outcome, or function does it produce?",
-    PERTURBATION_UP_ROLE: "What happens if you increase or scale up its key input?",
-    PERTURBATION_DOWN_ROLE: "What happens if you reduce or halve its key input?",
-    "boundary": "What physical or logical invariant strictly limits it?",
-}
 
 _SYMPY_TRANSFORMS = standard_transformations + (
     implicit_multiplication_application,
@@ -213,21 +174,14 @@ def parse_user_equation(equation_str: str, target_str: str = "") -> SymPyProblem
 
 
 def _discover_brain_files(search_root: Path) -> list[str]:
+    """Saved brain directories, newest first, with ``runs/brains/`` ahead of the rest."""
     if not search_root.exists():
         return []
-    found: list[Path] = []
-    for p in sorted(search_root.rglob("*.pkl")):
-        name = p.name.lower()
-        # Skip non-RelationalMontyAgent 3D stock checkpoints or motor-only checkpoints
-        if "motor_solver" in name or "world_model" in name:
-            continue
-        found.append(p)
-    found.extend(
-        db.parent
-        for db in search_root.rglob(STORE_DB_NAME)
-        if db.parent.suffix not in (".partial", ".tmp")  # unfinished migrations and copies
-    )
-    # Prioritize scaled brains in runs/brains/ first
+    found = [
+        p.parent for p in search_root.rglob("manifest.json")
+        # Hidden siblings are unfinished copies and scratch forks.
+        if CorticalStore.is_store(p.parent) and not p.parent.name.startswith(".")
+    ]
     found.sort(key=lambda p: (0 if "brains" in p.parts else 1, -p.stat().st_mtime))
     return [str(p) for p in found]
 
@@ -236,22 +190,8 @@ class IncompatibleBrainError(ValueError):
     """Raised when a saved brain's vectors live in a different embedding space."""
 
 
-def _check_embedding_space(meta: dict[str, Any], cfg: LLMBridgeConfig, path: Path) -> None:
-    """Refuse to mix local-encoder vectors with vectors from any other encoder."""
-    saved = str(meta.get("backend") or "unknown")
-    if not (cfg.is_local or is_local_backend(saved)):
-        return
-    saved_space = (saved, meta.get("embedding_model"))
-    if saved_space != (cfg.backend, cfg.embedding_model):
-        raise IncompatibleBrainError(
-            f"Brain '{path}' was embedded with {saved_space[0]} ({saved_space[1]}), which is not "
-            f"comparable with the active {cfg.backend} ({cfg.embedding_model}) encoder. "
-            "Rebuild it with this backend or start fresh."
-        )
-
-
 class PlaygroundSession:
-    """Thread-safe Glass-Box controller wrapping Monty's LTM, Sleep, and Motor Solver."""
+    """Thread-safe Glass-Box controller around one :class:`CorticalBrain` and the motor solver."""
 
     def __init__(
         self,
@@ -268,22 +208,14 @@ class PlaygroundSession:
         self.raw_mode: bool = True  # Honest default: 0 LLM chat calls!
         self.llm_chat_calls: int = 0
 
-        self.brain_path: str | None = None
-        self.store: CorticalStore | None = None  # set while a store-backed brain is loaded
-        self.agent: RelationalMontyAgent | SparseSDRMontyAgent = RelationalMontyAgent(
-            self.bridge,
-            num_lms=3,
-            subspace_dim=min(192, bridge_cfg.embedding_dim),
-            seed=42,
-        )
-        self.concept_cards: MutableMapping[str, dict[str, Any]] = {}
-        self.dream_links: list[dict[str, Any]] = []
+        self.brain_path: str | None = None  # ``None`` while a scratch brain is in use
+        self.brain = CorticalBrain(self.bridge, subspace_dim=192, seed=42)
+        self.demo_loaded = False
         self.motor_agent: MotorMathAgent | None = None
         self.audio_agent: DualModalityAudioTextAgent | None = None
         self.audio_concepts_meta: list[dict[str, str]] = [
             dict(c) for c in AUDIO_BENCHMARK_CONCEPTS
         ]
-        self.kg_brain: ConnectedMontyBrain | None = None
         self.auto_load_understanding = auto_load_understanding
         self.understanding_summary: SwarmFusionSummary | None = None
         self.unified_chat: UnifiedMontyChat | None = None
@@ -323,68 +255,11 @@ class PlaygroundSession:
                 "Teach Monty directly instead ('Remember that <concept> is ...')."
             )
 
-    def _rebuild_bridge_for_dim(self, embedding_dim: int) -> None:
-        if self.bridge.config.embedding_dim == embedding_dim:
-            return
-        self.bridge = LLMBridge(self.base_cfg.model_copy(update={"embedding_dim": embedding_dim}))
-
-    def _hydrate_missing_cards(self) -> None:
-        bank_by_name = {c.name: c for c in CONCEPT_BANK_64}
-        for cid in self.agent.known_concepts:
-            if cid in self.concept_cards:
-                continue
-            if cid in bank_by_name:
-                c = bank_by_name[cid]
-                self.concept_cards[cid] = {
-                    "family": c.family,
-                    "is_novel": c.family == "novel",
-                    "facts": dict(c.train),
-                }
-            elif cid in MECHANICAL_MATH_LAWS:
-                law = MECHANICAL_MATH_LAWS[cid]
-                self.concept_cards[cid] = {
-                    "family": f"sympy_{law.domain}",
-                    "is_novel": False,
-                    "equation": law.equation_str,
-                    "facts": {
-                        "define": law.initial_define,
-                        PERTURBATION_UP_ROLE: law.true_perturbation,
-                        "boundary": law.true_boundary,
-                    },
-                }
-            else:
-                if isinstance(self.agent, SparseSDRMontyAgent):
-                    roles = self.agent.lms[0].concept_roles(cid)
-                else:
-                    g = self.agent.lms[0].ltm.get(cid)
-                    roles = list(g.node_vecs.keys()) if g else []
-                self.concept_cards[cid] = {
-                    "family": "custom",
-                    "is_novel": True,
-                    "facts": {r: f"(Stored vector prototype for role '{r}')" for r in roles},
-                }
-
     def _ensure_motor_agent(self) -> MotorMathAgent:
         if self.motor_agent is not None:
             return self.motor_agent
-        # Try loading pre-saved vertex motor solver checkpoint if dim matches
-        default_motor = self.runs_root / "vertex_motor_solve" / "motor_solver_brain.pkl"
         motor = MotorMathAgent(self.bridge, num_lms=3, seed=42)
-        # Cached Vertex vectors are not comparable with a local encoder's.
-        if default_motor.exists() and not self.bridge.config.is_local:
-            try:
-                with default_motor.open("rb") as f:
-                    p = pickle.load(f)
-                ltm0 = p["ltms"][0]
-                first_g = next(iter(ltm0.values()))
-                first_v = next(iter(first_g.node_vecs.values()))
-                if first_v.shape[0] == motor.subspace_dim and len(p["ltms"]) == len(motor.agent.lms):
-                    motor.agent.load(default_motor)
-                    self.motor_agent = motor
-                    return motor
-            except (OSError, pickle.UnpicklingError, KeyError, StopIteration, ValueError) as exc:
-                logger.warning("Could not load cached motor solver checkpoint: %s", exc)
-        # Otherwise train quickly in-memory via trial-and-error SymPy walls!
+        # Train quickly in memory via trial-and-error SymPy walls!
         train_probs = build_training_problems()
         for _ in range(2):
             for prob in train_probs:
@@ -394,157 +269,49 @@ class PlaygroundSession:
         return motor
 
     def load_brain(self, path: str | Path) -> dict[str, Any]:
+        """Continue with a saved brain. It is opened in place, so everything learned is durable."""
         p = Path(path)
         if not p.exists():
-            raise FileNotFoundError(f"Brain checkpoint not found: {p}")
-        if CorticalStore.is_store(p):
-            return self._load_store(p)
-
-        with p.open("rb") as f:
-            payload = pickle.load(f)
-
-        is_sparse = payload.get("format") == "sparse_sdr_v1"
-        meta = payload.get("meta") or {}
-        _check_embedding_space(meta, self.bridge.config, p)
-
-        if is_sparse:
-            embedding_dim = int(meta.get("embedding_dim", 256))
-            subspace_dim = int(meta.get("subspace_dim", 128))
-            num_lms = int(meta.get("num_lms", len(payload.get("lms") or [])))
-            sdr_size = int(meta.get("sdr_size", 2048))
-            sdr_k = int(meta.get("sdr_k", 24))
-            candidate_k = int(meta.get("candidate_k", 256))
-            seed = int(meta.get("seed", 42))
-
-            self._rebuild_bridge_for_dim(embedding_dim)
-            agent: RelationalMontyAgent | SparseSDRMontyAgent = SparseSDRMontyAgent(
-                self.bridge,
-                num_lms=num_lms,
-                subspace_dim=subspace_dim,
-                sdr_size=sdr_size,
-                sdr_k=sdr_k,
-                candidate_k=candidate_k,
-                seed=seed,
+            raise FileNotFoundError(f"Brain not found: {p}")
+        if not CorticalStore.is_store(p):
+            raise ValueError(
+                f"'{p}' is not a brain directory. Convert old .pkl brains with 'monty-lang migrate-brain'."
             )
-            agent.load(p)
-        else:
-            ltms = payload.get("ltms")
-            if not isinstance(ltms, list) or not ltms:
-                raise ValueError(
-                    f"Unsupported checkpoint format (missing RelationalGraphLM 'ltms'): {p}"
-                )
-
-            num_lms = int(meta.get("num_lms", len(ltms)))
-            seed = int(meta.get("seed", 42))
-
-            # Infer subspace_dim & embedding_dim cleanly from stored vectors if meta absent
-            inferred_sub = 48
-            for g in ltms[0].values():
-                if getattr(g, "node_vecs", None):
-                    inferred_sub = int(next(iter(g.node_vecs.values())).shape[0])
-                    break
-            subspace_dim = int(meta.get("subspace_dim", inferred_sub))
-            inferred_emb = 256 if subspace_dim > 64 else max(64, subspace_dim)
-            embedding_dim = int(meta.get("embedding_dim", inferred_emb))
-
-            self._rebuild_bridge_for_dim(embedding_dim)
-            agent = RelationalMontyAgent(
-                self.bridge, num_lms=num_lms, subspace_dim=subspace_dim, seed=seed
-            )
-            agent.load(p)
-
-        self._close_store()
-        self.agent = agent
-        self.brain_path = str(p)
-        self.concept_cards = dict(payload.get("concept_cards") or {})
-        self._hydrate_missing_cards()
-
-        # Load bundled dream links or discover them fast via BLAS (only for dense RelationalGraphLM)
-        saved_links = payload.get("dream_links")
-        if isinstance(saved_links, list) and saved_links:
-            self.dream_links = saved_links
-        elif isinstance(self.agent, RelationalMontyAgent):
-            fam_map = {cid: m["family"] for cid, m in self.concept_cards.items()}
-            self.dream_links = [
-                asdict(d) for d in _discover_cross_domain_links(self.agent, fam_map, top_k=20)
-            ]
-        else:
-            self.dream_links = []
-
-        # Load bundled SymPy motor solver if present
-        motor_payload = payload.get("motor_solver")
-        if isinstance(motor_payload, dict) and motor_payload.get("ltms"):
-            m_lms = int(motor_payload.get("num_lms", num_lms))
-            m_seed = int(motor_payload.get("seed", seed))
-            motor = MotorMathAgent(self.bridge, num_lms=m_lms, seed=m_seed)
-            biases = motor_payload.get("role_mean_biases") or []
-            planes = motor_payload.get("sibling_planes") or []
-            for idx, (lm, ltm) in enumerate(zip(motor.agent.lms, motor_payload["ltms"], strict=True)):
-                lm.ltm = ltm
-                lm.role_mean_bias = biases[idx] if idx < len(biases) else {}
-                lm.sibling_planes = planes[idx] if idx < len(planes) else {}
-                lm.invalidate_blas_cache()
-            self.motor_agent = motor
-        else:
-            self.motor_agent = None
-        self.unified_chat = None
-
-        self.reset_episode()
-        return self.get_state()
-
-    def _load_store(self, path: Path) -> dict[str, Any]:
-        """Attach a store-backed brain. Its cards, graph, and vectors stay on disk."""
-        if self.store is None or self.store.path.resolve() != path.resolve():
+        if p.resolve() != self.brain.store.path.resolve():
             try:
-                dim = CorticalStore.read_encoder(path).embedding_dim
-                cfg = self.base_cfg.model_copy(update={"embedding_dim": dim})
-                store = open_store_for(cfg, path)
+                dim = CorticalStore.read_encoder(p).embedding_dim
+                bridge = self.bridge
+                if bridge.config.embedding_dim != dim:
+                    bridge = LLMBridge(self.base_cfg.model_copy(update={"embedding_dim": dim}))
+                brain = CorticalBrain(bridge, path=p)
             except IncompatibleVectorSpaceError as exc:
-                raise IncompatibleBrainError(f"Brain '{path}': {exc}") from exc
-            self._close_store()
-            self._rebuild_bridge_for_dim(dim)
-            self.store = store
-        self.agent = ScalableMontyAgent(self.store, self.bridge)
-        self.brain_path = str(path)
-        self.concept_cards = StoreCards(self.store)
-        self.dream_links = json.loads(self.store.db.get_meta("dream_links", "[]") or "[]")
+                raise IncompatibleBrainError(f"Brain '{p}': {exc}") from exc
+            self.brain.close()
+            self.brain, self.bridge = brain, bridge
+        self.brain_path = str(p)
+        # Demo knowledge is never written into a saved brain.
+        self.demo_loaded, self.understanding_summary = True, None
         self.motor_agent = None
-        # The store holds this brain's own graph; demo knowledge is never written into it.
-        self.kg_brain = ScalableMontyBrain(self.store, self.bridge)
-        self.understanding_summary = None
         self.unified_chat = None
         return self.reset_episode()
 
-    def _close_store(self) -> None:
-        if self.store is not None:
-            self.store.close()
-            self.store = None
-            self.kg_brain = None
-
     def close(self) -> None:
-        """Release a store-backed brain so that other processes can open it."""
-        self._close_store()
-
-    def _require_in_memory_brain(self, feature: str) -> None:
-        if self.store is not None:
-            raise TypeError(
-                f"{feature} copies the whole brain per worker and needs an in-memory .pkl brain, "
-                "not a cortical store."
-            )
+        """Release the brain so that other processes can open it."""
+        self.brain.close()
 
     def reset_episode(self) -> dict[str, Any]:
-        self.agent.start_episode(mode="eval")
+        self.brain.start_episode(mode="eval")
         self.visited_roles = []
         self.clue_history = []
         self._agent_started = True
         return self.get_state()
 
     def _snapshot_telemetry(self) -> dict[str, Any]:
-        snap = self.agent.inspect_hypotheses()
+        snap = self.brain.inspect_hypotheses()
         ranked = sorted(snap.all_evidences.items(), key=lambda kv: kv[1], reverse=True)
         top_hypotheses = []
         for cid, ev in ranked[:8]:
-            card = self.concept_cards.get(cid, {})
+            card = self.brain.memories.get(cid, {})
             top_hypotheses.append(
                 {
                     "concept_id": cid,
@@ -558,13 +325,9 @@ class PlaygroundSession:
         # Per-column breakdown for the top 4 concepts
         top4_ids = [h["concept_id"] for h in top_hypotheses[:4]]
         per_lm_votes = []
-        for lm in self.agent.lms:
+        for lm in self.brain.lms:
             ev_map = lm.evidence_map()
-            votes = (
-                lm.send_out_vote_named()
-                if isinstance(lm, SparseSDRRelationalLM)
-                else lm.send_out_vote()
-            )
+            votes = lm.send_out_vote_named()
             per_lm_votes.append(
                 {
                     "lm_id": lm.lm_id,
@@ -579,10 +342,10 @@ class PlaygroundSession:
             )
 
         # Active Socratic suggestion across all 6 Universal Cognitive Coordinates
-        next_role = self.agent.propose_next_role(
+        next_role = self.brain.propose_next_role(
             list(UNIVERSAL_ROLES), set(self.visited_roles)
         )
-        top_card = self.concept_cards.get(snap.top_concept, {}) if snap.top_concept else {}
+        top_card = self.brain.memories.get(snap.top_concept, {}) if snap.top_concept else {}
         return {
             "top_concept": snap.top_concept,
             "top_evidence": round(float(snap.top_evidence), 3),
@@ -600,36 +363,25 @@ class PlaygroundSession:
         }
 
     def get_state(self) -> dict[str, Any]:
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            total_planes = sum(
-                int(st.sib_counts.sum())
-                for lm in self.agent.lms
-                for st in lm._roles.values()
-                if st.sib_counts is not None
-            )
-        else:
-            total_planes = sum(
-                len(planes)
-                for lm in self.agent.lms
-                for role_map in lm.sibling_planes.values()
-                for planes in role_map.values()
-            )
-        if self.store is not None:
-            novel_count = self.store.db.count("novel")
-            domains = self.store.db.families()
-        else:
-            novel_count = sum(1 for m in self.concept_cards.values() if m.get("is_novel"))
-            domains = sorted({m.get("family", "unknown") for m in self.concept_cards.values()})
+        store = self.brain.store
+        total_planes = sum(
+            int(st.sib_counts.sum())
+            for lm in self.brain.lms
+            for st in lm._roles.values()
+            if st.sib_counts is not None
+        )
+        domains = store.families()
+        schemas = [s.to_summary_dict() for s in self.brain.schemas.values()]
         return {
             "brain_path": self.brain_path,
             "available_brains": _discover_brain_files(self.runs_root),
             "backend": self.bridge.config.backend,
             "embedding_model": self.bridge.config.embedding_model,
             "embedding_dim": self.bridge.config.embedding_dim,
-            "subspace_dim": self.agent.lms[0].subspace_dim,
-            "num_lms": len(self.agent.lms),
-            "concepts_count": len(self.agent.known_concepts),
-            "novel_count": novel_count,
+            "subspace_dim": self.brain.lms[0].subspace_dim,
+            "num_lms": len(self.brain.lms),
+            "concepts_count": self.brain.num_concepts,
+            "novel_count": store.count("novel"),
             "domains": domains,
             "domains_count": len(domains),
             "sibling_planes": total_planes,
@@ -640,7 +392,7 @@ class PlaygroundSession:
             "clue_history": self.clue_history,
             "visited_roles": self.visited_roles,
             "telemetry": self._snapshot_telemetry(),
-            "dream_links": self.dream_links[:16],
+            "dream_links": store.get_meta("dream_links", [])[:16],
             "understanding_brain": {
                 "enabled": self.auto_load_understanding,
                 "loaded": self.understanding_summary is not None,
@@ -648,12 +400,8 @@ class PlaygroundSession:
                     self.understanding_summary.to_dict() if self.understanding_summary else None
                 ),
             },
-            "schemas_count": len(self.kg_brain.schemas) if self.kg_brain is not None else 0,
-            "schemas": (
-                [s.to_summary_dict() for s in self.kg_brain.schemas.values()]
-                if self.kg_brain is not None
-                else []
-            ),
+            "schemas_count": len(schemas),
+            "schemas": schemas,
         }
 
     def _local_encoder_status(self) -> dict[str, Any] | None:
@@ -683,7 +431,7 @@ class PlaygroundSession:
             chosen_role = remaining[0] if remaining else "identity"
 
         t0 = time.perf_counter()
-        self.agent.step_text(chosen_role, clean)
+        self.brain.step_text(chosen_role, clean)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         if chosen_role not in self.visited_roles:
@@ -755,128 +503,27 @@ class PlaygroundSession:
         if not clean_facts:
             raise ValueError("Provide at least one fact (e.g., define) to teach Monty.")
 
-        self.agent.start_episode(mode="train", target_name=cid)
-        for role, fact_text in clean_facts.items():
-            self.agent.step_text(role, fact_text)
-        # On a store-backed brain, the vectors and the card commit together or not at all.
-        with self.store.transaction() if self.store is not None else nullcontext():
-            self.agent.end_episode()
-            self.concept_cards[cid] = {
-                "family": _slugify(family) or "custom",
-                "is_novel": bool(is_novel),
-                "facts": clean_facts,
-            }
+        brain = self.brain
+        with brain.store.transaction():
+            brain.start_episode(mode="train", target_name=cid)
+            for role, fact_text in clean_facts.items():
+                brain.step_text(role, fact_text)
+            brain.end_episode()
+            brain.store.upsert(
+                cid,
+                family=_slugify(family) or "custom",
+                is_novel=bool(is_novel),
+                facts=clean_facts,
+                replace_facts=True,
+                description=lead_fact_from_card(clean_facts),
+            )
         self.reset_episode()
         return {"concept_id": cid, "facts_learned": len(clean_facts), "state": self.get_state()}
 
     def poke_claim(self, *, concept_id: str, role: str, claim: str) -> dict[str, Any]:
-        cid = concept_id.strip()
-        if cid not in self.agent.known_concepts:
-            raise ValueError(f"Concept '{cid}' is not in Monty's Long-Term Memory.")
-        clean_claim = claim.strip()
-        if not clean_claim:
+        if not claim.strip():
             raise ValueError("Claim cannot be empty.")
-
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            if isinstance(self.agent, ScalableMontyAgent):
-                self.agent.page_in([cid])
-            lm0 = self.agent.lms[0]
-            avail_roles = lm0.concept_roles(cid)
-            slot = role.strip()
-            if self.store is not None and slot and slot != "auto":
-                slot = resolve_role_for_ltm(slot, set(avail_roles))
-            if not slot or slot == "auto":
-                if PERTURBATION_UP_ROLE in avail_roles:
-                    slot = PERTURBATION_UP_ROLE
-                elif "define" in avail_roles:
-                    slot = "define"
-                elif avail_roles:
-                    slot = avail_roles[0]
-            if slot not in avail_roles:
-                raise ValueError(
-                    f"Concept '{cid}' has no stored memory in slot '{slot}'. Available slots: {avail_roles}"
-                )
-            vec = self.bridge.embed([clean_claim])[0]
-            score = self.agent.score_claim(cid, slot, clean_claim, embedding=vec)
-            pred_err = self.agent.prediction_error(cid, slot, clean_claim, embedding=vec)
-            cid_int = lm0.name_to_id[cid]
-            has_tactile_planes = bool(lm0.tactile_planes.get(cid_int, {}).get(slot))
-            plane_margin: float | None = None
-            if has_tactile_planes:
-                signed_vals = []
-                for lm in self.agent.lms:
-                    _, bv, _ = lm._encode_one(vec, slot)
-                    c_i = lm.name_to_id[cid]
-                    for mid, normal in lm.tactile_planes.get(c_i, {}).get(slot, []):
-                        signed_vals.append(float(np.dot(bv - mid, normal)))
-                plane_margin = round(float(np.mean(signed_vals)), 4) if signed_vals else None
-        else:
-            g0 = self.agent.lms[0].ltm[cid]
-            # Resolve smart default slot for SymPy laws vs standard concepts
-            slot = role.strip()
-            if not slot or slot == "auto":
-                if PERTURBATION_UP_ROLE in g0.node_vecs:
-                    slot = PERTURBATION_UP_ROLE
-                elif "define" in g0.node_vecs:
-                    slot = "define"
-                else:
-                    slot = next(iter(g0.node_vecs.keys()))
-
-            if slot not in g0.node_vecs:
-                raise ValueError(
-                    f"Concept '{cid}' has no stored memory in slot '{slot}'. Available slots: {list(g0.node_vecs.keys())}"
-                )
-
-            vec = self.bridge.embed([clean_claim])[0]
-            score = self.agent.score_claim(cid, slot, clean_claim, embedding=vec)
-            pred_err = self.agent.prediction_error(cid, slot, clean_claim, embedding=vec)
-            has_tactile_planes = bool(g0.tactile_planes.get(slot))
-
-            # Evaluate tactile plane signed margin directly if learned (directional physics/math!)
-            plane_margin = None
-            if has_tactile_planes:
-                signed_vals = []
-                for lm in self.agent.lms:
-                    _, bv, _ = lm._encode(vec, slot)
-                    for mid, normal in lm.ltm[cid].tactile_planes.get(slot, []):
-                        signed_vals.append(float(np.dot(bv - mid, normal)))
-                plane_margin = round(float(np.mean(signed_vals)), 4) if signed_vals else None
-
-        # Compare claim against stored fact baseline & tactile plane sign
-        stored_fact = (self.concept_cards.get(cid, {}).get("facts") or {}).get(slot, "")
-        if plane_margin is not None:
-            verdict = "CONFIRMED" if plane_margin > 0.0 else "TACTILE_WALL_REJECTED"
-            explanation = (
-                f"Signed tactile plane projection = {plane_margin:+.4f} "
-                f"({'on verified side' if plane_margin > 0 else 'crossed into rejected misconception wall'})."
-            )
-        else:
-            # General concept slot: check similarity & surprise
-            if pred_err <= 0.38 and score >= 2.2:
-                verdict = "CONFIRMED"
-                explanation = f"Low prediction error ({pred_err:.3f}) and strong LTM alignment (score={score:+.2f})."
-            elif pred_err >= 0.55 or score < 1.2:
-                verdict = "TACTILE_WALL_REJECTED"
-                explanation = f"High surprise / prediction error ({pred_err:.3f}) against stored '{slot}' prototype (score={score:+.2f})."
-            else:
-                verdict = "UNCERTAIN"
-                explanation = (
-                    f"Ambiguous alignment (prediction error={pred_err:.3f}, score={score:+.2f}). "
-                    "Use 'Teach Correction Wall' below to lock in a sharp directional boundary!"
-                )
-
-        return {
-            "concept_id": cid,
-            "role": slot,
-            "claim": clean_claim,
-            "score": round(float(score), 3),
-            "prediction_error": round(float(pred_err), 4),
-            "has_tactile_planes": has_tactile_planes,
-            "tactile_plane_margin": plane_margin,
-            "verdict": verdict,
-            "explanation": explanation,
-            "stored_fact": stored_fact,
-        }
+        return self.brain.check_claim(concept_id.strip(), role, claim.strip())
 
     def teach_correction_wall(
         self,
@@ -887,18 +534,17 @@ class PlaygroundSession:
         false_claim: str,
     ) -> dict[str, Any]:
         cid = concept_id.strip()
-        if cid not in self.agent.known_concepts:
+        if cid not in self.brain.known_concepts:
             raise ValueError(f"Concept '{cid}' is not in LTM.")
-        slot = role.strip() or "define"
-        err = self.agent.refine_from_feedback(
+        slot = canonical_role(role) or "define"
+        err = self.brain.refine_from_feedback(
             cid,
             slot,
             true_claim.strip(),
             accepted=False,
             rejected_text=false_claim.strip(),
         )
-        card = self.concept_cards.setdefault(cid, {"family": "custom", "is_novel": True, "facts": {}})
-        card.setdefault("facts", {})[slot] = true_claim.strip()
+        self.brain.store.upsert(cid, facts={slot: true_claim.strip()})
         return {
             "concept_id": cid,
             "role": slot,
@@ -908,25 +554,15 @@ class PlaygroundSession:
 
     def run_nrem_sleep(self) -> dict[str, Any]:
         t0 = time.perf_counter()
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            n_centered, n_planes, _ = self.agent.run_sparse_nrem(
-                top_k_siblings=1, neighbor_pool=96, min_collision_sim=0.35
-            )
-        else:
-            consolidator = SleepConsolidator()
-            n_centered, n_planes = consolidator.run_nrem(
-                self.agent, top_k_siblings=2, min_collision_sim=0.30
-            )
-            fam_map = {cid: m["family"] for cid, m in self.concept_cards.items()}
-            self.dream_links = [
-                asdict(d) for d in _discover_cross_domain_links(self.agent, fam_map, top_k=24)
-            ]
+        n_centered, n_planes, _ = self.brain.run_sparse_nrem(
+            top_k_siblings=1, neighbor_pool=96, min_collision_sim=0.35
+        )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         self.reset_episode()
         return {
             "roles_centered": n_centered,
             "sibling_planes_built": n_planes,
-            "dream_links_found": len(self.dream_links),
+            "dream_links_found": len(self.brain.store.get_meta("dream_links", [])),
             "elapsed_ms": elapsed_ms,
             "state": self.get_state(),
         }
@@ -935,243 +571,87 @@ class PlaygroundSession:
         slug = _slugify(fork_name)
         if not slug:
             raise ValueError("Fork name cannot be empty.")
-        out_path = self.runs_root / "brains" / f"{slug}.pkl"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.store is not None:
-            # The live brain is already durable; a fork is an independent copy of it.
-            copy = self.store.snapshot_to(out_path.with_suffix(""))
-            return {"saved_path": str(copy), "state": self.get_state()}
-
-        motor_payload = None
-        if self.motor_agent is not None:
-            motor_payload = {
-                "ltms": [lm.ltm for lm in self.motor_agent.agent.lms],
-                "role_mean_biases": [lm.role_mean_bias for lm in self.motor_agent.agent.lms],
-                "sibling_planes": [lm.sibling_planes for lm in self.motor_agent.agent.lms],
-                "subspace_dim": self.motor_agent.subspace_dim,
-                "num_lms": len(self.motor_agent.agent.lms),
-                "seed": self.motor_agent.seed,
-            }
-
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            lm_blobs = []
-            for lm in self.agent.lms:
-                roles_blob = {
-                    r: {
-                        "row_to_cid": st.row_to_cid,
-                        "vectors": st.vectors,
-                        "sdr_idx": st.sdr_idx,
-                        "sib_midpoints": st.sib_midpoints,
-                        "sib_normals": st.sib_normals,
-                        "sib_counts": st.sib_counts,
-                    }
-                    for r, st in lm._roles.items()
-                }
-                lm_blobs.append(
-                    {
-                        "id_to_name": lm.id_to_name,
-                        "roles": roles_blob,
-                        "role_mean_bias": lm.role_mean_bias,
-                        "edges": lm._edges,
-                        "tactile_planes": lm.tactile_planes,
-                        "boundary_vecs": lm.boundary_vecs,
-                    }
-                )
-            payload: dict[str, Any] = {
-                "format": "sparse_sdr_v1",
-                "meta": {
-                    "embedding_dim": self.bridge.config.embedding_dim,
-                    "subspace_dim": self.agent.subspace_dim,
-                    "num_lms": len(self.agent.lms),
-                    "sdr_size": self.agent.sdr_size,
-                    "sdr_k": self.agent.sdr_k,
-                    "candidate_k": self.agent.candidate_k,
-                    "seed": self.agent.seed,
-                    "embedding_model": self.bridge.config.embedding_model,
-                    "backend": self.bridge.config.backend,
-                },
-                "lms": lm_blobs,
-                "concept_cards": self.concept_cards,
-                "dream_links": self.dream_links,
-                "motor_solver": motor_payload,
-            }
-        else:
-            payload = {
-                "ltms": [lm.ltm for lm in self.agent.lms],
-                "role_mean_biases": [lm.role_mean_bias for lm in self.agent.lms],
-                "sibling_planes": [lm.sibling_planes for lm in self.agent.lms],
-                "meta": {
-                    "embedding_dim": self.bridge.config.embedding_dim,
-                    "subspace_dim": self.agent.lms[0].subspace_dim,
-                    "num_lms": len(self.agent.lms),
-                    "seed": 42,
-                    "embedding_model": self.bridge.config.embedding_model,
-                    "backend": self.bridge.config.backend,
-                },
-                "concept_cards": self.concept_cards,
-                "dream_links": self.dream_links,
-                "motor_solver": motor_payload,
-            }
-        with out_path.open("wb") as f:
-            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
-        self.brain_path = str(out_path)
-        return {"saved_path": str(out_path), "state": self.get_state()}
+        saved = self.brain.save(self.runs_root / "brains" / slug)
+        return {"saved_path": str(saved), "state": self.get_state()}
 
     def search_concepts(
         self, *, query: str = "", family: str = "", novel_only: bool = False, limit: int = 80
     ) -> dict[str, Any]:
-        q = query.strip().lower()
         fam = family.strip().lower()
-        if self.store is not None:
-            return self._search_store(q, "" if fam == "all" else fam, novel_only, limit)
+        store = self.brain.store
+        names = store.find_labels(
+            query.strip().lower(), family="" if fam == "all" else fam, novel_only=novel_only, limit=limit
+        )
+        if query.strip() and len(names) < limit and self.bridge.config.is_offline:
+            # Then concepts whose stored meaning is close to the query, by SDR overlap.
+            hits = store.search(self.bridge.embed([query])[0], top_k=limit, mode="sdr")
+            floor = max(0.25, 0.5 * hits[0].score) if hits else 0.0
+            for hit in hits:
+                record = store.get(hit.concept_id) if hit.score >= floor else None
+                if (
+                    record is not None and hit.concept_id not in names
+                    and (fam in ("", "all") or record.family.lower() == fam)
+                    and (record.is_novel or not novel_only)
+                ):
+                    names.append(hit.concept_id)
+            names = names[:limit]
+        vectors = store.vectors_of(names)
+        self.brain.page_in(names)
         results = []
-        is_sparse = isinstance(self.agent, SparseSDRMontyAgent)
-        lm0 = self.agent.lms[0]
-        for cid in sorted(self.agent.known_concepts):
-            card = self.concept_cards.get(cid, {})
-            c_fam = str(card.get("family", "unknown"))
-            is_nov = bool(card.get("is_novel", False))
-            if novel_only and not is_nov:
+        for cid in names:
+            record = store.get(cid)
+            if record is None:
                 continue
-            if fam and fam != "all" and c_fam.lower() != fam:
-                continue
-            facts = card.get("facts") or {}
-            blob = f"{cid} {c_fam} " + " ".join(facts.values())
-            if q and q not in blob.lower():
-                continue
-            if is_sparse:
-                assert isinstance(lm0, SparseSDRRelationalLM)
-                roles = lm0.concept_roles(cid)
-                c_int = lm0.name_to_id.get(cid, -1)
-                t_cnt = sum(len(v) for v in lm0.tactile_planes.get(c_int, {}).values())
-            else:
-                g = lm0.ltm.get(cid)
-                roles = list(g.node_vecs.keys()) if g else []
-                t_cnt = sum(len(v) for v in g.tactile_planes.values()) if g else 0
             results.append(
                 {
                     "concept_id": cid,
-                    "family": c_fam,
-                    "is_novel": is_nov,
-                    "define": facts.get("define", ""),
-                    "roles": roles,
-                    "tactile_planes": t_cnt,
+                    "family": record.family or "unknown",
+                    "is_novel": record.is_novel,
+                    "define": record.facts.get("define") or record.description,
+                    "roles": list(vectors.get(cid, {})),
+                    "tactile_planes": sum(self._tactile_counts(cid)[0].values()),
                 }
             )
-            if len(results) >= limit:
-                break
         return {"total_matching": len(results), "concepts": results}
 
-    def _search_store(
-        self, query: str, family: str, novel_only: bool, limit: int
-    ) -> dict[str, Any]:
-        assert self.store is not None
-        names = self.store.db.search_text(
-            query, family=family, novel_only=novel_only, limit=limit
-        )
-        records = self.store.db.concepts(names)
-        vectors = self.store.vectors_of(names)
-        planes = Counter(
-            cid for cid, lm, _, kind, _ in self.store.db.tactile_of(names)
-            if lm == 0 and kind == "plane"
-        )
-        results = [
-            {
-                "concept_id": cid,
-                "family": records[cid].family,
-                "is_novel": records[cid].is_novel,
-                "define": records[cid].description,
-                "roles": list(vectors.get(cid, {})),
-                "tactile_planes": planes[cid],
-            }
-            for cid in names
-            if cid in records
-        ]
-        return {"total_matching": len(results), "concepts": results}
+    def _tactile_counts(self, cid: str) -> tuple[dict[str, int], dict[str, int]]:
+        """Corrections per role, as ``(separating planes, boundary walls)``, felt by column 0."""
+        lm0 = self.brain.lms[0]
+        node = lm0.name_to_id.get(cid, -1)
+        planes, walls = lm0.tactile_planes.get(node, {}), lm0.boundary_vecs.get(node, {})
+        return {r: len(v) for r, v in planes.items() if v}, {r: len(v) for r, v in walls.items() if v}
 
     def inspect_concept(self, concept_id: str) -> dict[str, Any]:
         cid = concept_id.strip()
-        if cid not in self.agent.known_concepts:
+        store = self.brain.store
+        record = store.get(cid)
+        if record is None:
             raise KeyError(f"Unknown concept '{cid}'")
-        card = self.concept_cards.get(cid, {})
+        self.brain.page_in([cid])
+        planes, walls = self._tactile_counts(cid)
+        vectors = store.vectors_of([cid]).get(cid, {})
+        hits = store.search(vectors["define"], top_k=6) if "define" in vectors else []
         neighbors = []
-
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            if isinstance(self.agent, ScalableMontyAgent):
-                self.agent.page_in([cid])
-            lm0 = self.agent.lms[0]
-            roles = lm0.concept_roles(cid)
-            c_int = lm0.name_to_id[cid]
-            t_planes = {
-                r: len(v) for r, v in lm0.tactile_planes.get(c_int, {}).items() if v
-            }
-            b_walls = {
-                r: len(v) for r, v in lm0.boundary_vecs.get(c_int, {}).items() if v
-            }
-            # Vectorized top-5 nearest neighbors in < 2 ms even at N=10,000+!
-            store = lm0._roles.get("define")
-            if self.store is not None:
-                v_raw = self.store.vectors_of([cid])[cid].get("define")
-                hits = self.store.search(v_raw, top_k=6) if v_raw is not None else []
-                neighbors = [
+        for hit in hits:
+            other = store.get(hit.concept_id)
+            if other is not None and hit.concept_id != cid:
+                neighbors.append(
                     {
-                        "concept_id": h.concept_id,
-                        "family": self.concept_cards.get(h.concept_id, {}).get("family", "unknown"),
-                        "similarity": round(h.score, 3),
+                        "concept_id": hit.concept_id,
+                        "family": other.family or "unknown",
+                        "similarity": round(hit.score, 3),
                     }
-                    for h in hits
-                    if h.concept_id != cid
-                ][:5]
-            elif store is not None and c_int in store.cid_to_row:
-                row_self = store.cid_to_row[c_int]
-                v_self = store.vectors[row_self]
-                sims = store.vectors @ v_self
-                sims[row_self] = -2.0
-                top5 = np.argsort(sims)[::-1][:5]
-                for r_idx in top5:
-                    oid = lm0.id_to_name[store.row_to_cid[int(r_idx)]]
-                    neighbors.append(
-                        {
-                            "concept_id": oid,
-                            "family": self.concept_cards.get(oid, {}).get("family", "unknown"),
-                            "similarity": round(float(sims[int(r_idx)]), 3),
-                        }
-                    )
-        else:
-            lm0 = self.agent.lms[0]
-            g = lm0.ltm[cid]
-            roles = list(g.node_vecs.keys())
-            t_planes = {r: len(v) for r, v in g.tactile_planes.items() if v}
-            b_walls = {r: len(v) for r, v in g.boundary_vecs.items() if v}
-            v_self = g.node_vecs.get("define")
-            if v_self is not None:
-                sims_l = []
-                for other_id, og in lm0.ltm.items():
-                    if other_id == cid:
-                        continue
-                    ov = og.node_vecs.get("define")
-                    if ov is not None:
-                        sims_l.append((float(np.dot(v_self, ov)), other_id))
-                sims_l.sort(reverse=True)
-                for sim, oid in sims_l[:5]:
-                    neighbors.append(
-                        {
-                            "concept_id": oid,
-                            "family": self.concept_cards.get(oid, {}).get("family", "unknown"),
-                            "similarity": round(sim, 3),
-                        }
-                    )
-
+                )
         return {
             "concept_id": cid,
-            "family": card.get("family", "unknown"),
-            "is_novel": bool(card.get("is_novel", False)),
-            "equation": card.get("equation"),
-            "facts": card.get("facts") or {},
-            "roles": roles,
-            "tactile_planes": t_planes,
-            "boundary_walls": b_walls,
-            "nearest_neighbors": neighbors,
+            "family": record.family or "unknown",
+            "is_novel": record.is_novel,
+            "equation": record.extra.get("equation"),
+            "facts": dict(record.facts) or ({"define": record.description} if record.description else {}),
+            "roles": list(vectors),
+            "tactile_planes": planes,
+            "boundary_walls": walls,
+            "nearest_neighbors": neighbors[:5],
         }
 
     def solve_equation(self, *, equation: str, target: str = "") -> dict[str, Any]:
@@ -1422,50 +902,19 @@ class PlaygroundSession:
     # -----------------------------------------------------------------------
     # Tab 6: Autonomous Raw-Text Reader & Multi-Hop Reasoning (Connected LTM)
     # -----------------------------------------------------------------------
-    def _ensure_kg_brain(self) -> ConnectedMontyBrain:
-        if self.kg_brain is None:
-            kg = self._load_vespera_brain()
+    def _ensure_demo(self) -> CorticalBrain:
+        """Teach a scratch brain the demo worlds the first time something needs a causal graph."""
+        if not self.demo_loaded:
+            self.demo_loaded = True
+            self._read_vespera()
             if self.auto_load_understanding:
-                self._merge_understanding_brain(kg)
-            self.kg_brain = kg
-        return self.kg_brain
+                self._merge_understanding_brain()
+            self.brain.run_nrem_sleep()
+            self.reset_episode()
+        return self.brain
 
-    def _merge_understanding_brain(self, kg: ConnectedMontyBrain) -> None:
-        """Merge the swarm-fused understanding brain into ``kg`` without any network calls."""
-        # Offline backends must share the session bridge: queries are embedded by it, so stored
-        # vectors from any other encoder would be incomparable.
-        is_offline = self.bridge.config.is_offline
-        offline = (
-            self.bridge
-            if is_offline
-            else LLMBridge(
-                LLMBridgeConfig(backend="mock", embedding_dim=self.bridge.config.embedding_dim)
-            )
-        )
-        understanding, summary = build_swarm_fused_understanding_brain(offline)
-        # Entity names are already canonical, so exact IDs suffice. On a live backend the merge is
-        # symbolic; the cortical columns are imprinted at the next explicit sleep.
-        kg.merge_from(understanding, semantic_fusion=False, imprint_cortex=is_offline)
-        if is_offline:
-            kg.run_nrem_sleep()
-        self.understanding_summary = summary
-
-    def _load_vespera_brain(self) -> ConnectedMontyBrain:
-        kg = ConnectedMontyBrain(
-            self.bridge,
-            num_lms=3,
-            subspace_dim=min(192, self.bridge.config.embedding_dim),
-            seed=42,
-        )
-        # Load pre-built Vespera connected brain if already saved on disk
-        default_kg = self.runs_root / "vertex_multihop_eval" / "vespera_connected_brain.pkl"
-        if default_kg.exists() and not self.bridge.config.is_local:
-            try:
-                kg.load(default_kg)
-                return kg
-            except (OSError, pickle.UnpicklingError, KeyError, ValueError) as exc:
-                logger.warning("Could not load cached connected brain: %s", exc)
-        # Otherwise seed cleanly with Vespera's 13 raw docs (gold causal triples, 0 LLM chat calls)
+    def _read_vespera(self) -> None:
+        """Vespera's 13 raw documents, with their gold causal triples (0 LLM chat calls)."""
         for doc in VESPERA_RAW_DOCUMENTS:
             hint = [
                 {
@@ -1478,13 +927,27 @@ class PlaygroundSession:
                     "evidence": doc.text,
                 }
             ]
-            kg.read_paragraph(doc.text, doc_id=doc.doc_id, hint_triples=hint, trust_hints=True)
-        kg.run_nrem_sleep()
-        return kg
+            self.brain.read_paragraph(doc.text, doc_id=doc.doc_id, hint_triples=hint, trust_hints=True)
+
+    def _merge_understanding_brain(self) -> None:
+        """Merge the swarm-fused understanding brain without any network calls."""
+        # Offline backends must share the session bridge: queries are embedded by it, so stored
+        # vectors from any other encoder would be incomparable.
+        is_offline = self.bridge.config.is_offline
+        dim = self.bridge.config.embedding_dim
+        offline = self.bridge if is_offline else LLMBridge(LLMBridgeConfig(backend="mock", embedding_dim=dim))
+        understanding, self.understanding_summary = build_swarm_fused_understanding_brain(offline)
+        # Entity names are already canonical, so exact IDs suffice. Only symbols, synapses, and
+        # schemas are merged; the prototypes are imprinted here, or on a live backend at the next
+        # explicit sleep.
+        self.brain.merge_from(understanding, semantic_fusion=False, imprint_cortex=False)
+        understanding.close()
+        if is_offline:
+            self.brain.imprint_missing_concepts()
 
     def get_kg_state(self) -> dict[str, Any]:
-        kg = self._ensure_kg_brain()
-        summary = kg.graph_summary()
+        brain = self._ensure_demo()
+        summary = brain.graph_summary()
         summary["sample_rumor"] = VESPERA_CONTRADICTION_RUMORS[0].text
         return summary
 
@@ -1492,11 +955,11 @@ class PlaygroundSession:
         clean = text.strip()
         if not clean:
             raise ValueError("Paragraph text cannot be empty.")
-        kg = self._ensure_kg_brain()
-        out = kg.read_paragraph(clean, doc_id=doc_id.strip() or "user_doc")
+        brain = self._ensure_demo()
+        out = brain.read_paragraph(clean, doc_id=doc_id.strip() or "user_doc")
         return {
             "outcome": asdict(out),
-            "graph": kg.graph_summary(),
+            "graph": brain.graph_summary(),
         }
 
     def kg_reason(
@@ -1506,13 +969,13 @@ class PlaygroundSession:
         target_clue: str = "",
         use_broca: bool = False,
     ) -> dict[str, Any]:
-        kg = self._ensure_kg_brain()
+        brain = self._ensure_demo()
         if not target_clue.strip():
             # Open-ended forward spreading activation from start_clue!
-            spread = kg.predict_downstream(start_clue.strip(), max_hops=5)
+            spread = brain.predict_downstream(start_clue.strip(), max_hops=5)
             return {"mode": "spreading_activation", "llm_chat_calls": 0, **spread}
 
-        proof = kg.reason_multihop(
+        proof = brain.reason_multihop(
             start_clue=start_clue.strip(),
             target_clue=target_clue.strip(),
         )
@@ -1536,28 +999,18 @@ class PlaygroundSession:
     # -----------------------------------------------------------------------
     def _explore_for_chat(self, *, topic: str, max_turns: int = 10) -> dict[str, Any]:
         """Run CuriosityExplorer directly into the live brain without resetting chat history."""
-        kg = self._ensure_kg_brain()
-        explorer = CuriosityExplorer(
-            self.bridge,
-            kg_brain=kg,
-            main_agent=self.agent,
-            concept_cards=self.concept_cards,
-            seed=42,
-        )
+        brain = self._ensure_demo()
+        explorer = CuriosityExplorer(self.bridge, brain=brain, seed=42)
         rep = explorer.explore(topic, max_turns=max_turns)
         return rep.to_dict()
 
     def _ensure_unified_chat(self) -> UnifiedMontyChat:
         if self.unified_chat is not None:
             return self.unified_chat
-        kg = self._ensure_kg_brain()
+        brain = self._ensure_demo()
         self.unified_chat = UnifiedMontyChat(
-            bridge=self.bridge,
-            agent=self.agent,
-            concept_cards=self.concept_cards,
-            kg_brain=kg,
+            brain,
             solve_fn=self.solve_equation,
-            poke_fn=self.poke_claim,
             sleep_fn=self.run_nrem_sleep,
             explore_fn=self._explore_for_chat,
         )
@@ -1599,17 +1052,9 @@ class PlaygroundSession:
         max_turns: int = 8,
     ) -> dict[str, Any]:
         self._require_teacher_llm()
-        kg = self._ensure_kg_brain()
-        explorer = CuriosityExplorer(
-            self.bridge,
-            kg_brain=kg,
-            main_agent=self.agent,
-            concept_cards=self.concept_cards,
-            seed=42,
-        )
+        brain = self._ensure_demo()
+        explorer = CuriosityExplorer(self.bridge, brain=brain, seed=42)
         rep = explorer.explore(topic, max_turns=max_turns)
-        # Keep unified chat bound to updated concepts/edges
-        self.unified_chat = None
         return {
             "report": rep.to_dict(),
             "state": self.get_state(),
@@ -1623,12 +1068,7 @@ class PlaygroundSession:
         dynamic_stop: bool = True,
     ) -> dict[str, Any]:
         """Fork the live Sparse SDR brain against multiple LLMs in parallel and merge losslessly."""
-        self._require_in_memory_brain("Hive-Mind merge")
-        if not isinstance(self.agent, SparseSDRMontyAgent):
-            raise TypeError(
-                "Hive-Mind Sparse Merge requires a Sparse SDR brain (load monty_10k_real_brain.pkl)."
-            )
-        kg = self._ensure_kg_brain()
+        brain = self._ensure_demo()
         assignments = [
             ForkAssignment(
                 fork_id=str(item.get("fork_id") or f"fork_{i + 1}"),
@@ -1647,14 +1087,11 @@ class PlaygroundSession:
             raise ValueError("Provide at least one fork with a non-empty topic.")
         rep = run_sparse_hive_mind_merge(
             embed_bridge=self.bridge,
-            base_agent=self.agent,
-            base_kg=kg,
-            concept_cards=self.concept_cards,
+            brain=brain,
             assignments=assignments,
             max_workers=min(4, len(assignments)),
             run_post_merge_nrem=True,
         )
-        self.unified_chat = None
         return {
             "report": rep.to_dict(),
             "state": self.get_state(),
@@ -1672,14 +1109,11 @@ class PlaygroundSession:
         tutor_models: list[str] | None = None,
     ) -> dict[str, Any]:
         self._require_teacher_llm()
-        self._require_in_memory_brain("The curiosity forager")
-        kg = self._ensure_kg_brain()
+        brain = self._ensure_demo()
         if self.forager is None or not self.forager.status.running:
             self.forager = ContinuousCuriosityForager(
                 bridge=self.bridge,
-                kg_brain=kg,
-                main_agent=self.agent,
-                concept_cards=self.concept_cards,
+                brain=brain,
                 lock=self._lock,
             )
         mode_clean = forage_mode if forage_mode in ("balanced", "frontier", "analogy") else "balanced"
@@ -1691,7 +1125,10 @@ class PlaygroundSession:
             forage_mode=mode_clean,  # type: ignore[arg-type]
             focus_topic=focus_topic.strip(),
             tutor_models=tutor_models or [self.bridge.config.chat_model],
-            autosave_kg_path=str(self.runs_root / "brains" / "monty_forager_kg_autosave.pkl"),
+            # A saved brain is durable already; only a scratch brain needs copies.
+            autosave_path=(
+                str(self.runs_root / "brains" / "forager_autosave") if self.brain_path is None else None
+            ),
         )
         st = self.forager.start_background(cfg)
         return {"forager": st.to_dict(), "state": self.get_state()}
@@ -1722,33 +1159,9 @@ class PlaygroundSession:
 
     def get_cortical_xray(self) -> dict[str, Any]:
         """Return live per-column 2048-bit SDR spikes, pruning ratio, and 5-term evidence anatomy."""
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            return {
-                "is_sparse_sdr": True,
-                "xray": self.agent.get_cortical_xray(),
-                "telemetry": self._snapshot_telemetry(),
-            }
         return {
-            "is_sparse_sdr": False,
-            "xray": {
-                "ablations": {
-                    "lateral_voting": True,
-                    "displacement_edges": True,
-                    "nrem_planes": True,
-                    "active_lm_mask": [True] * len(self.agent.lms),
-                },
-                "columns": [
-                    {
-                        "lm_id": lm.lm_id,
-                        "active": True,
-                        "total_concepts": len(lm.ltm),
-                        "candidates_checked": len(lm.ltm),
-                        "pruned_pct": 0.0,
-                        "anatomy": [],
-                    }
-                    for lm in self.agent.lms
-                ],
-            },
+            "is_sparse_sdr": True,
+            "xray": self.brain.get_cortical_xray(),
             "telemetry": self._snapshot_telemetry(),
         }
 
@@ -1760,13 +1173,12 @@ class PlaygroundSession:
         nrem_planes: bool | None = None,
         active_lm_mask: list[bool] | None = None,
     ) -> dict[str, Any]:
-        if isinstance(self.agent, SparseSDRMontyAgent):
-            self.agent.set_tbp_ablations(
-                lateral_voting=lateral_voting,
-                displacement_edges=displacement_edges,
-                nrem_planes=nrem_planes,
-                active_lm_mask=active_lm_mask,
-            )
+        self.brain.set_tbp_ablations(
+            lateral_voting=lateral_voting,
+            displacement_edges=displacement_edges,
+            nrem_planes=nrem_planes,
+            active_lm_mask=active_lm_mask,
+        )
         return self.get_cortical_xray()
 
     def run_understanding_proof_live(self) -> dict[str, Any]:

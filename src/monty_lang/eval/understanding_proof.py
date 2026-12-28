@@ -32,8 +32,8 @@ from typing import Any
 
 import numpy as np
 
-from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.cortical_views import CausalEdge
 from monty_lang.llm_bridge.client import LLMBridge
 
 
@@ -139,7 +139,7 @@ class UnderstandingProofReport:
         return asdict(self)
 
 
-def _seed_understanding_kg(kg: ConnectedMontyBrain) -> list[str]:
+def _seed_understanding_kg(kg: CorticalBrain) -> list[str]:
     """Populate a clean, rich, multi-domain causal KG (0 LLM calls) and return training fact strings."""
     nodes: dict[str, tuple[str, str]] = {
         # System 1: Glacier Thermal Drill (4-node signed chain: +1, -1, -1)
@@ -185,9 +185,9 @@ def _seed_understanding_kg(kg: ConnectedMontyBrain) -> list[str]:
     for cid, (desc, ctype) in nodes.items():
         kg.concept_descs[cid] = desc
         kg.register_concept_type(cid, ctype)
-        kg.agent.start_episode(mode="train", target_name=cid)
-        kg.agent.step_text("identity", f"{cid.replace('_', ' ')}: {desc}")
-        kg.agent.end_episode()
+        kg.start_episode(mode="train", target_name=cid)
+        kg.step_text("identity", f"{cid.replace('_', ' ')}: {desc}")
+        kg.end_episode()
 
     raw_edges = [
         # System 1 (Glacier Drill)
@@ -232,6 +232,7 @@ def _seed_understanding_kg(kg: ConnectedMontyBrain) -> list[str]:
             if ep not in existing.episodes:
                 existing.episodes.append(ep)
             existing.support_count += 1
+            kg.edges[(src, tgt)] = existing
         else:
             kg.edges[(src, tgt)] = CausalEdge(
                 source=src,
@@ -253,7 +254,7 @@ def run_understanding_proof(bridge: LLMBridge) -> UnderstandingProofReport:
     before = replace(bridge.stats)
 
     # Build fresh Full Monty KG + Flat Vector Baseline on the exact same training data!
-    kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=min(96, bridge.config.embedding_dim), seed=42)
+    kg = CorticalBrain(bridge, num_lms=2, subspace_dim=min(96, bridge.config.embedding_dim), seed=42)
     fact_strings = _seed_understanding_kg(kg)
     mined_schemas = kg.run_rem_schema_mining()
 
@@ -575,7 +576,7 @@ def run_understanding_proof(bridge: LLMBridge) -> UnderstandingProofReport:
         },
     }
 
-    sdr_agent = SparseSDRMontyAgent(
+    sdr_agent = CorticalBrain(
         bridge,
         num_lms=3,
         subspace_dim=min(96, bridge.config.embedding_dim),

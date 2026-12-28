@@ -16,7 +16,6 @@ import os
 import platform
 import random
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
@@ -88,6 +87,7 @@ def _evict_from_page_cache(root: Path) -> None:
 
 
 def _bridge() -> Any:
+    """The offline encoder, using the fitted Word-SDR model if one is installed."""
     from monty_lang.llm_bridge.client import LLMBridge
     from monty_lang.llm_bridge.config import LLMBridgeConfig
 
@@ -135,12 +135,14 @@ def _phase_build(store_dir: Path, vectors_file: Path, concepts: int, workers: in
     """The real bulk-ingest pipeline, also keeping the float32 embeddings as ground truth."""
     from monty_lang.pipelines.bulk_ingest import ingest_items, synthetic_items
 
+    names: list[tuple[str, str]] = []
     with vectors_file.open("wb") as raw:
 
         class RecordingStore(CorticalStore):
             def stage_batch(
                 self, records: Sequence[ConceptRecord], vectors: npt.ArrayLike, **kwargs: Any
             ) -> None:
+                names.extend((r.name, r.concept_id) for r in records)
                 raw.write(np.asarray(vectors, dtype=np.float32).tobytes())
                 super().stage_batch(records, vectors, **kwargs)
 
@@ -148,6 +150,9 @@ def _phase_build(store_dir: Path, vectors_file: Path, concepts: int, workers: in
         encoder = EncoderMetadata.from_bridge_config(bridge.config)
         with RecordingStore.create(store_dir, encoder) as store:
             report = ingest_items(store, bridge, synthetic_items(concepts), workers=workers)
+            _, fork_s = _timed(lambda: store.fork(store_dir.with_name("fork")))
+            shutil.rmtree(store_dir.with_name("fork"))
+    vectors_file.with_suffix(".names.json").write_text(json.dumps(names))
     seconds = report.embed_and_store_seconds + report.compact_seconds
     return {
         "workers": workers,
@@ -157,20 +162,26 @@ def _phase_build(store_dir: Path, vectors_file: Path, concepts: int, workers: in
         "edges": report.edges_added,
         "cloud_calls": report.remote_calls,
         "main_process_peak_rss_mb": _memory_mb().get("peak_rss_mb"),
-        "disk_mb": report.store["disk_mb"],
-        "vectors_and_index_mb": report.store["segment_mb"],
+        "copy_on_write_fork_s": round(fork_s, 4),
+        **_sizes(report.store),
     }
 
 
+def _sizes(stats: dict[str, Any]) -> dict[str, float]:
+    parts = {k: stats[k] for k in ("disk_mb", "symbol_table_mb", "synapses_mb", "traces_mb")}
+    parts["vectors_and_index_mb"] = round(2 * parts["disk_mb"] - sum(parts.values()), 2)
+    return parts
+
+
 def _phase_requantize(source: Path, target: Path, vectors_file: Path) -> dict[str, Any]:
-    """The same cards and embeddings as ``source``, stored as float16."""
+    """The same labels and embeddings as ``source``, stored as float16."""
     vectors = np.fromfile(vectors_file, dtype=np.float32).reshape(-1, _DIM)
     with CorticalStore.open(source, read_only=True) as src:
         encoder = EncoderMetadata(**{**src.encoder.to_dict(), "quantization": "float16"})
         with CorticalStore.create(target, encoder) as dst:
             batch: list[ConceptRecord] = []
             done = 0
-            for record in src.db.iter_concepts():
+            for record in src.iter_concepts():
                 batch.append(record)
                 if len(batch) == 5000 or done + len(batch) == len(vectors):
                     dst.stage_batch(batch, vectors[done : done + len(batch)])
@@ -178,7 +189,7 @@ def _phase_requantize(source: Path, target: Path, vectors_file: Path) -> dict[st
                     batch = []
             dst.compact()
             stats = dst.stats()
-    return {"disk_mb": stats["disk_mb"], "vectors_and_index_mb": stats["segment_mb"]}
+    return _sizes(stats)
 
 
 def _phase_cold_store(store_dir: Path) -> dict[str, Any]:
@@ -199,7 +210,7 @@ def _phase_cold_store(store_dir: Path) -> dict[str, Any]:
 
 
 def _phase_cold_brain(store_dir: Path) -> dict[str, Any]:
-    """Open a full chat-ready brain: columns, knowledge graph, and concept cards."""
+    """Open a full chat-ready brain: columns, synapses, and working memory."""
     t0 = time.perf_counter()
     from monty_lang.web.server import PlaygroundSession
 
@@ -210,7 +221,7 @@ def _phase_cold_brain(store_dir: Path) -> dict[str, Any]:
         lambda: PlaygroundSession(config, initial_brain=store_dir, runs_root=store_dir.parent)
     )
     after = _memory_mb()
-    name = next(iter(session.agent.known_concepts)).replace("_", " ")
+    name = next(iter(session.brain.known_concepts)).replace("_", " ")
     turns = [_timed(lambda q=q: session.chat_turn(q))[1] for q in (  # type: ignore[misc]
         f"What is {name}?", f"What happens if {name} increases?",
     )]
@@ -263,8 +274,9 @@ def _phase_query(store_dir: Path, vectors_file: Path, queries_file: Path) -> dic
                 hits[mode, kind] = results
                 out[f"{mode}_{kind}"] = _latency(seconds)
         memory = _memory_mb()
-        order = list(store.db.iter_cids())
-        name_to_cid = {r.name: r.concept_id for r in store.db.iter_concepts()}
+
+    pairs = json.loads(vectors_file.with_suffix(".names.json").read_text())
+    order, name_to_cid = [cid for _, cid in pairs], dict(pairs)
 
     # The ground truth needs every float32 vector in RAM, so it comes after the memory reading.
     truth = np.fromfile(vectors_file, dtype=np.float32).reshape(-1, _DIM)
@@ -327,33 +339,28 @@ def _phase_write(store_dir: Path, queries_file: Path) -> dict[str, Any]:
     }
 
 
-def _phase_legacy_build(store_dir: Path, vectors_file: Path, target: Path) -> dict[str, Any]:
-    """The same vectors in the previous in-memory brain, saved as a pickle (no concept cards)."""
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+def _phase_synapses(store_dir: Path) -> dict[str, Any]:
+    """Signed forward (``W``) and backward (``W.T``) waves from random concepts that have edges."""
+    from monty_lang.learning.cortical_brain import CorticalBrain
 
     with CorticalStore.open(store_dir, read_only=True) as store:
-        names = list(store.db.iter_cids())
-    vectors = np.fromfile(vectors_file, dtype=np.float32).reshape(-1, _DIM)
-    agent = SparseSDRMontyAgent(_bridge(), num_lms=3, subspace_dim=128, seed=42)
-    agent.ingest_batch(names, {"define": vectors})
-    agent.ensure_indexes_built()
-    _, save_s = _timed(lambda: agent.save(target))
-    return {"save_s": round(save_s, 3), "disk_mb": round(target.stat().st_size / 1e6, 1)}
-
-
-def _phase_legacy_load(path: Path) -> dict[str, Any]:
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
-
-    agent = SparseSDRMontyAgent(_bridge(), num_lms=3, subspace_dim=128, seed=42)
-    before = _memory_mb()
-    _, load_s = _timed(lambda: agent.load(path))
-    after = _memory_mb()
-    return {
-        "load_s": round(load_s, 3),
-        "rss_before_load_mb": before.get("rss_mb"),
-        "rss_after_load_mb": after.get("rss_mb"),
-        "peak_rss_mb": after.get("peak_rss_mb"),
-    }
+        brain = CorticalBrain(store=store)
+        rng, out = np.random.default_rng(3), {}
+        count = store.live_ids().size
+        for name, backward in (("forward", False), ("backward", True)):
+            chosen: list[str] = []
+            while len(chosen) < _QUERIES:
+                label = store.label_of(int(rng.integers(count)))
+                if label and (store.edges_to(label) if backward else store.edges_from(label)):
+                    chosen.append(label)
+            waves = [
+                _timed(lambda c=c, b=backward: brain.wave(c, max_hops=5, backward=b))  # type: ignore[misc]
+                for c in chosen
+            ]
+            out[f"{name}_5_hops"] = _latency([s for _, s in waves])
+            out[f"{name}_mean_reached"] = round(float(np.mean([len(w) - 1 for w, _ in waves])), 2)
+        out["synapses"] = store.count("synapses")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +392,6 @@ def run_scale_store_benchmark(
     work_dir: str | Path,
     *,
     workers: int = 4,
-    legacy_baseline: bool = True,
     log: Callable[[str], None] = lambda message: None,
 ) -> dict[str, Any]:
     """Build a store of generated concepts under ``work_dir``, measure it, and delete it."""
@@ -398,12 +404,11 @@ def run_scale_store_benchmark(
     result: dict[str, Any] = {
         "concepts": concepts,
         "embedding_dim": _DIM,
-        "encoder": "local Word-SDR (0 cloud calls)",
+        "encoder": _bridge().config.embedding_model + " (0 cloud calls)",
         "corpus": "built-in synthetic generator",
         "environment": {
             "python": platform.python_version(),
             "numpy": np.__version__,
-            "sqlite": sqlite3.sqlite_version,
             "platform": platform.platform(),
             "cpus": os.cpu_count(),
         },
@@ -433,15 +438,10 @@ def run_scale_store_benchmark(
         log("Measuring queries and recall")
         for label, path in (("int8", store), ("float16", half)):
             result[f"query_{label}"] = _run_phase("query", path, vectors, queries)
+        log("Measuring synaptic waves")
+        result["synapse_waves"] = _run_phase("synapses", store)
         log("Measuring durable online writes")
         result["online_write"] = _run_phase("write", store, queries)
-        if legacy_baseline:
-            log("Measuring the previous pickle checkpoint for comparison")
-            result["legacy_pickle_brain"] = {
-                **_run_phase("legacy_build", store, vectors, root / "legacy.pkl"),
-                **_run_phase("legacy_load", root / "legacy.pkl"),
-                "note": "vectors only, without concept cards or causal edges",
-            }
     finally:
         shutil.rmtree(root, ignore_errors=True)
     return result
@@ -455,8 +455,7 @@ _PHASES: dict[str, Callable[..., dict[str, Any]]] = {
     "prepare": lambda q, n: _phase_prepare(Path(q), int(n)),
     "query": lambda s, v, q: _phase_query(Path(s), Path(v), Path(q)),
     "write": lambda s, q: _phase_write(Path(s), Path(q)),
-    "legacy_build": lambda s, v, t: _phase_legacy_build(Path(s), Path(v), Path(t)),
-    "legacy_load": lambda p: _phase_legacy_load(Path(p)),
+    "synapses": lambda s: _phase_synapses(Path(s)),
 }
 
 

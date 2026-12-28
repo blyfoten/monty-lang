@@ -4,10 +4,12 @@ Experimental research framework exploring how Numenta / Thousand Brains Project 
 
 ## Key Capabilities & Architecture
 
-- **Sparse SDR Cortical Columns (`SparseSDRMontyAgent`)** — 2,048-bit k-WTA Sparse Distributed Representations with CSR inverted indexing, scaling smoothly to **10,000+ real-world concepts** (Open English WordNet 2024 + STEM + SymPy curriculum) and stress-tested up to **50,000 concepts** on CPU (`src/monty_lang/learning/sparse_sdr_lm.py`).
+- **One native cortical brain (`CorticalBrain`)** — Prototypes, a 65,536-bit SDR index, signed synapses, labels, and Level-2 schema columns in one memory-mapped directory, with no database. The Playground, chat, forager, hive mind, and Understanding Proof all run on it (`src/monty_lang/learning/cortical_brain.py`, `src/monty_lang/storage/`, [design](docs/unified-native-cortical-brain.md)).
+- **Sparse SDR Cortical Columns** — Voting 2,048-bit k-WTA columns that hold the brain's working set (`src/monty_lang/learning/sparse_sdr_lm.py`).
+- **Learned intent and working memory** — Small SDR columns trained on example sentences read what is asked; a decaying activation vector tracks what "it" refers to (`src/monty_lang/learning/cortical_intent.py`).
 - **6 Universal Cognitive Coordinates** — Domain-agnostic reference frame (`identity`, `structure`, `antecedent`, `consequence`, `context`, `contrast`) with transparent legacy compatibility (`src/monty_lang/learning/cognitive_roles.py`).
-- **Signed Multi-Hop Causal Brain & Level-2 REM Schema Induction** — Verifies causal polarity (`+1/-1`), quarantines contradictions, runs 0-LLM multi-hop spreading activation, and lifts recurring cross-episode causal motifs into reusable **Level-2 Schemas** via unsupervised REM clustering (`src/monty_lang/learning/knowledge_graph_lm.py`, `src/monty_lang/learning/schema_induction.py`).
-- **Autonomous Curiosity Explorer & Budgeted Continuous Forager** — Self-directed gap hunting (0 LLM to pick gaps from Monty's own 10k SDR LTM & dangling causal endpoints), sense-grounded prompting, counterfactual self-contradiction checks, dynamic convergence stopping, and analogy-sibling foraging (`src/monty_lang/pipelines/curiosity_explorer.py`, `src/monty_lang/pipelines/curiosity_forager.py`).
+- **Signed Multi-Hop Causal Brain & Level-2 REM Schema Induction** — Verifies causal polarity (`+1/-1`), quarantines contradictions, predicts with `W @ s` and diagnoses with `W.T @ s` (0 LLM calls), and lifts recurring cross-episode causal motifs into reusable **Level-2 Schemas** via unsupervised REM clustering (`src/monty_lang/learning/synaptic_reasoning.py`, `src/monty_lang/learning/schema_columns.py`).
+- **Autonomous Curiosity Explorer & Budgeted Continuous Forager** — Self-directed gap hunting (0 LLM to pick gaps from Monty's own LTM & dangling causal endpoints), sense-grounded prompting, counterfactual self-contradiction checks, dynamic convergence stopping, and analogy-sibling foraging (`src/monty_lang/pipelines/curiosity_explorer.py`, `src/monty_lang/pipelines/curiosity_forager.py`).
 - **Lossless Multi-LLM Hive-Mind Fork & Swarm Merge** — Forks a Sparse SDR brain across multiple parallel instances and rotating LLMs, then merges all forks losslessly back into one unified brain with `100%` baseline retention and cross-LLM consensus/conflict tracking (`src/monty_lang/pipelines/hive_mind_merge.py`, `src/monty_lang/pipelines/curiosity_forager.py`).
 - **Offline Sleep Consolidation (NREM + REM)** — Synaptic downscaling, minicolumn-bucket contrastive sibling sorting, and action-conditioned counterfactual dreaming (`src/monty_lang/learning/sleep.py`).
 - **Symbolic & Mechanical Motor Solver ("Thinking by Acting")** — Goal-directed algebra & physics solving in exact SymPy with 0 LLM chat calls at test time (`src/monty_lang/pipelines/motor_math_agent.py`).
@@ -24,7 +26,7 @@ uv sync --extra dev --python 3.15
 cp .env.example .env
 # Edit .env and set GOOGLE_CLOUD_PROJECT=your-gcp-project-id (or GEMINI_API_KEY / vLLM URL)
 
-# 3. Run the full offline test suite (33 deterministic tests, 0 cloud calls)
+# 3. Run the full offline test suite (deterministic, 0 cloud calls)
 uv run pytest -v
 
 # 4. Verify Vertex AI connectivity (after `gcloud auth application-default login`)
@@ -41,7 +43,7 @@ uv run monty-lang build-10k-brain --count 10000 --backend vertex
 
 # Launch the Glass-Box Web Playground (http://127.0.0.1:8765 + /architecture)
 # Chat auto-loads the swarm-fused causal + REM schema brain (disable with --no-understanding)
-uv run monty-lang playground --backend vertex --brain runs/brains/monty_10k_real_brain.pkl
+uv run monty-lang playground --backend vertex --brain runs/brains/monty_10k_real_brain
 
 # Run Autonomous Curious Monty Explorer on any topic (dynamic stopping + counterfactual checks)
 uv run monty-lang explore --topic "turbocharged internal combustion engine" --max-turns 10 --backend vertex
@@ -59,32 +61,38 @@ uv run monty-lang multihop-eval --backend vertex
 uv run monty-lang scale-50k --backend vertex
 
 # Interactive CLI chat backed by Monty's persistent LTM
-uv run monty-lang chat --backend vertex --lm-backend relational
+uv run monty-lang chat --backend vertex
 ```
 
 ## 100% offline local brain (no cloud, no LLM)
 
 ```bash
+# Once: learn word meanings from raw text (WordNet glosses here; .txt or any ingest format works)
+uv run monty-lang fit-encoder path/to/wordnet.zip
 uv run monty-lang check-bridge --backend local
 uv run monty-lang understanding-proof --backend local
 uv run monty-lang playground --backend local
 ```
 
 - `local` (alias `local_sdr`) embeds text in-process with the NumPy Word-SDR Semantic Folding encoder.
+  Meaning comes only from the text it was fitted on: `fit-encoder` counts co-occurrences and saves
+  `~/.cache/monty-lang/word_sdr.npz` (or set `MONTY_WORD_SDR_MODEL`). Unfitted, it knows only word forms.
 - `local_onnx` runs your own ONNX embedding model. It needs `onnxruntime` and `tokenizers` installed,
   plus `MONTY_LOCAL_ONNX_MODEL=/path/model.onnx` (and `MONTY_LOCAL_ONNX_TOKENIZER` if `tokenizer.json`
   isn't beside it). If anything is missing it stops with an error; set `MONTY_LOCAL_ONNX_FALLBACK=1`
   to fall back to the Word-SDR encoder with a warning instead.
 - Local backends only embed. Broca voice and curiosity learning need an LLM, so they are unavailable.
-- Brains saved with another backend use a different embedding space and are refused; rebuild them.
+- Brains saved with another backend use a different embedding space and are refused; rebuild them. So are brains built
+  with a different fitted Word-SDR model.
 
 ## Large brains (100k–1M concepts)
 
-Large brains live in a **cortical store**: SQLite concept cards plus memory-mapped quantized vectors.
-Opening one does not load it into RAM, and everything you teach is saved immediately.
+A brain is a directory of memory-mapped files. Opening one does not load it into RAM, and everything
+you teach is saved immediately.
 
 ```bash
-# Ingest a corpus offline: Wikipedia XML, Wikidata JSON, JSONL, or TSV (.gz/.bz2/.xz accepted)
+# Ingest a corpus offline: Wikipedia XML, Wikidata JSON, JSONL, or TSV (.gz/.bz2/.xz accepted).
+# --keep-text also stores descriptions verbatim, so chat can quote them.
 uv run monty-lang ingest runs/brains/wiki simplewiki-latest-pages-articles.xml.bz2 --workers 4
 uv run monty-lang ingest runs/brains/demo --synthetic 100000 --workers 4   # generated test data
 
@@ -99,16 +107,16 @@ uv run monty-lang migrate-brain runs/brains/old.pkl runs/brains/new --backend ve
 
 Measured with the local encoder on 8 CPUs (synthetic corpus, `int8`):
 
-| | 100k concepts | 1M concepts |
+| Measurement | 100,000 concepts | 1,000,000 concepts |
 | :--- | ---: | ---: |
-| Open the store (fresh process, imports excluded) | 0.029 s | 0.029 s |
-| Memory (RSS) after opening | 44 MB | 44 MB |
-| Disk | 110 MB | 1096 MB |
-| Durable online write, p50 | 0.47 ms | 0.65 ms |
-| Top-10 search with the SDR index, p50 (recall) | 1.0 ms (0.90) | 5.6 ms (0.91) |
-| Top-10 exact search, p50 (recall) | 9.4 ms (1.00) | 106.1 ms (0.99) |
+| **Open a brain** (fresh process) | **0.010 s** | **0.009 s** |
+| Open, files evicted from the page cache | 0.010 s | 0.010 s |
+| **Durable online write**, p50 / p95 | **0.41** / 0.91 ms | **0.71** / 1.68 ms |
+| **SDR query**, paraphrase, p50 / p95 | **0.67** / 0.89 ms | **2.42** / 3.38 ms |
+| **SDR query**, vague clue, p50 / p95 | **0.63** / 0.73 ms | **1.78** / 2.12 ms |
+| Disk, `int8` | 79 MB | 789 MB |
 
-Design, full results, and limits: [docs/track3-scaling.md](docs/track3-scaling.md).
+Details, recall, and limits: [docs/unified-native-cortical-brain.md](docs/unified-native-cortical-brain.md).
 
 ## Deploying on GCP
 

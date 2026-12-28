@@ -265,7 +265,7 @@
   <div class="sec-kicker">Section 01 · Interactive System Map</div>
   <h2>How Every Organ Connects (Click Any Box to Inspect Its Exact Code &amp; Role)</h2>
   <p class="lead">
-    Unlike an LLM where everything happens inside one opaque neural network, <b>Monty-Lang</b> separates <i>sensing/speaking</i> (stateless) from <i>memory, belief protection, sleep, causal reasoning, and hierarchical abstraction</i> (persistent Monty structures stored in <code>.pkl</code>). Click any block below to inspect how it works.
+    Unlike an LLM where everything happens inside one opaque neural network, <b>Monty-Lang</b> separates <i>sensing/speaking</i> (stateless) from <i>memory, belief protection, sleep, causal reasoning, and hierarchical abstraction</i> (persistent Monty structures in one memory-mapped brain directory). Click any block below to inspect how it works.
   </p>
 
   <div class="diagram-wrap">
@@ -290,7 +290,7 @@
 
       <!-- Monty Persistent Brain Enclosure -->
       <rect x="245" y="18" width="635" height="478" rx="18" fill="rgba(52,211,153,0.04)" stroke="#234e47" stroke-width="2" stroke-dasharray="8 5"/>
-      <text x="265" y="42" fill="#34d399" font-family="monospace" font-size="12" font-weight="700">PERSISTENT MONTY BRAIN (SAVED IN .PKL · 0 LLM FOR RECALL, DEDUCTION &amp; SLEEP)</text>
+      <text x="265" y="42" fill="#34d399" font-family="monospace" font-size="12" font-weight="700">PERSISTENT MONTY BRAIN (ONE MAPPED BRAIN DIRECTORY · 0 LLM FOR RECALL, DEDUCTION &amp; SLEEP)</text>
 
       <!-- LEFT COLUMN: SENSORY INPUTS -->
       <g class="clickable" data-organ="user" onclick="selectOrgan('user')">
@@ -423,14 +423,14 @@
         <span id="inspBadge" class="insp-tag" style="color:var(--green);">PURE MONTY · 0 LLM</span>
       </div>
       <p id="inspDesc" style="margin:8px 0 0;font-size:13.5px;color:var(--text);">
-        Three independent Learning Modules (<code>LM_0</code>, <code>LM_1</code>, <code>LM_2</code>) each project incoming 768-D embeddings into a distinct random subspace, sparsify them into a 2048-bit Sparse Distributed Representation (only 24 bits active = 1.17%), and vote on matching concepts using a fast inverted index that prunes 99.4% of concepts before scoring.
+        Three independent Learning Modules (<code>LM_0</code>, <code>LM_1</code>, <code>LM_2</code>) each project incoming 768-D embeddings into a distinct random subspace, sparsify them into a 2048-bit Sparse Distributed Representation (only 24 bits active = 1.17%), and vote on matching concepts. Long-term prototypes stay on disk as memory-mapped int8 rows; a 65,536-bit SDR inverted index pages in only the few concepts nearest to each clue.
       </p>
     </div>
     <div class="insp-meta" id="inspMeta">
       <div><b>File:</b> <code>src/monty_lang/learning/sparse_sdr_lm.py</code></div>
-      <div><b>Stored State:</b> <code>runs/brains/monty_10k_real_brain.pkl</code> (83.7 MB)</div>
+      <div><b>Stored State:</b> <code>runs/brains/&lt;name&gt;/</code> (memory-mapped)</div>
       <div><b>LLM Calls:</b> 0 chat calls (embeddings only)</div>
-      <div><b>Measured Speed:</b> 20.1 ms @ 10k concepts · 26.3 ms @ 50k</div>
+      <div><b>Measured Speed:</b> see <code>docs/benchmarks/</code></div>
     </div>
   </div>
 </section>
@@ -978,7 +978,7 @@
       <tr>
         <td><b>Long-Term Memory &amp; 1-Shot Learning</b></td>
         <td><span style="color:var(--green);font-weight:700;">100% Monty</span></td>
-        <td>Stored in Sparse SDR columns + <code>KnowledgeGraphLM</code> (<code>.pkl</code>). Survives full LLM context wipes; <b>0 gradient descent</b>.</td>
+        <td>Stored as mapped SDR prototypes + signed CSR synapses in one brain directory. Survives full LLM context wipes; <b>0 gradient descent</b>.</td>
       </tr>
       <tr>
         <td><b>Recognizing Text &amp; Turning Sentences Into Vectors</b></td>
@@ -1043,22 +1043,22 @@ const ORGANS = {
     metric: "Routes all 8 organs cleanly",
   },
   sdr: {
-    name: "Sparse SDR Cortical Columns (SparseSDRMontyAgent)",
+    name: "Sparse SDR Cortical Columns (CorticalBrain)",
     badge: "PURE MONTY · 0 LLM",
     color: "#34d399",
-    desc: "Three independent Learning Modules (LM_0, LM_1, LM_2) project 768-D embeddings into distinct random subspaces, sparsify to 2048-bit SDRs (k=24 active bits = 1.17%), prune 97–99.4% of concepts via CSR inverted posting lists, and vote on winners + Shannon entropy.",
-    file: "src/monty_lang/learning/sparse_sdr_lm.py",
-    state: "runs/brains/monty_10k_real_brain.pkl (83.7 MB)",
+    desc: "Three independent Learning Modules (LM_0, LM_1, LM_2) project 768-D embeddings into distinct random subspaces, sparsify to 2048-bit SDRs (k=24 active bits = 1.17%), and vote on winners + Shannon entropy. They are the working set of a memory-mapped store whose 65,536-bit inverted index pages in the nearest concepts.",
+    file: "src/monty_lang/learning/cortical_brain.py & sparse_sdr_lm.py",
+    state: "vectors, SDR postings and labels in runs/brains/<name>/",
     llm: "0 chat calls",
-    metric: "96.9% recall @ 10k (20.1 ms) · 100% @ 50k (26.3 ms)",
+    metric: "Latency and recall: docs/benchmarks/",
   },
   kg: {
-    name: "Connected Signed Causal Graph (ConnectedMontyBrain)",
+    name: "Signed Cortical Synapses (W_pos, W_neg)",
     badge: "PURE MONTY · 0 LLM",
     color: "#34d399",
-    desc: "Stores verified directed signed edges (A --[relation, +1/-1]--> B), episode membership tags (episodes[]), and IS-A functional node types. Performs exact multi-hop BFS + sign algebra with 0 LLM calls and quarantines opposite-sign contradictions instead of overwriting memory.",
-    file: "src/monty_lang/learning/knowledge_graph_lm.py",
-    state: "Persisted in .pkl (nodes, edges, types, schemas)",
+    desc: "Stores verified directed signed edges (A --[relation, +1/-1]--> B), episode membership tags (episodes[]), and IS-A functional node types. Predicts by propagating activation through W, diagnoses through W.T, and quarantines opposite-sign contradictions instead of overwriting memory.",
+    file: "src/monty_lang/learning/synaptic_reasoning.py",
+    state: "Memory-mapped CSR matrices (indptr, indices, weights, polarity)",
     llm: "0 chat calls at query & quarantine time",
     metric: "12/12 multi-hop exact vs 25% Flat RAG (0% 3–4 hop)",
   },
@@ -1068,7 +1068,7 @@ const ORGANS = {
     color: "#c084fc",
     desc: "NREM centers role biases and carves inter-sibling hyperplanes in O(N) minicolumn buckets (1.5s @ 10k). REM mines episode-scoped recurring causal motifs across >=2 distinct episodes into Fine and Coarse Level-2 Schemas, then proposes 0-LLM Pre-Query Hypotheses gated strictly at >= 0.68.",
     file: "src/monty_lang/learning/schema_induction.py & sleep.py",
-    state: "kg_brain.schemas + sibling_planes",
+    state: "Level-2 columns: SDR prototypes + hierarchy synapses",
     llm: "0 chat calls",
     metric: "Cuts limb learning 10 → 3 turns (-70%) · 0 false cross-domain hits",
   },
@@ -1078,7 +1078,7 @@ const ORGANS = {
     color: "#fb7185",
     desc: "Grounds 6 physical/algebraic laws in exact symbolic math. False claims hit negative-dot repulsive tactile planes (TACTILE_WALL_REJECTED). The Motor Solver learns algebraic moves from SymPy error walls and solves unseen equations step-by-step with 0 LLM calls.",
     file: "src/monty_lang/envs/sympy_motor_world.py & tactile_env.py",
-    state: "Bundled inside .pkl brain checkpoints",
+    state: "Tactile planes in the brain; the motor policy is trained on demand",
     llm: "0 chat calls",
     metric: "12/12 strict 1st-try solves · 0 wall hits",
   },

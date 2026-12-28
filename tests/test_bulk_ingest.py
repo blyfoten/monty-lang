@@ -126,12 +126,12 @@ def test_wikipedia_dump(
     pack = {"": lambda b: b, ".gz": gzip.compress, ".bz2": bz2.compress}[suffix]
     path.write_bytes(pack(WIKI.encode()))
     assert detect_format(path) == "wikipedia"
-    report = ingest_corpus(store, bridge, path)
+    report = ingest_corpus(store, bridge, path, keep_text=True)
     assert (report.concepts_written, report.redirects, report.skipped) == (2, 1, 2)
     volcano = store.get("volcano")
     assert volcano is not None
     assert volcano.description == "A volcano is a high mountain with lava. It erupts."
-    assert store.db.resolve_alias("volcanoes") == "volcano"
+    assert store.resolve_alias("volcanoes") == "volcano"
     assert store.get("sao_paulo").name == "São Paulo"  # type: ignore[union-attr]
     assert store.search(bridge.embed(["a mountain with lava"])[0])[0].concept_id == "volcano"
 
@@ -144,14 +144,14 @@ def test_wikidata_dump(
     pack = {"": lambda b: b, ".gz": gzip.compress, ".bz2": bz2.compress}[suffix]
     path.write_bytes(pack(WIKIDATA.encode()))
     assert detect_format(path) == "wikidata"
-    report = ingest_corpus(store, bridge, path)
+    report = ingest_corpus(store, bridge, path, keep_text=True)
     assert (report.concepts_written, report.skipped, report.malformed) == (4, 1, 1)
     assert (report.edges_added, report.edges_unresolved) == (2, 1)
     # "has effect" runs forward; "has cause" (P828) is stored from the cause to the effect.
-    assert {(e.source, e.target) for e in store.db.iter_edges()} == {
+    assert {(e.source, e.target) for e in store.iter_edges()} == {
         ("smoking", "lung_cancer"), ("radon", "lung_cancer"),
     }
-    assert store.db.resolve_alias("smoking_alias") == "smoking"
+    assert store.resolve_alias("smoking_alias") == "smoking"
     assert store.get("lung_cancer").extra["instance_of"] == ["Q9"]  # type: ignore[union-attr]
 
 
@@ -169,11 +169,11 @@ def test_jsonl_with_edges_facts_and_bad_lines(
     ]
     path = tmp_path / "facts.jsonl"
     path.write_text("\n".join(rows), encoding="utf-8")
-    report = ingest_corpus(store, bridge, path)
+    report = ingest_corpus(store, bridge, path, keep_text=True)
     assert (report.concepts_written, report.malformed, report.skipped) == (2, 2, 1)
     assert store.get("rain").facts["context"] == "weather"  # type: ignore[union-attr]
-    assert store.db.get_edge("rain", "flood").relation == "causes"  # type: ignore[union-attr]
-    assert store.db.resolve_alias("rainfall") == "rain"
+    assert store.get_edge("rain", "flood").relation == "causes"  # type: ignore[union-attr]
+    assert store.resolve_alias("rainfall") == "rain"
 
 
 @pytest.mark.parametrize("header", ["", "Label\tDefinition\tdomain\taliases\n"])
@@ -184,11 +184,11 @@ def test_tsv(tmp_path: Path, store: CorticalStore, bridge: LLMBridge, header: st
         encoding="utf-8",
     )
     assert detect_format(path) == "tsv"
-    report = ingest_corpus(store, bridge, path)
+    report = ingest_corpus(store, bridge, path, keep_text=True)
     assert (report.concepts_written, report.malformed) == (2, 1)
     record = store.get("heat_pump")
     assert record is not None and (record.description, record.family) == ('Moves "heat', "energy")
-    assert store.db.resolve_alias("heater") == "heat_pump"
+    assert store.resolve_alias("heater") == "heat_pump"
 
 
 def test_unknown_and_truncated_inputs(
@@ -246,9 +246,9 @@ def test_same_name_different_things_are_both_kept(store: CorticalStore, bridge: 
         CorpusItem("Java", "an island", source_key="Q1"),
         CorpusItem("Java", "a language", source_key="Q2"),
     ]
-    ingest_items(store, bridge, items)
+    ingest_items(store, bridge, items, keep_text=True)
     assert len(store) == 2
-    ingest_items(store, bridge, reversed(items))  # IDs stay stable whatever the order
+    ingest_items(store, bridge, reversed(items), keep_text=True)  # IDs stay stable whatever the order
     assert len(store) == 2
     assert store.get("java").description == "an island"  # type: ignore[union-attr]
 

@@ -7,7 +7,7 @@ Demonstrates one of Monty's defining advantages over monolithic neural networks:
      ``gemini-3-flash-preview``, or any local/cloud OpenAI-compatible model)
      and let them explore different topics in parallel using Dynamic Stopping.
   3. Losslessly merge all K forks back into a single unified baseline via
-     ``SparseSDRMontyAgent.merge_from()`` and ``ConnectedMontyBrain.merge_from()``:
+     ``CorticalBrain.merge_from()``:
        - Disjoint new concepts concatenate with ZERO interference on baseline LTM.
        - Overlapping causal edges agreed upon by >=2 different LLMs gain
          **Cross-LLM Consensus** provenance.
@@ -20,18 +20,18 @@ Demonstrates one of Monty's defining advantages over monolithic neural networks:
 
 from __future__ import annotations
 
-import copy
+import itertools
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.llm_bridge.config import LLMBridgeConfig, is_local_backend
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
+from monty_lang.pipelines.curiosity_forager import recall_accuracy
 
 
 @dataclass
@@ -84,53 +84,29 @@ class HiveMindMergeReport:
         return asdict(self)
 
 
-def _evaluate_retention_probe(
-    agent: SparseSDRMontyAgent,
-    concept_cards: dict[str, dict[str, Any]],
-    probe_ids: list[str],
-) -> float:
-    """Check 0-LLM 1-step cortical recall accuracy on a fixed probe of baseline concepts."""
-    valid = [cid for cid in probe_ids if cid in concept_cards and cid in agent.known_concepts]
-    if not valid:
-        return 1.0
-    hits = 0
-    for cid in valid:
-        facts = concept_cards[cid].get("facts") or {}
-        text = facts.get("identity") or facts.get("define") or next(iter(facts.values()), "")
-        if not text:
-            continue
-        agent.start_episode(mode="eval")
-        snap = agent.step_text("identity", text)
-        if snap.top_concept == cid:
-            hits += 1
-    return round(hits / len(valid), 4)
-
-
 def run_sparse_hive_mind_merge(
     *,
     embed_bridge: LLMBridge,
-    base_agent: SparseSDRMontyAgent,
-    base_kg: ConnectedMontyBrain,
-    concept_cards: dict[str, dict[str, Any]],
+    brain: CorticalBrain,
     assignments: list[ForkAssignment],
     retention_probe_ids: list[str] | None = None,
     max_workers: int = 4,
     run_post_merge_nrem: bool = True,
-    save_merged_agent_path: str | Path | None = None,
+    save_merged_path: str | Path | None = None,
 ) -> HiveMindMergeReport:
     """Fork K Sparse SDR brains against diverse LLMs, explore in parallel, and merge losslessly."""
     if not assignments:
         raise ValueError("Provide at least one ForkAssignment.")
 
     t_start = time.perf_counter()
-    concepts_before = base_agent.num_concepts
+    concepts_before = brain.num_concepts
 
     # Pick a clean retention probe of early baseline concepts (prefer novel truth-serum concepts!)
     if retention_probe_ids is None:
-        novels = [cid for cid, c in concept_cards.items() if c.get("is_novel")]
-        retention_probe_ids = (novels[:8] if novels else list(concept_cards.keys())[:8])
+        novel = itertools.islice(brain.store.iter_labels(novel_only=True), 8)
+        retention_probe_ids = list(novel) or list(itertools.islice(brain.known_concepts, 8))
 
-    ret_before = _evaluate_retention_probe(base_agent, concept_cards, retention_probe_ids)
+    ret_before = recall_accuracy(brain, retention_probe_ids)
 
     def _build_tutor_bridge(assign: ForkAssignment) -> LLMBridge:
         backend = assign.backend or embed_bridge.config.backend
@@ -160,33 +136,10 @@ def run_sparse_hive_mind_merge(
             )
         )
 
-    def _run_one_fork(
-        assign: ForkAssignment,
-    ) -> tuple[
-        ForkRunSummary,
-        SparseSDRMontyAgent,
-        ConnectedMontyBrain,
-        dict[str, dict[str, Any]],
-    ]:
+    def _run_one_fork(assign: ForkAssignment, fork: CorticalBrain) -> ForkRunSummary:
         ft0 = time.perf_counter()
-        # Isolated Sparse SDR fork sharing the exact baseline seed & projection frame!
-        fork_agent = base_agent.clone_fork(bridge=embed_bridge)
-        fork_kg = ConnectedMontyBrain(
-            embed_bridge,
-            num_lms=base_kg.num_lms,
-            subspace_dim=base_kg.subspace_dim,
-            seed=base_kg.seed,
-        )
-        fork_cards = copy.deepcopy(concept_cards)
-        tutor_bridge = _build_tutor_bridge(assign)
-
         explorer = CuriosityExplorer(
-            embed_bridge,
-            tutor_bridge=tutor_bridge,
-            kg_brain=fork_kg,
-            main_agent=fork_agent,
-            concept_cards=fork_cards,
-            seed=base_agent.seed,
+            embed_bridge, tutor_bridge=_build_tutor_bridge(assign), brain=fork, seed=brain.seed
         )
         rep = explorer.explore(
             assign.topic,
@@ -194,7 +147,7 @@ def run_sparse_hive_mind_merge(
             dynamic_stop=assign.dynamic_stop,
             min_turns=assign.min_turns,
         )
-        summary = ForkRunSummary(
+        return ForkRunSummary(
             fork_id=assign.fork_id,
             topic=assign.topic,
             tutor_model=rep.tutor_model or assign.chat_model,
@@ -206,58 +159,37 @@ def run_sparse_hive_mind_merge(
             self_contradictions_caught=rep.self_contradictions_caught,
             elapsed_seconds=round(time.perf_counter() - ft0, 2),
         )
-        return summary, fork_agent, fork_kg, fork_cards
 
-    # Execute all forks in parallel!
-    workers = max(1, min(int(max_workers), len(assignments)))
-    if workers == 1:
-        fork_results = [_run_one_fork(a) for a in assignments]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            fork_results = list(pool.map(_run_one_fork, assignments))
+    # Forks share the baseline's mapped files copy-on-write, its projection seed, and its encoder.
+    forks = [brain.clone_fork(bridge=embed_bridge) for _ in assignments]
+    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(forks)))) as pool:
+        fork_summaries = list(pool.map(_run_one_fork, assignments, forks))
 
     # --- HIVE-MIND MERGE INTO UNIFIED BASELINE ---
-    fork_summaries: list[ForkRunSummary] = []
     all_consensus: list[dict[str, Any]] = []
     all_conflicts: list[dict[str, Any]] = []
     total_edges_added = 0
-
-    for summary, fork_agent, fork_kg, fork_cards in fork_results:
-        fork_summaries.append(summary)
-        # 1) Lossless Sparse SDR cortical merge (0 interference on baseline concepts!)
-        base_agent.merge_from(fork_agent, run_nrem=False)
-        # 2) Causal graph merge (cross-LLM consensus + conflict quarantine!)
-        kg_stats = base_kg.merge_from(fork_kg)
-        total_edges_added += int(kg_stats["edges_added"])
-        all_consensus.extend(kg_stats["cross_model_consensus"])
-        all_conflicts.extend(kg_stats["cross_model_conflicts"])
-        # 3) Merge concept cards
-        for cid, card in fork_cards.items():
-            if cid not in concept_cards:
-                concept_cards[cid] = card
-            else:
-                dst_facts = concept_cards[cid].setdefault("facts", {})
-                for role, txt in (card.get("facts") or {}).items():
-                    dst_facts.setdefault(role, txt)
+    for fork in forks:
+        stats = brain.merge_from(fork, run_nrem=False)
+        total_edges_added += int(stats["edges_added"])
+        all_consensus.extend(stats["cross_model_consensus"])
+        all_conflicts.extend(stats["cross_model_conflicts"])
+        fork.close()
 
     # --- UNIFIED OFFLINE SLEEP (NREM + REM CROSS-FORK SCHEMAS, 0 LLM!) ---
     nrem_sec = 0.0
     if run_post_merge_nrem:
-        _, _, nrem_sec = base_agent.run_sparse_nrem()
-    schemas_after = base_kg.run_rem_schema_mining()
+        _, _, nrem_sec = brain.run_sparse_nrem()
+    schemas_after = brain.run_rem_schema_mining()
 
-    ret_after = _evaluate_retention_probe(base_agent, concept_cards, retention_probe_ids)
-
-    saved_str: str | None = None
-    if save_merged_agent_path is not None:
-        saved = base_agent.save(save_merged_agent_path)
-        saved_str = str(saved)
+    ret_after = recall_accuracy(brain, retention_probe_ids)
+    saved_str = str(brain.save(save_merged_path)) if save_merged_path is not None else None
 
     return HiveMindMergeReport(
         num_forks=len(assignments),
         concepts_before=concepts_before,
-        concepts_after=base_agent.num_concepts,
-        new_concepts_total=max(0, base_agent.num_concepts - concepts_before),
+        concepts_after=brain.num_concepts,
+        new_concepts_total=max(0, brain.num_concepts - concepts_before),
         baseline_retention_before=ret_before,
         baseline_retention_after=ret_after,
         edges_added=total_edges_added,

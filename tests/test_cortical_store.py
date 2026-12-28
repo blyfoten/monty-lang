@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -227,7 +226,7 @@ def test_recreated_concept_does_not_inherit_the_deleted_one(store: CorticalStore
     record = store.get("x")
     assert record is not None and record.facts.get("parts") is None
     assert set(store.vectors_of(["x"])["x"]) == {"define"}
-    assert store.db.resolve_alias("ex") is None
+    assert store.resolve_alias("ex") is None
 
 
 def test_base_files_are_never_modified_by_writes(store: CorticalStore) -> None:
@@ -249,7 +248,8 @@ def test_deleting_everything_compacts_to_an_empty_store(tmp_path: Path) -> None:
         store.delete("c1")
         store.compact()
         assert store.search(v[0]) == []
-        assert list((store.path / "segments").iterdir()) == []
+        assert store.stats()["base_rows"] == 0
+        assert list(store.iter_labels()) == []
     with CorticalStore.open(tmp_path / "s") as store:
         store.upsert("again", vectors={"define": v[0]})
         assert _top(store, v[0]) == "again"
@@ -267,7 +267,7 @@ def test_failed_transaction_leaves_no_trace(store: CorticalStore) -> None:
         raise RuntimeError("boom")
     assert "lost" not in store
     assert "brand_new_role" not in store.roles
-    assert store.db.count("delta") == 1
+    assert store.stats()["delta_rows"] == 1
     for cid, vec in (("c0", vectors[0]), ("c1", vectors[1]), ("kept", vectors[2])):
         assert _top(store, vec) == cid
     store.compact()
@@ -460,11 +460,13 @@ def test_single_writer_and_live_read_only_handles(tmp_path: Path) -> None:
         with pytest.raises(StoreLockedError):
             CorticalStore.open(path)
         with CorticalStore.open(path, read_only=True) as reader:
-            with pytest.raises((StorageError, sqlite3.OperationalError)):
+            with pytest.raises(StorageError):
                 reader.upsert("nope", vectors={"define": vectors[0]})
             writer.upsert("later", vectors={"define": vectors[0]}, description="x")
             writer.compact()  # deletes the segment files that the reader has mapped
             assert _top(reader, vectors[5]) == "c5"
+            assert "later" not in reader  # a read-only handle is a snapshot
+            reader.refresh()
             assert "later" in reader
     with CorticalStore.open(path) as again:  # the lock was released
         assert len(again) == 21
@@ -522,11 +524,13 @@ def test_vertex_and_gemini_share_a_vector_space() -> None:
         vertex.require_same_space(EncoderMetadata.from_bridge_config(LLMBridgeConfig(backend="local")))
 
 
-def test_snapshot_is_an_independent_copy(store: CorticalStore, tmp_path: Path) -> None:
+def test_fork_shares_mapped_files_but_not_changes(store: CorticalStore, tmp_path: Path) -> None:
     vectors = _vectors(12)
     _fill(store, vectors[:10])
     store.upsert("pending", vectors={"define": vectors[10]})
-    copy = store.snapshot_to(tmp_path / "copy")
+    copy = store.fork(tmp_path / "copy")
+    shared = [p.stat().st_nlink for p in (copy / "segments").rglob("*.mmap")]
+    assert shared and min(shared) == 2  # copy-on-write: hard links, not copies
     store.upsert("later", vectors={"define": vectors[11]})
     with CorticalStore.open(copy) as other:
         other.verify()
@@ -535,7 +539,7 @@ def test_snapshot_is_an_independent_copy(store: CorticalStore, tmp_path: Path) -
         other.delete("c0")
     assert "c0" in store
     with pytest.raises(FileExistsError):
-        store.snapshot_to(copy)
+        store.fork(copy)
 
 
 # -- concept cards -----------------------------------------------------------------------------
@@ -549,13 +553,13 @@ def test_concept_cards_facts_and_partial_updates(store: CorticalStore) -> None:
     store.upsert("heat_pump", facts={"context": "homes"})
     record = store.get("heat_pump")
     assert record is not None
-    assert record.to_card() == {
+    assert record.to_memory() == {
         "unit": "kW", "family": "energy", "is_novel": True,
         "facts": {"define": "Moves heat.", "parts": "compressor", "context": "homes"},
     }
-    assert store.db.resolve_alias("warmth_mover") == "heat_pump"
-    assert store.db.families() == ["energy"]
-    assert store.db.count("novel") == 1
+    assert store.resolve_alias("warmth_mover") == "heat_pump"
+    assert store.families() == ["energy"]
+    assert store.count("novel") == 1
     store.upsert("heat_pump", facts={"define": "Pumps heat."}, replace_facts=True)
     updated = store.get("heat_pump")
     assert updated is not None and (updated.description, updated.facts) == ("Pumps heat.", {})
@@ -564,19 +568,49 @@ def test_concept_cards_facts_and_partial_updates(store: CorticalStore) -> None:
 def test_ambiguous_alias_resolves_to_nothing(store: CorticalStore) -> None:
     store.upsert("mercury_planet", aliases=["mercury"])
     store.upsert("mercury_metal", aliases=["mercury"])
-    assert store.db.resolve_alias("mercury") is None
+    assert store.resolve_alias("mercury") is None
 
 
-def test_full_text_search_follows_edits(store: CorticalStore) -> None:
-    store.upsert("a", description="A violet fern", family="plants")
-    store.upsert("b", description="A steel bridge", family="structures", facts={"parts": "violet"})
-    assert store.db.search_text("violet", family="plants") == ["a"]
-    store.upsert("a", description="A green fern")
-    assert "a" not in store.db.search_text("violet")
-    for hostile in ('"', "AND OR", "fern*", "a:b", "(", "'; DROP TABLE concepts;--", ""):
-        store.db.search_text(hostile)
-    store.delete("a")
-    assert store.db.search_text("fern") == []
+def test_label_lookup_by_prefix_and_substring(store: CorticalStore) -> None:
+    store.upsert("violet_fern", family="plants")
+    store.upsert("fern_violet", family="plants", is_novel=True)
+    store.upsert("steel_bridge", family="structures")
+    for _ in range(2):  # from the hot overlay, then from the mapped table
+        assert store.find_labels("violet") == ["violet_fern", "fern_violet"]
+        assert store.find_labels("violet", novel_only=True) == ["fern_violet"]
+        assert store.find_labels("", family="Structures") == ["steel_bridge"]
+        assert store.find_labels("fern_violetsteel") == []  # never across two labels
+        for hostile in ('"', "AND OR", "fern*", "a:b", "(", "\x1f", ""):
+            store.find_labels(hostile)
+        store.compact()
+    store.delete("violet_fern")
+    assert store.find_labels("violet") == ["fern_violet"]
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_synapses_match_plain_matrix_algebra(store: CorticalStore, compacted: bool) -> None:
+    """Sparse two-channel propagation equals dense ``W @ s`` and ``W.T @ s``."""
+    rng = np.random.default_rng(3)
+    n = 30
+    for i in range(n):
+        store.upsert(f"n{i}")
+    pairs = {(int(a), int(b)) for a, b in rng.integers(n, size=(120, 2)) if a != b}
+    for k, (a, b) in enumerate(sorted(pairs)):
+        store.put_edge(EdgeRecord(f"n{a}", f"n{b}", "r", 1 if k % 3 else -1, support_count=1 + k % 4))
+        if k == 60 and compacted:
+            store.compact()  # half mapped, half hot
+    a, b = sorted(pairs)[5]
+    assert store.delete_edge(f"n{a}", f"n{b}")
+    w_pos, w_neg = (np.asarray(m.todense()) for m in store.synapses.matrices(n))
+    gain_pos, gain_neg = w_pos / (w_pos + 1), w_neg / (w_neg + 1)
+    pos, neg = rng.random(n), rng.random(n)
+    for backward in (False, True):
+        gp, gn = (gain_pos, gain_neg) if backward else (gain_pos.T, gain_neg.T)
+        nodes, got_pos, got_neg = store.synapses.propagate(np.arange(n), pos, neg, backward=backward)
+        dense_pos, dense_neg = np.zeros(n), np.zeros(n)
+        dense_pos[nodes], dense_neg[nodes] = got_pos, got_neg
+        assert np.allclose(dense_pos, gp @ pos + gn @ neg)
+        assert np.allclose(dense_neg, gn @ pos + gp @ neg)
 
 
 def test_edges_reinforcement_contradiction_and_cascade(store: CorticalStore) -> None:
@@ -587,27 +621,48 @@ def test_edges_reinforcement_contradiction_and_cascade(store: CorticalStore) -> 
     assert store.merge_edge(EdgeRecord("rain", "flood", "causes", 1, doc_id="d2"))
     assert not store.merge_edge(EdgeRecord("rain", "flood", "prevents", -1, doc_id="d3"))
     store.merge_edge(EdgeRecord("flood", "crop", "harms", -1, doc_id="d1"))
-    edge = store.db.get_edge("rain", "flood")
+    edge = store.get_edge("rain", "flood")
     assert edge is not None and (edge.polarity, edge.support_count) == (1, 2)
-    assert len(store.db.objects("contradiction")) == 1
-    assert [e.source for e in store.db.edges_to("crop")] == ["flood"]
+    assert len(store.objects("contradiction")) == 1
+    assert [e.source for e in store.edges_to("crop")] == ["flood"]
     store.delete("flood")
-    assert store.db.count("edges") == 0
+    assert store.count("synapses") == 0
 
 
-def test_lookups_use_indexes(store: CorticalStore) -> None:
-    _fill(store, _vectors(10))
-    with store.db.reader() as conn:
-        for sql in (
-            "SELECT * FROM concepts WHERE cid='x'",
-            "SELECT * FROM concepts WHERE token_key='x'",
-            "SELECT * FROM concepts WHERE source_key='x'",
-            "SELECT * FROM aliases WHERE alias='x'",
-            "SELECT * FROM edges WHERE source='x'",
-            "SELECT * FROM edges WHERE target='x'",
-        ):
-            plan = " ".join(r[-1] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
-            assert "SCAN" not in plan, (sql, plan)
+def test_text_is_optional_in_bulk(store: CorticalStore) -> None:
+    store.stage_batch(
+        [ConceptRecord("a", "secret words", family="f")], _vectors(1), keep_text=False
+    )
+    store.compact()
+    record = store.get("a")
+    assert record is not None and (record.description, record.family) == ("", "f")
+    assert not any(b"secret" in p.read_bytes() for p in store.path.rglob("*") if p.is_file())
+
+
+def test_level2_columns_stay_out_of_level1_searches(store: CorticalStore) -> None:
+    v = _vectors(2)
+    store.upsert("plain", vectors={"define": v[0]})
+    store.upsert("motif", vectors={"schema_topic": v[1]}, level2=True)
+    for _ in range(2):
+        assert _top(store, v[1]) == "plain"
+        assert _top(store, v[1], role="schema_topic") == "motif"
+        assert (len(store), list(store.iter_labels(level2=True))) == (1, ["motif"])
+        store.compact()
+
+
+def test_damaged_log_is_not_silently_truncated(tmp_path: Path) -> None:
+    path = tmp_path / "s"
+    with CorticalStore.create(path, _encoder()) as store:
+        for i, v in enumerate(_vectors(3)):
+            store.upsert(f"c{i}", vectors={"define": v})
+    log = next(path.glob("hot_*.log"))
+    whole = log.read_bytes()
+    log.write_bytes(whole[:-5])  # a frame cut short by a crash was never acknowledged
+    with CorticalStore.open(path, read_only=True) as store:
+        assert list(store.iter_labels()) == ["c0", "c1"]
+    log.write_bytes(whole[:60] + b"\xff" + whole[61:])  # damage inside an acknowledged frame
+    with pytest.raises(StorageCorruptionError):
+        CorticalStore.open(path)
 
 
 # -- cold start --------------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """Autonomous Raw-Text Reading, Contradiction Quarantine & Multi-Hop Reasoning Eval.
 
 Compares **Monty Connected Signed-Graph Multi-Hop Reasoning (0 LLM chat calls at
-test time, reloaded from .pkl after context wipe)** head-to-head against **Flat
+test time, reloaded from disk after context wipe)** head-to-head against **Flat
 Dense RAG (Top-2 Docs -> Stateless LLM)** on the 100% invented Vespera Outpost
 raw-prose corpus.
 """
@@ -19,8 +19,8 @@ from monty_lang.envs.multihop_world import (
     VESPERA_MULTIHOP_QUESTIONS,
     VESPERA_RAW_DOCUMENTS,
 )
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.knowledge_graph_lm import (
-    ConnectedMontyBrain,
     _flat_rag_answer,
     verbalize_proof_with_broca,
 )
@@ -60,12 +60,12 @@ def run_multihop_benchmark(
     num_lms: int = 3,
     seed: int = 42,
 ) -> MultiHopEvalReport:
-    """Run Autonomous Reading -> Rumor Quarantine -> .pkl Wipe/Reload -> Multi-Hop Eval vs. Flat RAG."""
+    """Run Autonomous Reading -> Rumor Quarantine -> Wipe/Reload -> Multi-Hop Eval vs. Flat RAG."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     subspace_dim = min(192, bridge.config.embedding_dim)
 
-    brain = ConnectedMontyBrain(
+    brain = CorticalBrain(
         bridge, num_lms=num_lms, subspace_dim=subspace_dim, seed=seed
     )
 
@@ -102,12 +102,12 @@ def run_multihop_benchmark(
         if out.contradictions_quarantined:
             rumors_caught += 1
 
-    # 3. Offline NREM Sleep Consolidation + Full Context Wipe & .pkl Reload!
+    # 3. Offline NREM Sleep Consolidation + Full Context Wipe & Reload!
     brain.run_nrem_sleep()
-    ckpt = out_dir / "vespera_connected_brain.pkl"
+    ckpt = out_dir / "vespera_connected_brain"
     brain.save(ckpt)
 
-    reloaded = ConnectedMontyBrain(
+    reloaded = CorticalBrain(
         bridge, num_lms=num_lms, subspace_dim=subspace_dim, seed=seed
     )
     reloaded.load(ckpt)

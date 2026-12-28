@@ -19,22 +19,21 @@ three built-in scientific guardrails:
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
-from monty_lang.envs.curriculum_500 import _slugify
-from monty_lang.learning.knowledge_graph_lm import (
-    CausalEdge,
-    ConnectedMontyBrain,
-    _parse_json_list,
-)
-from monty_lang.learning.relational_lm import RelationalMontyAgent
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.cortical_intent import Mention, Token, tokenize
+from monty_lang.learning.cortical_views import CausalEdge
+from monty_lang.learning.knowledge_graph_lm import _parse_json_list
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
+from monty_lang.naming import slugify as _slugify
+
+# Sleep rewrites the whole mapped base, so larger brains only nap when asked to.
+_MAX_NAP_CONCEPTS = 50_000
 
 CuriosityDrive = Literal[
     "frontier_gap",
@@ -201,9 +200,7 @@ class CuriosityExplorer:
         bridge: LLMBridge,
         *,
         tutor_bridge: LLMBridge | None = None,
-        kg_brain: ConnectedMontyBrain | None = None,
-        main_agent: RelationalMontyAgent | SparseSDRMontyAgent | None = None,
-        concept_cards: dict[str, dict[str, Any]] | None = None,
+        brain: CorticalBrain | None = None,
         relevance_threshold: float = 0.36,
         max_depth: int = 3,
         seed: int = 42,
@@ -213,14 +210,7 @@ class CuriosityExplorer:
         # (e.g. gemini-helium vs gemini-3-flash-preview vs local Ollama) while sharing
         # the EXACT same embedding bridge (self.bridge) so SDR coordinates stay aligned!
         self.tutor_bridge = tutor_bridge or bridge
-        self.kg_brain = kg_brain or ConnectedMontyBrain(
-            bridge,
-            num_lms=3,
-            subspace_dim=min(192, bridge.config.embedding_dim),
-            seed=seed,
-        )
-        self.main_agent = main_agent
-        self.concept_cards = concept_cards if concept_cards is not None else {}
+        self.brain = brain if brain is not None else CorticalBrain(bridge, seed=seed)
         self.relevance_threshold = relevance_threshold
         self.max_depth = max_depth
 
@@ -229,6 +219,11 @@ class CuriosityExplorer:
         self._tentative_edges: dict[tuple[str, str], dict[str, Any]] = {}
         self._topic_vec: np.ndarray | None = None
         self._explored_concepts: list[str] = []
+
+    @property
+    def touched(self) -> list[str]:
+        """Every concept this explorer has written to."""
+        return list(self._explored_concepts)
 
     def _enqueue(self, task: CuriosityTask) -> None:
         key = (task.drive, task.concept_id, task.secondary_id or "")
@@ -262,33 +257,21 @@ class CuriosityExplorer:
         v = _unit_vec(self.bridge.embed([f"{concept_name.replace('_', ' ')}: {desc}"])[0])
         return float(np.dot(v, self._topic_vec))
 
-    def _commit_concept_to_main_ltm(
-        self,
-        cid: str,
-        *,
-        role: str,
-        text: str,
-        family: str,
-    ) -> bool:
-        """Store newly discovered knowledge into both ConnectedMontyBrain and main Playground LTM."""
-        is_new = cid not in self.concept_cards
-        self.kg_brain.concept_descs.setdefault(cid, text)
-        self.kg_brain.agent.start_episode(mode="train", target_name=cid)
-        self.kg_brain.agent.step_text(role, f"{cid.replace('_', ' ')}: {text}")
-        self.kg_brain.agent.end_episode()
-
-        if self.main_agent is not None:
-            self.main_agent.start_episode(mode="train", target_name=cid)
-            self.main_agent.step_text(role, f"{cid.replace('_', ' ')}: {text}")
-            self.main_agent.end_episode()
-
-        card = self.concept_cards.setdefault(
-            cid, {"family": family, "is_novel": False, "facts": {}}
-        )
-        card.setdefault("facts", {})[role] = text
+    def _commit_concept(self, cid: str, *, role: str, text: str, family: str) -> bool:
+        """Store newly discovered knowledge; ``True`` if the concept was unknown."""
+        store = self.brain.store
+        record = store.get(cid)
+        with store.transaction():
+            store.upsert(
+                cid, family=family if record is None else None, facts={role: text},
+                description=None if record is not None and record.description else text,
+            )
+            self.brain.start_episode(mode="train", target_name=cid)
+            self.brain.step_text(role, f"{cid.replace('_', ' ')}: {text}")
+            self.brain.end_episode()
         if cid not in self._explored_concepts:
             self._explored_concepts.append(cid)
-        return is_new
+        return record is None
 
     def _extract_structured_answer(
         self,
@@ -298,33 +281,13 @@ class CuriosityExplorer:
     ) -> tuple[str, list[dict[str, Any]], list[str]]:
         """Extract clean definition, candidate causal edges, and new frontier terms."""
         if self.bridge.config.backend == "mock" or self.tutor_bridge.config.is_offline:
-            # Parse mock answer deterministically for causal verbs + snake_case frontier terms
-            ids = list(dict.fromkeys(re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", answer_text.lower())))
-            edges: list[dict[str, Any]] = []
-            neg_words = ("lowers", "reduces", "slows", "cuts", "decreases", "drops", "blocks")
-            pos_words = ("increases", "raises", "strengthens", "accelerates", "heats", "boosts")
-            for sent in re.split(r"[.;]", answer_text):
-                s_low = sent.lower()
-                s_ids = list(dict.fromkeys(re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", s_low)))
-                if len(s_ids) >= 2:
-                    src = s_ids[0]
-                    for tgt in s_ids[1:]:
-                        pol = -1 if any(w in s_low for w in neg_words) else 1
-                        rel = next((w for w in neg_words if w in s_low), None) or next(
-                            (w for w in pos_words if w in s_low), "affects"
-                        )
-                        edges.append(
-                            {
-                                "source": src,
-                                "source_desc": sent.strip(),
-                                "relation": rel,
-                                "target": tgt,
-                                "target_desc": sent.strip(),
-                                "polarity": pol,
-                                "evidence": sent.strip(),
-                            }
-                        )
-            frontier = [x for x in ids if x != focus_concept]
+            # The scripted tutor names every concept as a snake_case identifier.
+            def identifiers(tokens: list[Token]) -> list[Mention]:
+                return [Mention(i, i, t.text, t.text) for i, t in enumerate(tokens) if "_" in t.text]
+
+            edges = self.brain.extract_relations(answer_text, find=identifiers)
+            named = dict.fromkeys(m.phrase for m in identifiers(tokenize(answer_text)))
+            frontier = [name for name in named if name != focus_concept]
             return answer_text.strip(), edges, frontier
 
         prompt = (
@@ -349,7 +312,7 @@ class CuriosityExplorer:
             temperature=0.0,
         )
         edges = _parse_json_list(raw)
-        frontier: list[str] = []
+        frontier = []
         for e in edges:
             for k in ("source", "target"):
                 nm = _slugify(str(e.get(k, "")))
@@ -450,7 +413,7 @@ class CuriosityExplorer:
         chains: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         for start in self._explored_concepts[:10]:
-            spread = self.kg_brain.predict_downstream(start, max_hops=4)
+            spread = self.brain.predict_downstream(start, max_hops=4)
             for ef in spread.get("effects", []):
                 if ef["hops"] >= 2:
                     pair = (start, ef["concept"])
@@ -508,7 +471,7 @@ class CuriosityExplorer:
         )
 
         self._topic_vec = _unit_vec(self.bridge.embed([anchor_text])[0])
-        concepts_before = len(self.concept_cards)
+        concepts_before = self.brain.num_concepts
         new_concepts_total: list[str] = []
         verified_added = 0
         contradictions_caught = 0
@@ -524,7 +487,7 @@ class CuriosityExplorer:
         # --- LEVEL-2 SCHEMA TRANSFER CHECK (0 LLM chat calls!) ---
         # Before exploring blindly from scratch, check if Monty already induced a
         # higher-level Level-2 causal schema from related prior topics!
-        hyp = self.kg_brain.propose_schema_hypothesis(anchor_text)
+        hyp = self.brain.propose_schema_hypothesis(anchor_text)
         schema_transfer_used = False
         pre_llm_hypothesis: dict[str, Any] | None = None
         if hyp is not None and hyp.matched:
@@ -598,8 +561,8 @@ class CuriosityExplorer:
 
             # Measure Monty's surprise (prediction error) BEFORE updating LTM
             pred_err = (
-                self.kg_brain.agent.prediction_error(task.concept_id, "define", answer)
-                if task.concept_id in self.kg_brain.known_concepts
+                self.brain.prediction_error(task.concept_id, "define", answer)
+                if task.concept_id in self.brain.known_concepts
                 else 1.0
             )
 
@@ -614,14 +577,14 @@ class CuriosityExplorer:
                 )
                 if confirmed:
                     # Promote tentative edge -> Verified Monty Signed LTM!
-                    existing = self.kg_brain.edges.get((src, tgt))
+                    existing = self.brain.edges.get((src, tgt))
                     if existing is not None and existing.polarity != pol:
                         contradictions_caught += 1
                         turn_contra += 1
                         action_taken = f"Quarantined conflict against existing LTM edge {src} -> {tgt}"
                     else:
                         ep_scope = f"explore:{seed_id}"
-                        self.kg_brain.edges[(src, tgt)] = CausalEdge(
+                        self.brain.edges[(src, tgt)] = CausalEdge(
                             source=src,
                             target=tgt,
                             relation=te["relation"],
@@ -643,14 +606,14 @@ class CuriosityExplorer:
                     action_taken = f"REJECTED self-contradicting claim: {src} -> {tgt}"
 
             elif task.drive == "context_probe":
-                self._commit_concept_to_main_ltm(
+                self._commit_concept(
                     task.concept_id, role="context", text=answer, family=family_tag
                 )
                 context_stored = True
                 action_taken = f"Stored context & boundary scope for '{task.concept_id}'"
 
             elif task.drive == "sibling_disambiguate":
-                self._commit_concept_to_main_ltm(
+                self._commit_concept(
                     task.concept_id, role="contrast", text=answer, family=family_tag
                 )
                 action_taken = f"Stored contrast boundary separating {task.concept_id} vs {task.secondary_id}"
@@ -662,7 +625,7 @@ class CuriosityExplorer:
                     if task.drive in ("frontier_gap", "schema_slot_fill")
                     else "antecedent"
                 )
-                is_new = self._commit_concept_to_main_ltm(
+                is_new = self._commit_concept(
                     task.concept_id, role=role_name, text=answer, family=family_tag
                 )
                 if is_new:
@@ -690,8 +653,8 @@ class CuriosityExplorer:
                     raw_tgt = str(e.get("target", "")).strip()
                     s_desc = str(e.get("source_desc") or raw_src).strip()
                     t_desc = str(e.get("target_desc") or raw_tgt).strip()
-                    src = self.kg_brain._canonicalize_entity(raw_src, s_desc)
-                    tgt = self.kg_brain._canonicalize_entity(raw_tgt, t_desc)
+                    src = self.brain._canonicalize_entity(raw_src, s_desc)
+                    tgt = self.brain._canonicalize_entity(raw_tgt, t_desc)
                     if not src or not tgt or src == tgt or src == "unknown_entity" or tgt == "unknown_entity":
                         continue
                     s_type = str(e.get("source_type") or "").strip()
@@ -711,7 +674,7 @@ class CuriosityExplorer:
                         continue
 
                     # Check against already-verified LTM edges for contradiction or reinforcement!
-                    existing = self.kg_brain.edges.get((src, tgt))
+                    existing = self.brain.edges.get((src, tgt))
                     if existing is not None:
                         if existing.polarity != pol:
                             contradictions_caught += 1
@@ -721,25 +684,20 @@ class CuriosityExplorer:
                             # schema mining preserves unbroken paths across shared hubs!
                             existing.support_count += 1
                             ep_scope = f"explore:{seed_id}"
-                            eps = getattr(existing, "episodes", None)
-                            if eps is None:
-                                existing.episodes = [ep_scope]
-                            elif ep_scope not in eps:
-                                eps.append(ep_scope)
-                            smodels = getattr(existing, "source_models", None)
-                            if smodels is None:
-                                existing.source_models = [tutor_model_name]
-                            elif tutor_model_name not in smodels:
-                                smodels.append(tutor_model_name)
-                            self.kg_brain.edges[(src, tgt)] = existing
+                            if ep_scope not in existing.episodes:
+                                existing.episodes.append(ep_scope)
+                            if tutor_model_name not in existing.source_models:
+                                existing.source_models.append(tutor_model_name)
+                            self.brain.edges[(src, tgt)] = existing
                         continue
 
                     # Commit basic node descriptions & IS-A functional types!
                     for nid, ndesc, ntype in ((src, s_desc, s_type), (tgt, t_desc, t_type)):
-                        self.kg_brain.register_concept_type(nid, ntype)
-                        if self._commit_concept_to_main_ltm(
+                        is_new = self._commit_concept(
                             nid, role="identity", text=ndesc, family=family_tag
-                        ):
+                        )
+                        self.brain.register_concept_type(nid, ntype)
+                        if is_new:
                             turn_new.append(nid)
                             new_concepts_total.append(nid)
 
@@ -881,18 +839,18 @@ class CuriosityExplorer:
                     low_gain_streak = 0
 
             # Periodic micro-NREM nap every 6 turns to consolidate newly acquired knowledge!
-            if turn_idx % 6 == 0 and len(self.kg_brain.known_concepts) >= 4:
-                self.kg_brain.run_nrem_sleep()
+            if turn_idx % 6 == 0 and 4 <= self.brain.num_concepts <= _MAX_NAP_CONCEPTS:
+                self.brain.run_nrem_sleep()
                 nrem_naps += 1
 
         # Final consolidation nap + 0-LLM REM Schema Mining!
-        if len(self.kg_brain.known_concepts) >= 4:
-            self.kg_brain.run_nrem_sleep()
+        if 4 <= self.brain.num_concepts <= _MAX_NAP_CONCEPTS:
+            self.brain.run_nrem_sleep()
             nrem_naps += 1
-        schemas_after = self.kg_brain.run_rem_schema_mining()
+        schemas_after = self.brain.run_rem_schema_mining()
 
         if save_path is not None:
-            self.kg_brain.save(save_path)
+            self.brain.save(save_path)
 
         chains = self._discover_new_multihop_chains()
         turns_saved = (
@@ -905,7 +863,7 @@ class CuriosityExplorer:
             max_turns=budget,
             turns_executed=len(turn_logs),
             concepts_before=concepts_before,
-            concepts_after=len(self.concept_cards),
+            concepts_after=self.brain.num_concepts,
             new_concepts_learned=list(dict.fromkeys(new_concepts_total)),
             verified_edges_added=verified_added,
             tentative_edges_remaining=len(self._tentative_edges),

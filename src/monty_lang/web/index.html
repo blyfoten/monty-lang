@@ -328,7 +328,7 @@
   </div>
 
   <div class="controls">
-    <select id="brainSelect" title="Switch loaded Monty brain (.pkl)"></select>
+    <select id="brainSelect" title="Switch loaded Monty brain"></select>
     <button class="sm" onclick="promptSaveFork()" title="Fork and save current brain to runs/brains/">Fork / Save</button>
 
     <div class="mode-toggle" title="Toggle zero-LLM Raw Monty vs Broca verbalizer">
@@ -1248,7 +1248,7 @@ async function runSleep() {
 }
 
 async function promptSaveFork() {
-  const name = prompt('Enter name for forked brain snapshot (saved to runs/brains/<name>.pkl):', 'my_monty_fork');
+  const name = prompt('Enter name for forked brain snapshot (saved to runs/brains/<name>):', 'my_monty_fork');
   if (!name) return;
   try {
     const res = await api('/api/save-fork', 'POST', { name });

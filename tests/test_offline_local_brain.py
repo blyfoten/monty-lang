@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import pickle
 import socket
 import sys
 import threading
@@ -20,7 +19,7 @@ from typer.testing import CliRunner
 
 from monty_lang.cli import app
 from monty_lang.eval.understanding_proof import run_understanding_proof
-from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge import (
     LLMBridge,
     LLMBridgeConfig,
@@ -30,6 +29,7 @@ from monty_lang.llm_bridge import (
 )
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 from monty_lang.pipelines.hive_mind_merge import ForkAssignment
+from monty_lang.storage import CorticalStore
 from monty_lang.web.server import (
     IncompatibleBrainError,
     PlaygroundSession,
@@ -173,7 +173,7 @@ def test_curiosity_never_learns_scripted_mock_answers() -> None:
     explorer = CuriosityExplorer(_bridge())
     with pytest.raises(LocalGenerationUnavailableError, match="teacher LLM"):
         explorer.explore("electric motor", max_turns=2)
-    assert explorer.kg_brain.concept_descs == {}
+    assert dict(explorer.brain.concept_descs) == {}
 
 
 # =============================================================================
@@ -214,7 +214,7 @@ def test_pronouns_and_all_four_reasoning_routes(session: PlaygroundSession) -> N
     assert diagnosis["organ"] == "root_cause_diagnosis"
     assert diagnosis["brain_trace"]["root_levers"][0]["cause_concept"] == "vortel_ring"
     fix = _ask(session, "And how do I fix it?")
-    assert fix["brain_trace"]["resolved_text"] == "And how do I fix auger_speed?"
+    assert fix["brain_trace"]["recalled"][0]["concept"] == "auger_speed"
     assert "INCREASE 'vortel_ring'" in fix["reply"]
 
     competing = _ask(session, "Compare solar heater and cryo chiller")
@@ -281,13 +281,12 @@ def test_broca_toggle_cannot_reach_an_llm(session: PlaygroundSession) -> None:
 
 
 def test_understanding_brain_shares_the_query_embedding_space(session: PlaygroundSession) -> None:
-    session._ensure_kg_brain()
+    session._ensure_demo()
     assert session.understanding_summary is not None
     assert len(session.understanding_summary.fused_entities) == 4
-    kg = session.kg_brain
-    assert kg is not None
+    kg = session.brain
     assert kg.bridge is session.bridge
-    assert "vortel_ring" in kg.agent.known_concepts  # imprinted, not just merged symbolically
+    assert kg.store.vectors_of(["vortel_ring"])["vortel_ring"]  # imprinted, not just symbols
     concept, _ = kg.ground_concept(kg.concept_descs["turbine_rpm"])
     assert concept == "turbine_rpm"
 
@@ -330,16 +329,13 @@ def test_http_chat_with_the_network_blocked(session: PlaygroundSession) -> None:
 
 
 def test_hive_fork_without_a_teacher_is_refused() -> None:
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
     from monty_lang.pipelines.hive_mind_merge import run_sparse_hive_mind_merge
 
     bridge = _bridge()
     with pytest.raises(LocalGenerationUnavailableError, match="teacher LLM"):
         run_sparse_hive_mind_merge(
             embed_bridge=bridge,
-            base_agent=SparseSDRMontyAgent(bridge, num_lms=1, subspace_dim=48),
-            base_kg=ConnectedMontyBrain(bridge, num_lms=1, subspace_dim=48),
-            concept_cards={},
+            brain=CorticalBrain(bridge, num_lms=1, subspace_dim=48),
             assignments=[ForkAssignment(fork_id="a", topic="motors")],
         )
 
@@ -357,11 +353,10 @@ def test_brains_from_other_embedding_spaces_are_refused(tmp_path: Path) -> None:
 
     local.teach_concept(name="krell_prism", family="x", facts={"define": "a quartz prism"})
     saved = local.save_fork("local_brain")["saved_path"]
-    with open(saved, "rb") as f:
-        assert pickle.load(f)["meta"]["backend"] == "local"
+    assert CorticalStore.read_encoder(saved).backend == "local"
     again = PlaygroundSession(LLMBridgeConfig(backend="local"), runs_root=tmp_path)
     assert again.brain_path == saved
-    assert again.agent.known_concepts == ["krell_prism"]
+    assert list(again.brain.known_concepts) == ["krell_prism"]
     with pytest.raises(IncompatibleBrainError):
         mock.load_brain(saved)
 

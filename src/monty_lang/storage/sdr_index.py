@@ -12,8 +12,8 @@ from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
+from scipy import sparse
 
-from monty_lang.storage.metadata import fsync_file
 from monty_lang.storage.quantized_memmap import RowFilter, open_readonly_array
 
 _ROWS_DTYPE = np.dtype("<i4")
@@ -135,14 +135,7 @@ class SDRIndexBuilder:
                 inv_rows[cursors[sorted_bits] + rank_in_run] = flat_rows[order]
                 cursors += counts
             inv_rows.flush()
-            del inv_rows
-        for name in (
-            "sdr_bits.u16.mmap",
-            "sdr_valid.u8.mmap",
-            "inv_offsets.i64.mmap",
-            "inv_rows.i32.mmap",
-        ):
-            fsync_file(self.directory / name)
+            del inv_rows, bits, valid
         return total
 
     def close(self) -> None:
@@ -183,38 +176,23 @@ class MmapSDRIndex:
         row_filter: RowFilter | None = None,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
         """Return up to ``top_k`` ``(rows, shared_bit_counts)``, best overlap first."""
-        lists = [
-            self._rows[lo:hi]
-            for lo, hi in zip(
-                self._offsets[query_bits].tolist(),
-                self._offsets[query_bits + 1].tolist(),
-                strict=True,
-            )
-            if hi > lo
-        ]
-        if not lists or top_k <= 0:
+        if top_k <= 0 or self.num_rows == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-        hits = np.concatenate(lists)
-        if hits.size * 8 < self.num_rows:
-            # Sorting only the hits avoids touching a counter for every stored concept.
-            hits.sort()
-            starts = np.flatnonzero(np.concatenate(([True], hits[1:] != hits[:-1])))
-            all_rows = hits[starts].astype(np.int64)
-            all_counts = np.diff(starts, append=hits.size)
-        else:
-            all_rows, all_counts = None, np.bincount(hits, minlength=self.num_rows)
-        # Most hits share a single bit by chance. Look at those only if the rest cannot fill top_k.
-        for least in (3, 2, 1):
-            found = np.flatnonzero(all_counts >= least)
-            if least > 1 and found.size < top_k:
-                continue
-            rows = found if all_rows is None else all_rows[found]
-            counts = all_counts[found]
-            if row_filter is not None:
-                keep = row_filter(rows)
-                rows, counts = rows[keep], counts[keep]
-            if rows.size >= top_k:
-                break
+        # The hit counts are a sparse matrix-vector product: one column per looked-up bit, holding
+        # its posting list. A row has one bit per band, so a count never exceeds sdr_k (64) and
+        # fits a byte, and scanning a million bytes costs far less than sorting the hits.
+        starts, ends = self._offsets[query_bits], self._offsets[query_bits + 1]
+        hits = np.concatenate(
+            [self._rows[lo:hi] for lo, hi in zip(starts.tolist(), ends.tolist(), strict=True)]
+            or [np.empty(0, dtype=np.int32)]
+        )
+        columns = np.concatenate([[0], np.cumsum(ends - starts)]).astype(np.int32)
+        lookup = sparse.csc_array(
+            (np.ones(hits.size, dtype=np.uint8), hits, columns),
+            shape=(self.num_rows, query_bits.size),
+        )
+        counter = lookup @ np.ones(query_bits.size, dtype=np.uint8)
+        rows, counts = self._best(counter, top_k, row_filter)
         if top_k < rows.size:
             # Everything above the cutoff count, then the lowest row IDs at the cutoff itself.
             part = np.argpartition(counts, -top_k)[-top_k:]
@@ -224,3 +202,22 @@ class MmapSDRIndex:
             rows, counts = rows[part], counts[part]
         order = np.lexsort((rows, -counts))
         return rows[order], counts[order]
+
+    @staticmethod
+    def _best(
+        counter: npt.NDArray[np.uint8], top_k: int, row_filter: RowFilter | None
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+        """Rows with the highest counts: at least ``top_k`` of them unless fewer match at all.
+
+        Most hits share a bit or two by chance, so start high and lower the bar only as needed.
+        """
+        for least in (12, 6, 4, 3, 2, 1):
+            enough = counter >= least
+            if least > 1 and np.count_nonzero(enough) < top_k:
+                continue
+            rows = np.flatnonzero(enough)
+            if row_filter is not None:
+                rows = rows[row_filter(rows)]
+            if rows.size >= top_k:
+                break
+        return rows, counter[rows].astype(np.int64)

@@ -1,7 +1,6 @@
 """Real-World 10,000+ Concept Brain Builder (Open English WordNet 2024 + Monty Curriculum).
 
-Builds a massive, genuinely knowledgeable, chat-ready **Sparse SDR Monty Brain**
-(``monty_10k_real_brain.pkl``) combining:
+Builds a chat-ready brain directory combining:
   1. Up to **9,500+ real English concepts** extracted directly from **Open English
      WordNet 2024** (definitions, usage examples, hypernym categories, meronym
      parts, and domain tags — zero synthetic filler!).
@@ -9,17 +8,13 @@ Builds a massive, genuinely knowledgeable, chat-ready **Sparse SDR Monty Brain**
      64 confusable-concept benchmark bank & 32 invented Truth-Serum concepts).
   3. **6 exact SymPy mechanical/math laws** with daytime + action-conditioned
      REM tactile surface normals (both ``scale_up`` and ``scale_down``!).
-  4. **O(N) Minicolumn-Bucket Sparse NREM Sleep** across all 10,000+ concepts.
-  5. **Bundled Zero-LLM SymPy Motor Solver** so the unified Playground loads one
-     single ~110 MB ``.pkl`` brain and can chat, verify physics, solve math, and
-     reason across 10,000+ real topics in ~15 ms/query!
+  4. NREM sleep, which centers every role and merges the hot delta into the mapped base.
 """
 
 from __future__ import annotations
 
 import gzip
 import json
-import pickle
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -31,19 +26,14 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from monty_lang.envs.brain_builder import bank_recall, disk_mb, teach_items, teach_laws
 from monty_lang.envs.concept_bank_64 import CONCEPT_BANK_64, STRESS_ROLES
-from monty_lang.envs.curriculum_500 import EXTRA_NOVEL_TRUTH_SERUM, _slugify
-from monty_lang.envs.sympy_verifier import (
-    MECHANICAL_MATH_LAWS,
-    PERTURBATION_UP_ROLE,
-)
-from monty_lang.learning.sleep import REM_DREAM_SCENARIOS, SleepConsolidator
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+from monty_lang.envs.curriculum_500 import EXTRA_NOVEL_TRUTH_SERUM
+from monty_lang.envs.sympy_verifier import MECHANICAL_MATH_LAWS
+from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.sleep import REM_DREAM_SCENARIOS
 from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.pipelines.motor_math_agent import (
-    MotorMathAgent,
-    build_training_problems,
-)
+from monty_lang.naming import slugify as _slugify
 
 # High-value everyday, scientific, engineering, and conceptual WordNet domains
 _PRIORITY_LEXFILES = {
@@ -90,6 +80,7 @@ class Real10kBuildReport:
     sdr_size: int
     sdr_k: int
     nrem_sleep_sec: float
+    nrem_roles_centered: int
     nrem_planes_built: int
     eval_64_recall_4step: float
     eval_64_margin: float
@@ -293,7 +284,7 @@ def build_real_10k_monty_brain(
     wordnet_xml_gz: str | Path = Path("runs/corpora/english-wordnet-2024.xml.gz"),
     curriculum_json: str | Path = Path("runs/brains/monty_500_brain.concepts.json"),
     target_total: int = 10000,
-    output_path: str | Path = Path("runs/brains/monty_10k_real_brain.pkl"),
+    output_path: str | Path = Path("runs/brains/monty_10k_real_brain"),
     num_lms: int = 3,
     subspace_dim: int = 128,
     sdr_size: int = 2048,
@@ -302,10 +293,10 @@ def build_real_10k_monty_brain(
     seed: int = 42,
     max_workers: int = 6,
 ) -> Real10kBuildReport:
-    """Build a chat-ready 10,000+ real-world concept Sparse SDR Monty Brain Bundle."""
+    """Build a chat-ready 10,000+ real-world concept Monty brain directory."""
     t0 = time.perf_counter()
-    out_pkl = Path(output_path)
-    out_pkl.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(output_path)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
     sub_d = min(subspace_dim, bridge.config.embedding_dim)
 
     # 1. Load existing 500-concept curriculum (64 bank + 32 novel truth-serum + 16 STEM domains)
@@ -387,8 +378,8 @@ def build_real_10k_monty_brain(
 
     vec_map = _embed_all_parallel(bridge, all_texts, batch_size=96, max_workers=max_workers)
 
-    # 4. Ingest everything into SparseSDRMontyAgent (1-shot vectorized ingestion!)
-    agent = SparseSDRMontyAgent(
+    # 4. Teach, sleep, and test in a scratch brain; the output appears only once it is complete
+    brain = CorticalBrain(
         bridge,
         num_lms=num_lms,
         subspace_dim=sub_d,
@@ -397,190 +388,37 @@ def build_real_10k_monty_brain(
         candidate_k=candidate_k,
         seed=seed,
     )
-
-    concept_cards: dict[str, dict[str, Any]] = {}
-
-    # 4a) Ingest all curriculum + WordNet concepts on shared ('define', 'parts') roles
-    all_base = curr_items + wn_items
-    base_names = [x["name"] for x in all_base]
-    base_roles = {
-        "define": np.vstack([vec_map[x["define"]] for x in all_base]),
-        "parts": np.vstack([vec_map[x["parts"]] for x in all_base]),
-    }
-    agent.ingest_batch(base_names, base_roles, edge_pairs=[("define", "parts")])
-
-    # 4b) Also ingest rich ('cause', 'effect') roles for curriculum concepts
-    ce_items = [x for x in curr_items if x.get("cause") and x.get("effect")]
-    if ce_items:
-        agent.ingest_batch(
-            [x["name"] for x in ce_items],
-            {
-                "cause": np.vstack([vec_map[x["cause"]] for x in ce_items]),
-                "effect": np.vstack([vec_map[x["effect"]] for x in ce_items]),
-            },
-            edge_pairs=[("cause", "effect")],
+    try:
+        teach_items(brain, [*curr_items, *wn_items], vec_map)
+        teach_laws(brain)
+        centered, planes_built, nrem_sec = brain.run_sparse_nrem(
+            top_k_siblings=1, neighbor_pool=96, min_collision_sim=0.35
         )
-
-    for x in all_base:
-        facts = {"define": x["define"], "parts": x["parts"]}
-        if x.get("cause"):
-            facts["cause"] = x["cause"]
-        if x.get("effect"):
-            facts["effect"] = x["effect"]
-        concept_cards[x["name"]] = {
-            "family": x["family"],
-            "is_novel": bool(x.get("is_novel", False)),
-            "facts": facts,
-        }
-
-    # 4c) Ingest the 6 exact SymPy mechanical/math laws + daytime & REM action-conditioned tactile planes!
-    for law_id, law in MECHANICAL_MATH_LAWS.items():
-        agent.ingest_batch(
-            [law_id],
-            {
-                "define": vec_map[law.initial_define].reshape(1, -1),
-                "boundary": vec_map[law.true_boundary].reshape(1, -1),
-                PERTURBATION_UP_ROLE: vec_map[law.true_perturbation].reshape(1, -1),
-            },
+        recall = bank_recall(brain, vec_map)
+        brain.save(out_dir)
+        return Real10kBuildReport(
+            output_path=str(out_dir),
+            total_concepts=brain.num_concepts,
+            wordnet_concepts=len(wn_items),
+            curriculum_concepts=len(curr_items),
+            novel_concepts=brain.store.count("novel"),
+            sympy_laws=len(MECHANICAL_MATH_LAWS),
+            domains_count=len(brain.store.families()),
+            embedding_dim=bridge.config.embedding_dim,
+            subspace_dim=sub_d,
+            num_lms=num_lms,
+            sdr_size=sdr_size,
+            sdr_k=sdr_k,
+            nrem_sleep_sec=nrem_sec,
+            nrem_roles_centered=centered,
+            nrem_planes_built=planes_built,
+            eval_64_recall_4step=recall.accuracy,
+            eval_64_margin=recall.margin,
+            mean_query_ms=recall.ms_per_concept,
+            pruning_pct=recall.pruning_pct,
+            ram_mb=brain.memory_mb(),
+            disk_mb=disk_mb(out_dir),
+            build_seconds=round(time.perf_counter() - t0, 2),
         )
-        # Lock daytime tactile plane (true_perturbation vs initial_misconception)
-        for lm in agent.lms:
-            lm.refine_from_feedback(
-                law_id,
-                PERTURBATION_UP_ROLE,
-                vec_map[law.true_perturbation],
-                accepted=False,
-                rejected_embedding=vec_map[law.initial_misconception],
-            )
-            # Lock action-conditioned REM tactile planes (scale_up & scale_down!)
-            for slot_role, t_dream, f_dream in REM_DREAM_SCENARIOS.get(law_id, []):
-                lm.refine_from_feedback(
-                    law_id,
-                    slot_role,
-                    vec_map[t_dream],
-                    accepted=False,
-                    rejected_embedding=vec_map[f_dream],
-                )
-        concept_cards[law_id] = {
-            "family": f"sympy_{law.domain}",
-            "is_novel": False,
-            "equation": law.equation_str,
-            "facts": {
-                "define": law.initial_define,
-                PERTURBATION_UP_ROLE: law.true_perturbation,
-                "boundary": law.true_boundary,
-            },
-        }
-
-    # 5. Run O(N) Minicolumn-Bucket Sparse NREM Sleep across all 10,000+ concepts!
-    _, planes_built, nrem_sec = agent.run_sparse_nrem(
-        top_k_siblings=1, neighbor_pool=96, min_collision_sim=0.35
-    )
-
-    # 6. Benchmark held-out 64-concept recall & latency INSIDE the real 10,000-concept brain!
-    hits: list[float] = []
-    margins: list[float] = []
-    checked: list[int] = []
-    t_eval = time.perf_counter()
-    for c in CONCEPT_BANK_64:
-        agent.start_episode()
-        snap = None
-        for r in STRESS_ROLES:
-            snap = agent.step_embedding(r, vec_map[c.eval[r]], use_sparse_index=True)
-            checked.append(agent.lms[0]._last_candidates_checked)
-        assert snap is not None
-        hits.append(1.0 if snap.top_concept == c.name else 0.0)
-        margins.append(snap.margin)
-    mean_ms = (time.perf_counter() - t_eval) * 1000.0 / float(len(CONCEPT_BANK_64))
-    pruning_pct = max(
-        0.0, 100.0 * (1.0 - float(np.mean(checked)) / float(max(agent.num_concepts, 1)))
-    )
-
-    # 7. Bundle pre-trained Zero-LLM SymPy Motor Solver!
-    motor = MotorMathAgent(bridge, num_lms=num_lms, seed=seed)
-    train_probs = build_training_problems()
-    for _ in range(2):
-        for prob in train_probs:
-            motor.learn_from_episode(prob)
-    SleepConsolidator().run_nrem(motor.agent, top_k_siblings=3, min_collision_sim=0.10)
-    motor_payload = {
-        "ltms": [lm.ltm for lm in motor.agent.lms],
-        "role_mean_biases": [lm.role_mean_bias for lm in motor.agent.lms],
-        "sibling_planes": [lm.sibling_planes for lm in motor.agent.lms],
-        "subspace_dim": motor.subspace_dim,
-        "num_lms": num_lms,
-        "seed": seed,
-    }
-
-    # 8. Persist unified Sparse SDR Brain Bundle (.pkl) cleanly!
-    lm_blobs = []
-    for lm in agent.lms:
-        roles_blob = {}
-        for r, st in lm._roles.items():
-            roles_blob[r] = {
-                "row_to_cid": st.row_to_cid,
-                "vectors": st.vectors,
-                "sdr_idx": st.sdr_idx,
-                "sib_midpoints": st.sib_midpoints,
-                "sib_normals": st.sib_normals,
-                "sib_counts": st.sib_counts,
-            }
-        lm_blobs.append(
-            {
-                "id_to_name": lm.id_to_name,
-                "roles": roles_blob,
-                "role_mean_bias": lm.role_mean_bias,
-                "edges": lm._edges,
-                "tactile_planes": lm.tactile_planes,
-                "boundary_vecs": lm.boundary_vecs,
-            }
-        )
-
-    payload: dict[str, Any] = {
-        "format": "sparse_sdr_v1",
-        "meta": {
-            "embedding_dim": bridge.config.embedding_dim,
-            "subspace_dim": sub_d,
-            "num_lms": num_lms,
-            "sdr_size": sdr_size,
-            "sdr_k": sdr_k,
-            "candidate_k": candidate_k,
-            "seed": seed,
-            "embedding_model": bridge.config.embedding_model,
-            "backend": bridge.config.backend,
-        },
-        "lms": lm_blobs,
-        "concept_cards": concept_cards,
-        "dream_links": [],
-        "motor_solver": motor_payload,
-    }
-    with out_pkl.open("wb") as f:
-        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-    disk_mb = round(out_pkl.stat().st_size / (1024.0 * 1024.0), 2)
-    novel_count = sum(1 for m in concept_cards.values() if m.get("is_novel"))
-    domains = {m["family"] for m in concept_cards.values()}
-
-    return Real10kBuildReport(
-        output_path=str(out_pkl),
-        total_concepts=agent.num_concepts,
-        wordnet_concepts=len(wn_items),
-        curriculum_concepts=len(curr_items),
-        novel_concepts=novel_count,
-        sympy_laws=len(MECHANICAL_MATH_LAWS),
-        domains_count=len(domains),
-        embedding_dim=bridge.config.embedding_dim,
-        subspace_dim=sub_d,
-        num_lms=num_lms,
-        sdr_size=sdr_size,
-        sdr_k=sdr_k,
-        nrem_sleep_sec=nrem_sec,
-        nrem_planes_built=planes_built,
-        eval_64_recall_4step=round(float(np.mean(hits)), 4),
-        eval_64_margin=round(float(np.mean(margins)), 3),
-        mean_query_ms=round(mean_ms, 2),
-        pruning_pct=round(pruning_pct, 2),
-        ram_mb=agent.memory_mb(),
-        disk_mb=disk_mb,
-        build_seconds=round(time.perf_counter() - t0, 2),
-    )
+    finally:
+        brain.close()

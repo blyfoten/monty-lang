@@ -123,7 +123,12 @@ class LLMBridge:
             else:
                 self._local_encoder = onnx
         if self._local_encoder is None:
-            self._local_encoder = WordSDRSemanticFoldingEncoder(seed=self.config.seed)
+            model = self.config.word_sdr_model
+            self._local_encoder = (
+                WordSDRSemanticFoldingEncoder.load(model)
+                if model
+                else WordSDRSemanticFoldingEncoder(seed=self.config.seed)
+            )
         # Build the projection matrix now; otherwise the first query pays for it.
         self._local_encoder.encode(["warm up"], self.config.embedding_dim)
 

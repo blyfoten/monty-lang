@@ -8,10 +8,9 @@ Encoders included:
     encoder inspired by Numenta / Cortical.io SDRs. Assigns deterministic sparse
     binary fingerprints in a large SDR space (default 2048 bits, ~1.5% active)
     to lexical features (words, stems, boundary character n-grams, word
-    bigrams), folds semantic context via optional corpus co-occurrence
-    (``fit``) plus a modest built-in semantic context lexicon, and projects the
-    sparse SDR into any requested dense dimension via a deterministic seeded
-    random projection.
+    bigrams) and projects the sparse SDR into any requested dense dimension via
+    a deterministic seeded random projection. Word meaning is learned only from
+    unsupervised corpus co-occurrence (``fit``); there is no synonym table.
   - ``LocalONNXEncoder``: Optional adapter for local ONNX Runtime embedding
     models (e.g. MiniLM / BGE / E5 exported via Optimum). Imports
     ``onnxruntime`` and ``tokenizers`` lazily so core Monty-Lang stays free of
@@ -26,8 +25,10 @@ import os
 import re
 import time
 import unicodedata
-from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+import zipfile
+from array import array
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -41,6 +42,7 @@ __all__ = [
     "WordSDRSemanticFoldingEncoder",
     "benchmark_encoder",
     "get_local_encoder",
+    "word_sdr_digest",
 ]
 
 
@@ -123,7 +125,7 @@ def _l2_normalize_rows(mat: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 
 
 # ---------------------------------------------------------------------------
-# Tokenization, light morphological stemming, and modest semantic context table
+# Tokenization and light morphological stemming
 # ---------------------------------------------------------------------------
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -293,185 +295,6 @@ def _light_stem(word: str) -> str:
     return w
 
 
-# Modest general + Monty-Lang domain semantic context groups.
-# Each group acts as a shared semantic context SDR folded into its member stems,
-# analogous to Cortical.io's shared semantic context tiles.
-_BUILTIN_SEMANTIC_CONTEXTS: dict[str, tuple[str, ...]] = {
-    "upward_change": (
-        "increase", "rise", "grow", "climb", "surge", "elevate", "escalate",
-        "boost", "expand", "amplify", "heighten", "raise", "gain", "swell",
-        "upward", "spike", "ascend", "accelerate", "strengthen",
-    ),
-    "downward_change": (
-        "decrease", "drop", "fall", "decline", "reduce", "shrink", "lower",
-        "dim", "dip", "plunge", "contract", "weaken", "suppress", "dampen",
-        "diminish", "sink", "downward", "descend", "decelerate", "fade",
-    ),
-    "causality": (
-        "cause", "trigger", "produce", "induce", "drive", "lead", "generate",
-        "create", "yield", "result", "provoke", "initiate", "effect",
-        "outcome", "consequence", "reason", "origin", "because", "therefore",
-    ),
-    "thermal_heat": (
-        "temperature", "heat", "thermal", "warm", "hot", "boil", "scald",
-        "steam", "melt", "burn", "furnace", "flame", "degree", "thermos",
-        "piping", "fever", "simmer", "bake",
-    ),
-    "thermal_cold": (
-        "cold", "cool", "chill", "freeze", "ice", "frost", "arctic", "glacial",
-        "frigid", "quench", "chilly", "winter", "snow", "subzero",
-    ),
-    "rotation_spin": (
-        "rotate", "spin", "turn", "revolve", "whirl", "turbine", "auger",
-        "vane", "rotor", "shaft", "axle", "wheel", "gear", "spiral", "screw",
-        "torque", "rpm",
-    ),
-    "speed_fast": (
-        "fast", "quick", "rapid", "swift", "brisk", "speed", "velocity",
-        "rate", "pace", "haste", "hurry", "instant", "immediately", "sudden",
-        "sharp", "steep",
-    ),
-    "speed_slow": (
-        "slow", "sluggish", "gradual", "steady", "crawl", "delay", "lag",
-        "gentle", "calm", "idle", "pause",
-    ),
-    "size_large": (
-        "big", "large", "huge", "vast", "massive", "great", "heavy", "broad",
-        "wide", "major", "high", "strong", "intense", "deep", "thick", "dense",
-        "tall", "enormous", "giant",
-    ),
-    "size_small": (
-        "small", "tiny", "little", "minor", "slight", "narrow", "light", "low",
-        "weak", "mild", "faint", "thin", "shallow", "short", "sparse", "mini",
-    ),
-    "pressure_force": (
-        "pressure", "force", "stress", "tension", "compress", "squeeze",
-        "push", "thrust", "hydraulic", "pneumatic", "pulse", "load", "strain",
-        "pump", "suction", "vacuum",
-    ),
-    "fluid_flow": (
-        "flow", "stream", "fluid", "liquid", "water", "broth", "soup", "tea",
-        "beverage", "drink", "current", "conduit", "pipe", "channel", "drain",
-        "tank", "vessel", "bowl", "basin", "reservoir", "pour", "flood",
-        "tidal", "marine", "ocean", "sea", "salinity", "salt",
-    ),
-    "air_weather": (
-        "wind", "air", "gust", "gale", "breeze", "mist", "fog", "vapor", "gas",
-        "atmosphere", "weather", "coastal", "storm", "squall", "rain",
-        "moisture", "humidity", "damp",
-    ),
-    "acoustic_sound": (
-        "sound", "hum", "tone", "acoustic", "horn", "foghorn", "beacon",
-        "chime", "echo", "resonate", "noise", "loud", "bass", "whistle",
-        "alarm", "warning", "hear", "audio",
-    ),
-    "silence_quiet": (
-        "silent", "quiet", "mute", "hush", "still", "inaudible", "whisper",
-    ),
-    "light_optics": (
-        "light", "glow", "lumen", "bright", "shine", "beam", "lens", "mirror",
-        "optic", "laser", "visible", "lamp", "lighthouse", "solar", "flash",
-        "radiant", "illuminate",
-    ),
-    "dark_obscure": (
-        "dark", "shadow", "obscure", "invisible", "blind", "murky", "cloudy",
-    ),
-    "biology_ecology": (
-        "plant", "moss", "kelp", "bloom", "blossom", "orchard", "fruit",
-        "apple", "pear", "cherry", "tree", "bee", "beehive", "hive", "honey",
-        "pollinate", "crop", "harvest", "farm", "soil", "biofilm", "colony",
-        "insect", "growth", "cultivate", "marine", "greenhouse",
-    ),
-    "mechanical_parts": (
-        "part", "component", "wall", "chamber", "valve", "gate", "handle",
-        "grip", "blade", "coil", "sensor", "switch", "frame", "housing",
-        "baffle", "intake", "spout", "jacket", "lining", "reed", "motor",
-        "engine", "machine", "device", "instrument",
-    ),
-    "materials": (
-        "metal", "brass", "bronze", "steel", "copper", "iron", "ceramic",
-        "clay", "earthenware", "glass", "wood", "cedar", "stone", "rock",
-        "sand", "plastic", "silicon", "fiber", "electric", "battery",
-    ),
-    "containment_block": (
-        "block", "stop", "halt", "shut", "close", "seal", "trap", "hold",
-        "contain", "isolate", "quarantine", "prevent", "inhibit", "barrier",
-        "shield", "lock", "clamp", "ban",
-    ),
-    "opening_transfer": (
-        "open", "release", "vent", "discharge", "emit", "allow", "enable",
-        "pass", "transfer", "transmit", "deliver", "send", "move", "carry",
-        "conduct", "absorb",
-    ),
-    "finance_exchange": (
-        "pact", "treaty", "contract", "agreement", "loan", "credit", "debt",
-        "bond", "mortgage", "share", "cooperative", "mutual", "trade", "swap",
-        "exchange", "payment", "fee", "cash", "money", "capital", "interest",
-        "principal", "borrow", "lend", "investor", "insurer", "escrow",
-        "collateral", "asset", "property", "price", "tariff", "split", "divide",
-    ),
-    "navigation_motion": (
-        "travel", "steer", "navigate", "ship", "boat", "trawler", "reef",
-        "cliff", "path", "route", "trajectory", "offshore", "harbor", "port",
-        "chase", "pursue", "run", "walk", "fly", "climb",
-    ),
-    "cognition_language": (
-        "concept", "idea", "schema", "memory", "knowledge", "learn", "infer",
-        "reason", "predict", "question", "answer", "explain", "define",
-        "contrast", "contradict", "rumor", "verify", "proof", "model",
-        "language", "word", "sentence", "meaning", "semantic",
-    ),
-    "spatial_upper": (
-        "top", "rooftop", "upper", "above", "over", "peak", "summit", "overhead",
-    ),
-    "spatial_lower": (
-        "bottom", "lower", "seabed", "under", "beneath", "underground", "floor",
-        "base", "below",
-    ),
-    "time_duration": (
-        "time", "second", "minute", "hour", "day", "month", "year", "season",
-        "spring", "autumn", "summer", "winter", "early", "late", "brief",
-        "periodic", "schedule", "continuous", "long", "short",
-    ),
-}
-
-# Bipolar semantic axes linking antonymous concept groups so opposites repel
-# rather than accidentally collapsing under shared context words.
-_CONCEPT_POLARITY: dict[str, tuple[str, float]] = {
-    "upward_change": ("change_dir", 1.0),
-    "downward_change": ("change_dir", -1.0),
-    "thermal_heat": ("thermal_dir", 1.0),
-    "thermal_cold": ("thermal_dir", -1.0),
-    "speed_fast": ("speed_dir", 1.0),
-    "speed_slow": ("speed_dir", -1.0),
-    "size_large": ("size_dir", 1.0),
-    "size_small": ("size_dir", -1.0),
-    "acoustic_sound": ("sound_dir", 1.0),
-    "silence_quiet": ("sound_dir", -1.0),
-    "light_optics": ("light_dir", 1.0),
-    "dark_obscure": ("light_dir", -1.0),
-    "opening_transfer": ("gate_dir", 1.0),
-    "containment_block": ("gate_dir", -1.0),
-    "spatial_upper": ("vertical_dir", 1.0),
-    "spatial_lower": ("vertical_dir", -1.0),
-}
-
-
-def _build_stem_to_concepts() -> dict[str, tuple[str, ...]]:
-    mapping: dict[str, list[str]] = defaultdict(list)
-    for concept_name, words in _BUILTIN_SEMANTIC_CONTEXTS.items():
-        for word in words:
-            stem = _light_stem(word)
-            if concept_name not in mapping[stem]:
-                mapping[stem].append(concept_name)
-            if concept_name not in mapping[word]:
-                mapping[word].append(concept_name)
-    return {k: tuple(v) for k, v in mapping.items()}
-
-
-_STEM_TO_CONCEPTS: dict[str, tuple[str, ...]] = _build_stem_to_concepts()
-
-
 def _tokenize(text: str, max_tokens: int) -> list[str]:
     """Normalize unicode, split snake_case/camelCase/punctuation, return lowercased tokens."""
     if not text:
@@ -510,24 +333,18 @@ class WordSDRSemanticFoldingEncoder:
     """Biologically inspired Semantic Folding SDR encoder (pure NumPy + stdlib).
 
     How it works:
-      1. **Sparse SDR Space**: Every lexical feature (word, stem, boundary
-         character 3–5-grams, word bigrams) and every semantic context group is
-         mapped deterministically (via ``hashlib.blake2b``) to ``active_bits``
-         active bit positions inside a large sparse binary space of width
-         ``sdr_size`` (default 2048 bits, ~1.56% sparsity).
-      2. **Semantic Folding**:
-         - Built-in general/domain semantic context groups fold shared context
-           bits into synonyms and paraphrases (e.g. ``temperature``/``heat``,
-           ``increase``/``rise``, ``decrease``/``drop``).
-         - Calling :meth:`fit` on a corpus folds sliding-window co-occurrence
-           contexts for every observed stem and sparsifies via k-WTA, so new
-           domain words used in similar contexts acquire overlapping SDRs.
-      3. **Dense Projection**: Projects the real-valued, sublinear-TF /
-         IDF-weighted sparse SDR to any requested dense ``dim`` via a
-         deterministic seeded Gaussian random projection (column-centered, which
-         cancels chance bit collisions between unrelated texts), then L2-normalizes.
-         Per-token sparse SDRs are cached, and each text is projected only once, so
-         even a query made of never-seen words stays within a few milliseconds.
+      1. **Sparse SDR space**: every lexical feature (word, stem, boundary character
+         3-5-grams, word bigrams) maps deterministically (``hashlib.blake2b``) to
+         ``active_bits`` positions in a sparse binary space of width ``sdr_size``.
+      2. **Semantic folding**: :meth:`fit` learns from raw text which stems occur in similar
+         contexts (positive pointwise mutual information, reduced to its leading axes) and
+         gives them overlapping k-winner-take-all SDRs. Nothing about meaning is hand-written:
+         an unfitted encoder only sees spelling. Like all distributional models it places
+         opposites ("rise", "fall") close together; direction lives in the synapses instead.
+      3. **Dense projection**: the TF/IDF-weighted SDR is projected to any dense ``dim`` with a
+         seeded Gaussian matrix (column-centered, which cancels chance bit collisions between
+         unrelated texts) and L2-normalized. Token SDRs are cached, so even a query of
+         never-seen words takes a few milliseconds.
     """
 
     name: str = "word_sdr_semantic_folding"
@@ -540,9 +357,9 @@ class WordSDRSemanticFoldingEncoder:
         seed: int = 42,
         ngram_range: tuple[int, int] = (3, 5),
         use_bigrams: bool = True,
-        use_builtin_semantics: bool = True,
         window_size: int = 4,
-        folded_active_bits: int = 48,
+        folded_active_bits: int = 96,
+        semantic_axes: int = 200,
         max_tokens: int = 2048,
         max_cache_entries: int = 10_000,
         corpus: Sequence[str] | None = None,
@@ -562,16 +379,15 @@ class WordSDRSemanticFoldingEncoder:
         self.seed = seed
         self.ngram_range = ngram_range
         self.use_bigrams = use_bigrams
-        self.use_builtin_semantics = use_builtin_semantics
         self.window_size = window_size
         self.folded_active_bits = min(folded_active_bits, sdr_size - 1)
+        self.semantic_axes = semantic_axes
         self.max_tokens = max_tokens
         self.max_cache_entries = max_cache_entries
 
         # Corpus-fitted semantic folding state
         self._folded_sdrs: dict[str, npt.NDArray[np.intp]] = {}
         self._idf: dict[str, float] = {}
-        self._default_oov_idf: float = 1.0
         self._num_fitted_docs: int = 0
 
         # Lazy caches
@@ -586,92 +402,152 @@ class WordSDRSemanticFoldingEncoder:
 
     # -- Corpus co-occurrence semantic folding --
 
-    def fit(self, corpus: Sequence[str]) -> WordSDRSemanticFoldingEncoder:
-        """Fit context co-occurrence SDR fingerprints and IDF weights from a corpus.
+    def fit(self, corpus: Iterable[str], *, min_count: int | None = None) -> WordSDRSemanticFoldingEncoder:
+        """Learn word meaning and IDF weights from raw text, without any labels.
 
-        For each content stem observed in ``corpus``, accumulates the sparse
-        fingerprints of neighboring stems within ``+/- window_size`` tokens
-        (distance- and IDF-weighted), then applies k-Winner-Take-All (k-WTA)
-        sparsification to obtain a binary folded SDR of ``folded_active_bits``
-        active positions. Words appearing in similar contexts acquire
-        overlapping SDRs.
+        Counts which stems occur within ``window_size`` words of each other, weights the counts by
+        positive pointwise mutual information, keeps the leading axes of that matrix, and turns
+        each stem's position into a binary SDR of ``folded_active_bits`` winners. Stems seen fewer
+        than ``min_count`` times (default: 1 for small corpora, 3 above 5,000 texts) are left out.
         """
-        doc_stems: list[list[str]] = []
-        df: Counter[str] = Counter()
-
+        vocabulary: dict[str, int] = {}
+        flat, lengths = array("i"), array("i")
         for text in corpus:
-            tokens = _tokenize(text, self.max_tokens)
             stems = [
                 _light_stem(t)
-                for t in tokens
+                for t in _tokenize(text, self.max_tokens)
                 if t not in _STOPWORDS and t not in _NEGATION_WORDS and len(t) > 1
             ]
-            if not stems:
-                continue
-            doc_stems.append(stems)
-            for s in set(stems):
-                df[s] += 1
-
-        n_docs = len(doc_stems)
-        self._num_fitted_docs = n_docs
-        if n_docs == 0:
-            self._folded_sdrs.clear()
-            self._idf.clear()
-            self._default_oov_idf = 1.0
-            self._token_sdr_cache.clear()
+            if stems:
+                flat.extend(vocabulary.setdefault(s, len(vocabulary)) for s in stems)
+                lengths.append(len(stems))
+        self._folded_sdrs, self._idf = {}, {}
+        self._num_fitted_docs = len(lengths)
+        self._token_sdr_cache.clear()
+        if not vocabulary:
             return self
 
-        self._idf = {
-            stem: math.log((1.0 + n_docs) / (1.0 + count)) + 1.0
-            for stem, count in df.items()
-        }
-        self._default_oov_idf = min(math.log(1.0 + n_docs) + 1.0, 3.5)
+        tokens = np.frombuffer(flat, dtype=np.int32).astype(np.int64)
+        docs = np.repeat(np.arange(len(lengths)), np.frombuffer(lengths, dtype=np.int32))
+        size = len(vocabulary)
+        seen_in = np.unique(docs * size + tokens) % size
+        df = np.bincount(seen_in, minlength=size)
+        # 0.1 for a stem found in every text, 1 for one never seen.
+        rarity = 1.0 - np.log1p(df) / math.log(1.0 + len(lengths))
+        names = list(vocabulary)
+        # Single precision, as saved, so a loaded model gives identical vectors.
+        self._idf = dict(zip(names, np.maximum(rarity, 0.1).astype(np.float32).tolist(), strict=True))
 
-        # Accumulate weighted co-occurrence context vectors in SDR space
-        accum: dict[str, npt.NDArray[np.float64]] = {}
-        ctx_indices: dict[str, npt.NDArray[np.intp]] = {}
-
-        for stem in df:
-            ctx_indices[stem] = self._get_feature_indices(f"cctx:{stem}")
-
-        win = max(1, self.window_size)
-        for stems in doc_stems:
-            n_tok = len(stems)
-            if n_tok < 2:
-                continue
-            for i, target in enumerate(stems):
-                acc = accum.get(target)
-                if acc is None:
-                    acc = np.zeros(self.sdr_size, dtype=np.float64)
-                    accum[target] = acc
-                left = max(0, i - win)
-                right = min(n_tok, i + win + 1)
-                for j in range(left, right):
-                    if j == i:
-                        continue
-                    neighbor = stems[j]
-                    if neighbor == target:
-                        continue
-                    dist_w = 1.0 / float(abs(i - j))
-                    weight = dist_w * self._idf.get(neighbor, 1.0)
-                    acc[ctx_indices[neighbor]] += weight
-
-        # k-WTA sparsification -> compact binary folded SDR indices per stem
-        k = self.folded_active_bits
-        folded: dict[str, npt.NDArray[np.intp]] = {}
-        for stem, acc in accum.items():
-            nnz = int(np.count_nonzero(acc > 0.0))
-            if nnz == 0:
-                continue
-            k_eff = min(k, nnz)
-            # Deterministic tie-breaking via tiny stable index ramp
-            scores = acc + np.arange(self.sdr_size, dtype=np.float64) * 1e-12
-            top_idx = np.argpartition(scores, -k_eff)[-k_eff:]
-            folded[stem] = np.sort(top_idx).astype(np.intp)
-
-        self._folded_sdrs = folded
-        self._token_sdr_cache.clear()
+        if min_count is None:
+            min_count = 3 if len(lengths) > 5000 else 1
+        kept = np.flatnonzero(np.bincount(tokens, minlength=size) >= min_count)
+        place = np.full(size, -1, dtype=np.int64)
+        place[kept] = np.arange(kept.size)
+        vectors = self._context_vectors(place[tokens], docs, kept.size)
+        if vectors is None:
+            return self
+        planes = _seeded_projection_matrix(vectors.shape[1], self.sdr_size, self.seed, tag="fold")
+        for start in range(0, kept.size, 4096):
+            part = vectors[start : start + 4096]
+            top = np.argpartition(part @ planes, -self.folded_active_bits, axis=1)
+            winners = np.sort(top[:, -self.folded_active_bits :], axis=1)
+            for row, bits in enumerate(winners):
+                if part[row].any():
+                    self._folded_sdrs[names[kept[start + row]]] = bits.astype(np.intp)
         return self
+
+    def _context_vectors(
+        self, tokens: npt.NDArray[np.int64], docs: npt.NDArray[np.int64], size: int
+    ) -> npt.NDArray[np.float64] | None:
+        """Unit position of every stem in the leading axes of the PPMI co-occurrence matrix."""
+        from scipy import sparse
+        from scipy.sparse.linalg import svds
+
+        counts = sparse.csr_matrix((size, size), dtype=np.float64)
+        for gap in range(1, max(1, self.window_size) + 1):
+            left, right = tokens[:-gap], tokens[gap:]
+            ok = (docs[:-gap] == docs[gap:]) & (left >= 0) & (right >= 0) & (left != right)
+            pair = (np.full(int(ok.sum()), 1.0 / gap), (left[ok], right[ok]))
+            counts = counts + sparse.csr_matrix(pair, shape=(size, size))
+        counts = counts + counts.T
+        if counts.nnz == 0:
+            return None
+        # Smoothing the context distribution keeps rare contexts from dominating.
+        rows = np.asarray(counts.sum(axis=1)).ravel()
+        context = rows**0.75
+        context /= context.sum()
+        pairs = counts.tocoo()
+        pmi = np.log(pairs.data / (rows[pairs.row] * context[pairs.col]))
+        keep = pmi > 0
+        ppmi = sparse.csr_matrix((pmi[keep], (pairs.row[keep], pairs.col[keep])), shape=(size, size))
+        axes = min(self.semantic_axes, size - 1)
+        if size <= 1000:
+            u, scale, _ = np.linalg.svd(ppmi.toarray())
+            u, scale = u[:, :axes], scale[:axes]
+        else:
+            u, scale, _ = svds(ppmi, k=axes, v0=np.ones(size), random_state=self.seed)
+        vectors = _l2_normalize_rows(u * np.sqrt(scale))
+        known = vectors.any(axis=1)
+        # What all words share says nothing about any of them.
+        vectors[known] -= vectors[known].mean(axis=0)
+        return _l2_normalize_rows(vectors)
+
+    def save(self, path: str | Path) -> str:
+        """Write the fitted state to one ``.npz`` file and return its digest."""
+        if not self._folded_sdrs:
+            raise ValueError("Nothing to save: call fit() on a corpus first.")
+        names = sorted(self._idf)
+        text = "\n".join(names)
+        idf = np.array([self._idf[n] for n in names], dtype=np.float32)
+        folded = np.zeros((len(names), self.folded_active_bits), dtype=np.uint16)
+        has = np.zeros(len(names), dtype=np.bool_)
+        for i, name in enumerate(names):
+            if name in self._folded_sdrs:
+                folded[i], has[i] = self._folded_sdrs[name], True
+        settings = [self.sdr_size, self.active_bits, self.folded_active_bits, self.seed]
+        digest = hashlib.blake2b(digest_size=5)
+        for part in (text.encode(), idf.tobytes(), folded.tobytes(), str(settings).encode()):
+            digest.update(part)
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        with tmp.open("wb") as f:
+            np.savez_compressed(
+                f, digest=np.array(digest.hexdigest()), settings=np.array(settings),
+                docs=np.array(self._num_fitted_docs), idf=idf, folded=folded[has], has=has,
+                stems=np.frombuffer(text.encode(), dtype=np.uint8),
+            )
+        os.replace(tmp, target)
+        return digest.hexdigest()
+
+    @classmethod
+    def load(cls, path: str | Path) -> WordSDRSemanticFoldingEncoder:
+        """Load an encoder fitted earlier. The seed and SDR sizes come from the file."""
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                size, active, folded, seed = (int(v) for v in data["settings"])
+                encoder = cls(
+                    sdr_size=size, active_bits=active, folded_active_bits=folded, seed=seed
+                )
+                names = data["stems"].tobytes().decode().split("\n")
+                encoder._num_fitted_docs = int(data["docs"])
+                encoder._idf = dict(zip(names, data["idf"].tolist(), strict=True))
+                learned = [n for n, has in zip(names, data["has"], strict=True) if has]
+                encoder._folded_sdrs = dict(
+                    zip(learned, data["folded"].astype(np.intp), strict=True)
+                )
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            raise LocalEncoderUnavailableError(f"Cannot load Word-SDR model '{path}': {exc}") from exc
+        return encoder
+
+    @property
+    def is_fitted(self) -> bool:
+        return bool(self._folded_sdrs)
+
+    @property
+    def fit_summary(self) -> dict[str, int]:
+        """How much text the encoder learned from (all zero if unfitted)."""
+        return {"texts": self._num_fitted_docs, "stems": len(self._folded_sdrs)}
 
     # -- Core SDR & projection helpers --
 
@@ -723,33 +599,6 @@ class WordSDRSemanticFoldingEncoder:
             ng_weight = (0.95 * neg_scale * inv_sqrt_k) / math.sqrt(float(len(ngrams)))
             for ng in ngrams:
                 terms.append((self._get_feature_indices(f"g:{ng}"), ng_weight))
-
-        # Built-in semantic context folding + bipolar opposition axes
-        if self.use_builtin_semantics:
-            concepts = _STEM_TO_CONCEPTS.get(stem) or _STEM_TO_CONCEPTS.get(word)
-            if concepts:
-                ctx_prefix = "neg_ctx" if negated else "ctx"
-                ctx_weight = (2.6 * inv_sqrt_k) / math.sqrt(float(len(concepts)))
-                seen_axes: set[str] = set()
-                for concept in concepts:
-                    terms.append(
-                        (
-                            self._get_feature_indices(f"{ctx_prefix}:{concept}"),
-                            ctx_weight,
-                        )
-                    )
-                    pol = _CONCEPT_POLARITY.get(concept)
-                    if pol is not None:
-                        axis, sign = pol
-                        if axis not in seen_axes:
-                            seen_axes.add(axis)
-                            signed = -sign if negated else sign
-                            terms.append(
-                                (
-                                    self._get_feature_indices(f"pol:{axis}"),
-                                    1.4 * signed * inv_sqrt_k,
-                                )
-                            )
 
         # Corpus co-occurrence folded SDR (from fit())
         folded_idx = self._folded_sdrs.get(stem)
@@ -806,9 +655,7 @@ class WordSDRSemanticFoldingEncoder:
         return content
 
     def _stem_idf(self, stem: str) -> float:
-        if not self._idf:
-            return 1.0
-        return self._idf.get(stem, self._default_oov_idf)
+        return self._idf.get(stem, 1.0)
 
     # -- Public encoding API --
 
@@ -1127,6 +974,15 @@ def get_local_encoder(kind: str = "sdr", **kwargs: Any) -> LocalEncoder:
     raise ValueError(
         f"Unknown local encoder kind {kind!r}. Supported kinds: {', '.join(supported)}"
     )
+
+
+def word_sdr_digest(path: str | Path) -> str:
+    """Digest of a fitted Word-SDR file, read without loading the model."""
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            return str(data["digest"])
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise LocalEncoderUnavailableError(f"Cannot load Word-SDR model '{path}': {exc}") from exc
 
 
 def benchmark_encoder(

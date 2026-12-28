@@ -1,51 +1,49 @@
-"""Scalable cortical store: SQLite concept cards plus memory-mapped vectors and a delta buffer.
+"""One brain directory: mapped prototypes and synapses, a flat symbol table, and a hot delta.
 
-Write path: one SQLite transaction stores the card and the quantized vector (in the ``delta``
-table), then the vector becomes searchable in memory. Base files are never modified.
+Write path: one transaction becomes one checksummed frame appended to the hot log, then becomes
+visible in memory. Mapped base files are never modified.
 
-Read path: base segment (memory-mapped) + delta buffer (in RAM), with superseded and deleted base
+Read path: base segment (memory-mapped) + hot overlay (in RAM), with superseded and deleted base
 rows masked out.
 
-Compaction: merges both into a new segment directory while reads and writes continue, then
-publishes it by updating the active-segment pointer and clearing the merged delta rows in one
-SQLite transaction. SQLite is the only source of truth, so a crash at any point leaves either the
-old state or the new one; leftover directories are removed on the next open.
+Compaction (run by NREM sleep, or automatically): rolls to a fresh log, merges the frozen overlay
+with the base into a new segment directory while reads and writes continue, then publishes it by
+atomically replacing ``manifest.json``. The manifest is the only source of truth, so a crash at any
+point leaves either the old state or the new one; leftovers are removed on the next open.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import shutil
-import sqlite3
+import tempfile
 import threading
 import time
+import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Self
 
 import numpy as np
 import numpy.typing as npt
 
-from monty_lang.storage.concept_db import (
-    ConceptDB,
-    ConceptRecord,
-    Durability,
-    EdgeRecord,
-    token_key,
-)
 from monty_lang.storage.delta import DeltaBuffer, DeltaView
+from monty_lang.storage.hot_log import HotLog, Op, read_frames
 from monty_lang.storage.metadata import (
+    FORMAT_VERSION,
     EncoderMetadata,
-    IncompatibleVectorSpaceError,
     StorageCorruptionError,
     StorageError,
     StoreLockedError,
     fsync_file,
 )
+from monty_lang.storage.overlay import DEAD, LEVEL2, NOVEL, Node, Overlay
 from monty_lang.storage.quantized_memmap import (
     CODE_DTYPES,
     QuantizedRows,
@@ -57,21 +55,29 @@ from monty_lang.storage.quantized_memmap import (
     top_k_rows,
     validate_matrix,
 )
+from monty_lang.storage.records import ConceptRecord, EdgeRecord
 from monty_lang.storage.sdr_index import SDR65kEncoder
 from monty_lang.storage.segment import (
     MAX_ROLES,
+    NODE_FILES,
     ROLE_BITS,
+    Cortex,
     Segment,
     SegmentWriter,
     make_key,
 )
+from monty_lang.storage.synapses import Synapse, Synapses
 
 logger = logging.getLogger(__name__)
 
 SearchMode = Literal["auto", "sdr", "exact"]
+# full: every commit survives power loss. normal: survives a process crash. none: scratch brains.
+Durability = Literal["full", "normal", "none"]
 
-DB_NAME = "cortex.sqlite"
+MANIFEST = "manifest.json"
 DEFAULT_ROLE = "define"
+# Prototype roles of Level-2 schema columns. Level-1 searches never return them.
+LEVEL2_ROLES = ("schema_components", "schema_topic")
 DEFAULT_COMPACT_ROWS = 20_000
 
 # Below this many rows an exact scan is as fast as the SDR index, so ``auto`` just scans.
@@ -84,6 +90,8 @@ _SDR_LADDER = ((1, 0.88), (3, 0.72))
 _SDR_PROBES = 3
 _SDR_CANDIDATES = 512
 _MERGE_ROWS = 8192
+_SOURCE = "\x1f"  # prefix of alias entries that hold a corpus source key
+_NAME, _EXTRA, _TACTILE = "@name", "@extra", "@tactile"
 
 
 class SearchHit(NamedTuple):
@@ -96,6 +104,7 @@ class _Snapshot(NamedTuple):
     segment: Segment | None
     dead: npt.NDArray[np.int64]  # sorted base rows replaced or deleted by the delta
     delta: DeltaView
+    hot: Overlay
 
 
 @dataclass(frozen=True)
@@ -124,10 +133,25 @@ def _lock_file(path: Path) -> int | None:
     return fd
 
 
-class CorticalStore:
-    """Thread-safe store for 100k-1M concepts. One writer handle, any number of readers.
+def _write_atomically(path: Path, text: str, *, sync: bool) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    if sync:
+        fsync_file(tmp)
+    os.replace(tmp, path)
+    if sync:
+        fsync_file(path.parent)
 
-    A read-only handle sees cards live but vectors as of when it was opened.
+
+def _log_name(number: int) -> str:
+    return f"hot_{number:08d}.log"
+
+
+class CorticalStore:
+    """Thread-safe brain memory for up to millions of concepts.
+
+    One writer handle, any number of readers. A read-only handle is a consistent snapshot of the
+    moment it was opened; :meth:`refresh` moves it forward.
     """
 
     def __init__(
@@ -137,46 +161,44 @@ class CorticalStore:
         read_only: bool = False,
         durability: Durability = "full",
         compact_rows: int | None = DEFAULT_COMPACT_ROWS,
-        _create: EncoderMetadata | None = None,
     ) -> None:
         self.path = Path(path)
         self.read_only = read_only
         self.compact_rows = compact_rows
         self.last_compaction_error: Exception | None = None
+        self._sync = durability == "full"
         self._segments_dir = self.path / "segments"
         self._mem_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._compact_lock = threading.Lock()
         self._compactor: threading.Thread | None = None
         self._retry_compaction_at = 0.0
         self._closed = False
+        self._owner: int | None = None  # thread of the open transaction
+        # Counts changes per kind ("vec", "syn", "hier", ...), so that callers can cache.
+        self.revisions: Counter[str] = Counter()
+        self._ops: list[Op] = []
+        self._blob = bytearray()
+        self._log: HotLog | None = None
         # Tests set this to interrupt compaction at a named step.
         self._fault_hook: Callable[[str], None] = lambda step: None
 
         self._lock_fd = None if read_only else _lock_file(self.path / "LOCK")
         try:
-            self._db = ConceptDB(
-                self.path / DB_NAME,
-                read_only=read_only,
-                create=_create is not None,
-                durability=durability,
+            self.encoder = self.read_encoder(self.path)
+            self._row_bytes = (
+                self.encoder.embedding_dim * CODE_DTYPES[self.encoder.quantization].itemsize + 8
             )
-        except BaseException:
-            self._release_lock()
-            raise
-        try:
-            if _create is not None:
-                self._db.set_meta("encoder", json.dumps(_create.to_dict()))
-            self.encoder = self._load_encoder()
             self._sdr = SDR65kEncoder(
                 dim=self.encoder.embedding_dim,
                 sdr_bits=self.encoder.sdr_bits,
                 sdr_k=self.encoder.sdr_k,
                 seed=self.encoder.sdr_seed,
             )
-            self._load_state()
+            self.refresh()
             if not read_only:
                 self._remove_orphans()
-                if self._staged_only:
+                if self._hot.staged:
                     self.compact()
         except BaseException:
             self.close()
@@ -186,22 +208,53 @@ class CorticalStore:
 
     @staticmethod
     def is_store(path: str | Path) -> bool:
-        return (Path(path) / DB_NAME).is_file()
+        return (Path(path) / MANIFEST).is_file()
 
     @classmethod
     def create(cls, path: str | Path, encoder: EncoderMetadata, **kwargs: Any) -> Self:
-        """Create an empty store. Refuses to touch a directory that already holds one."""
+        """Create an empty brain. Refuses to touch a directory that already holds something."""
         root = Path(path)
         if root.exists() and (not root.is_dir() or any(root.iterdir())):
             raise FileExistsError(f"'{root}' already exists and is not an empty directory.")
         (root / "segments").mkdir(parents=True, exist_ok=True)
-        return cls(root, _create=encoder, **kwargs)
+        manifest = {
+            "format": "monty-cortical-brain", "version": FORMAT_VERSION, "generation": 0,
+            "segment": "", "first_log": 1, "encoder": encoder.to_dict(),
+        }
+        _write_atomically(
+            root / MANIFEST, json.dumps(manifest, indent=2),
+            sync=kwargs.get("durability", "full") == "full",
+        )
+        return cls(root, **kwargs)
+
+    @classmethod
+    def ephemeral(cls, encoder: EncoderMetadata, **kwargs: Any) -> Self:
+        """A scratch brain in a temporary directory that disappears with the object."""
+        root = Path(tempfile.mkdtemp(prefix="monty_brain_"))
+        return cls.create(root, encoder, durability="none", **kwargs)._temporary(root)
+
+    def _temporary(self, root: Path) -> Self:
+        weakref.finalize(self, shutil.rmtree, root, ignore_errors=True)
+        return self
+
+    def scratch_fork(self) -> CorticalStore:
+        """A copy-on-write fork that disappears with the returned object."""
+        try:  # hard links need the same filesystem
+            root = Path(tempfile.mkdtemp(prefix=".monty_fork_", dir=self.path.absolute().parent))
+        except OSError:
+            root = Path(tempfile.mkdtemp(prefix="monty_fork_"))
+        try:
+            opened = CorticalStore(self.fork(root / "brain"), durability="none")
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        return opened._temporary(root)
 
     @classmethod
     def open(
         cls, path: str | Path, *, encoder: EncoderMetadata | None = None, **kwargs: Any
     ) -> Self:
-        """Open an existing store, refusing an ``encoder`` from another vector space."""
+        """Open an existing brain, refusing an ``encoder`` from another vector space."""
         if not cls.is_store(path):
             raise FileNotFoundError(f"No cortical store at '{path}'.")
         if encoder is not None:
@@ -210,96 +263,113 @@ class CorticalStore:
         return cls(path, **kwargs)
 
     @staticmethod
-    def read_encoder(path: str | Path) -> EncoderMetadata:
-        """Read a store's vector-space description without opening its vectors."""
-        db = ConceptDB(Path(path) / DB_NAME, read_only=True, create=False, durability="full")
+    def _read_manifest(path: Path) -> dict[str, Any]:
         try:
-            raw = db.get_meta("encoder")
-        finally:
-            db.close()
-        if raw is None:
-            raise StorageCorruptionError(f"Store '{path}' has no encoder metadata.")
-        return EncoderMetadata.from_dict(json.loads(raw))
+            manifest = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+            version = manifest["version"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StorageCorruptionError(f"Unreadable manifest in '{path}': {exc}") from exc
+        if version != FORMAT_VERSION:
+            raise StorageCorruptionError(
+                f"Unsupported brain format {version} in '{path}' (expected {FORMAT_VERSION})."
+            )
+        return dict(manifest)
 
-    def _load_encoder(self) -> EncoderMetadata:
-        raw = self._db.get_meta("encoder")
-        if raw is None:
-            raise StorageCorruptionError(f"Store '{self.path}' has no encoder metadata.")
-        return EncoderMetadata.from_dict(json.loads(raw))
+    @classmethod
+    def read_encoder(cls, path: str | Path) -> EncoderMetadata:
+        """Read a brain's vector-space description without opening its vectors."""
+        return EncoderMetadata.from_dict(cls._read_manifest(Path(path)).get("encoder", {}))
 
-    def _load_state(self) -> None:
-        """Map the active segment and replay the durable delta."""
+    def refresh(self) -> None:
+        """Load the newest published state. Called on open; useful later on read-only handles."""
         for attempt in range(5):
             try:
-                self._load_state_once()
+                self._load()
                 return
-            except StorageCorruptionError:
+            except (StorageCorruptionError, FileNotFoundError):
                 # A writer may have replaced the segment between our two reads.
                 if not self.read_only or attempt == 4:
                     raise
                 time.sleep(0.05)
 
-    def _load_state_once(self) -> None:
-        with self._db.reader() as conn:
-            if not conn.in_transaction:
-                conn.execute("BEGIN")
-            meta = dict(
-                conn.execute("SELECT key, value FROM meta WHERE key IN ('segment', 'generation')")
-            )
-            self._roles = dict(conn.execute("SELECT name, code FROM roles"))
-            n_delta, self._seq = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM delta"
-            ).fetchone()
-            # An interrupted bulk ingest can leave more delta rows than belong in memory.
-            limit = 4 * (self.compact_rows or DEFAULT_COMPACT_ROWS)
-            self._staged_only = not self.read_only and n_delta > limit
-            rows = (
-                []
-                if self._staged_only
-                else conn.execute(
-                    "SELECT key, codes, scale, norm FROM delta ORDER BY key"
-                ).fetchall()
-            )
-        name = meta.get("segment", "")
+    def _load(self) -> None:
+        manifest = self._read_manifest(self.path)
+        name = manifest["segment"]
         segment = Segment(self._segments_dir / name, self.encoder) if name else None
-        keys, data, live = self._decode_delta(rows)
-        delta = DeltaBuffer.from_rows(
-            keys, dequantize(data.codes, data.scales), data.norms, live
+        first = int(manifest["first_log"])
+        numbers = sorted(
+            n for p in self.path.glob("hot_*.log") if (n := int(p.stem.removeprefix("hot_"))) >= first
         )
-        dead = segment.rows_for_keys(keys) if segment else np.empty(0, dtype=np.int64)
-        with self._mem_lock:
-            self._generation = int(meta.get("generation", 0))
-            self._segment, self._delta, self._dead = segment, delta, dead
+        hot = Overlay(segment.cortex if segment else Cortex.empty())
+        end = 0
+        for number in numbers:
+            end = 0
+            for ops, offset, data, end in read_frames(self.path / _log_name(number)):
+                self._replay(hot, ops, data, number, offset)
+        limit = 4 * (self.compact_rows or DEFAULT_COMPACT_ROWS)
+        if self.read_only or len(hot.staged) <= limit:
+            hot.staged.clear()  # few enough to search from RAM
+        state = self._searchable(segment, hot)
+        with self._write_lock:
+            if not self.read_only:
+                self._log_number = numbers[-1] if numbers else first
+                self._log = HotLog(self.path / _log_name(self._log_number), sync=self._sync)
+                if self._log.size > end:
+                    self._log.truncate(end)  # a frame cut short by a crash
+            self._manifest = manifest
+            self._swap(*state, hot)
 
-    def _decode_delta(
-        self, rows: Sequence[tuple[int, bytes | None, float, float]]
-    ) -> tuple[npt.NDArray[np.int64], QuantizedRows, npt.NDArray[np.bool_]]:
-        dtype = CODE_DTYPES[self.encoder.quantization]
-        dim = self.encoder.embedding_dim
-        blank = bytes(dim * dtype.itemsize)
-        raw = b"".join(blank if r[1] is None else r[1] for r in rows)
-        try:
-            codes = np.frombuffer(raw, dtype=dtype).reshape(len(rows), dim)
-        except ValueError as exc:
-            raise StorageCorruptionError("A delta row has the wrong vector size.") from exc
-        return (
-            np.array([r[0] for r in rows], dtype=np.int64),
-            QuantizedRows(
-                codes,
-                np.array([r[2] or 0.0 for r in rows], dtype=np.float32),
-                np.array([r[3] or 0.0 for r in rows], dtype=np.float32),
-            ),
-            np.array([r[1] is not None for r in rows], dtype=np.bool_),
-        )
+    @staticmethod
+    def _replay(hot: Overlay, ops: list[Op], data: Any, number: int, offset: int) -> None:
+        blob = memoryview(data)[offset:]
+        for op in ops:
+            hot.apply(op, blob, number, offset)
+        hot.commit()
+
+    def _searchable(
+        self, segment: Segment | None, hot: Overlay
+    ) -> tuple[Segment | None, npt.NDArray[np.int64], DeltaBuffer]:
+        """Load the overlay's vectors into RAM and mask the base rows they replace."""
+        keys = np.array(sorted(k for k in hot.vectors if k not in hot.staged), dtype=np.int64)
+        live = np.array([hot.vectors[k] is not None for k in keys.tolist()], dtype=np.bool_)
+        rows = self._read_rows(hot, keys)
+        delta = DeltaBuffer.from_rows(keys, dequantize(rows.codes, rows.scales), rows.norms, live)
+        dead = segment.rows_for_keys(keys) if segment else np.empty(0, dtype=np.int64)
+        return segment, dead, delta
+
+    def _swap(
+        self, segment: Segment | None, dead: npt.NDArray[np.int64], delta: DeltaBuffer, hot: Overlay
+    ) -> None:
+        with self._mem_lock:
+            self._segment, self._dead, self._delta, self._hot = segment, dead, delta, hot
+
+    def _read_rows(self, hot: Overlay, keys: npt.NDArray[np.int64]) -> QuantizedRows:
+        """Quantized rows from the hot logs; deleted keys come back as zeros."""
+        dtype, dim = CODE_DTYPES[self.encoder.quantization], self.encoder.embedding_dim
+        raw = np.zeros((keys.size, self._row_bytes), dtype=np.uint8)
+        by_log: dict[int, list[tuple[int, int]]] = {}
+        for i, key in enumerate(keys.tolist()):
+            place = hot.vectors[key]
+            if place is not None:
+                by_log.setdefault(place[0], []).append((i, place[1]))
+        for number, places in by_log.items():
+            data = np.memmap(self.path / _log_name(number), dtype=np.uint8, mode="r")
+            into, starts = np.array(places, dtype=np.int64).T
+            raw[into] = data[starts[:, None] + np.arange(self._row_bytes)]
+        tail = raw[:, -8:].copy().view("<f4")
+        codes = raw[:, :-8].copy().view(dtype).reshape(keys.size, dim)
+        return QuantizedRows(codes, tail[:, 0], tail[:, 1])
 
     def _remove_orphans(self) -> None:
-        """Delete segment directories that no committed state refers to."""
-        active = self._segment.directory.name if self._segment else None
+        """Delete segments and logs that the manifest does not refer to."""
         self._segments_dir.mkdir(exist_ok=True)
         for entry in self._segments_dir.iterdir():
-            if entry.is_dir() and entry.name != active and entry.name.startswith("seg_"):
+            if entry.is_dir() and entry.name != self._manifest["segment"] and entry.name.startswith("seg_"):
                 logger.info("Removing unreferenced segment %s", entry)
                 shutil.rmtree(entry, ignore_errors=True)
+        for entry in self.path.glob("hot_*.log"):
+            if int(entry.stem.removeprefix("hot_")) < self._manifest["first_log"]:
+                entry.unlink(missing_ok=True)
 
     def _release_lock(self) -> None:
         if self._lock_fd is not None:
@@ -311,14 +381,15 @@ class CorticalStore:
         compactor = self._compactor
         if compactor is not None and compactor is not threading.current_thread():
             compactor.join()
-        with self._compact_lock, self._db.write_lock:
+        with self._compact_lock, self._write_lock:
             self._closed = True
             with self._mem_lock:
                 # Searches already running keep their own references to the mapped files.
                 self._segment = None
                 self._dead = np.empty(0, dtype=np.int64)
                 self._delta = DeltaBuffer(1)
-            self._db.close()
+            if self._log is not None:
+                self._log.close()
             self._release_lock()
 
     def __enter__(self) -> Self:
@@ -327,28 +398,72 @@ class CorticalStore:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    # -- writes --------------------------------------------------------------------------------
+    # -- transactions --------------------------------------------------------------------------
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Group several writes into one atomic, durable commit."""
-        with self._db.write_lock:
-            if self._db.in_transaction:
+        """Group several writes into one atomic, durable commit. Nested calls join the outer one."""
+        if self.read_only:
+            raise StorageError("The cortical store was opened read-only.")
+        with self._write_lock:
+            if self._closed or self._log is None:
+                raise StorageError("The cortical store is closed.")
+            if self._owner is not None:
                 yield
                 return
-            # Compaction swaps these only under the write lock, so they are stable in here.
-            dead, roles = self._dead, self._roles
+            dead = self._dead
+            self._owner = threading.get_ident()
             try:
-                with self._db.transaction():
-                    yield
+                yield
+                if self._ops:
+                    offset = self._log.append(self._ops, bytes(self._blob))
+                    for op in self._ops:
+                        if op[0] == "vec":
+                            self._hot.locate(op, self._log_number, offset)
             except BaseException:
+                self._hot.rollback()
+                self.revisions.update(op[0] for op in self._ops)
+                self.revisions["hier"] += 1
                 with self._mem_lock:
                     self._delta.rollback()
-                    self._dead, self._roles = dead, roles
+                    self._dead = dead
                 raise
+            finally:
+                self._ops, self._blob = [], bytearray()
+                self._owner = None
+            self._hot.commit()
             with self._mem_lock:
                 self._delta.commit()
             self._maybe_autocompact()
+
+    def _do(self, *op: Any) -> None:
+        """Apply one operation and queue it for the log. Must run inside a transaction."""
+        assert self._log is not None
+        entry = list(op)
+        self._ops.append(entry)
+        level2 = op[0] in ("syn", "unsyn") and op[1] == 1
+        self.revisions["hier" if level2 else op[0]] += 1
+        # Log offsets are relative to the frame's blob, whose place is known only at commit.
+        self._hot.apply(entry, self._blob, self._log_number, 0)
+
+    def _tag(self, text: str) -> int:
+        found = self._hot.tag_id(text)
+        if found is None:
+            found = self._hot.next_tag
+            self._do("tag", found, text)
+        return found
+
+    def _role_code(self, table: str, role: str) -> int:
+        codes = self._hot.roles if table == "vector" else self._hot.trace_roles
+        code = codes.get(role)
+        if code is None:
+            code = len(codes)
+            if code >= MAX_ROLES:
+                raise StorageError(f"A store supports at most {MAX_ROLES} roles.")
+            self._do("role", table, code, role)
+        return code
+
+    # -- writing concepts ----------------------------------------------------------------------
 
     def upsert(
         self,
@@ -364,8 +479,12 @@ class CorticalStore:
         replace_facts: bool = False,
         aliases: Iterable[str] = (),
         extra: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Create or update one concept. Arguments left as ``None`` keep their stored value."""
+        level2: bool = False,
+    ) -> int:
+        """Create or update one concept and return its ID. ``None`` keeps the stored value.
+
+        ``description`` and ``facts`` are optional verbatim traces, kept only so they can be quoted.
+        """
         if not concept_id:
             raise ValueError("concept_id must be non-empty.")
         dim = self.encoder.embedding_dim
@@ -373,74 +492,86 @@ class CorticalStore:
             role: validate_matrix(np.asarray(v)[None, :], dim, name=f"vector '{role}'")
             for role, v in (vectors or {}).items()
         }
-        facts = dict(facts or {})
-        if "define" in facts:
-            description = facts.pop("define")
-        columns = {
-            "description": description,
-            "name": name,
-            "family": family,
-            "concept_type": concept_type,
-            "is_novel": None if is_novel is None else int(is_novel),
-            "extra": None if extra is None else json.dumps(dict(extra)),
-        }
-        changed = {k: v for k, v in columns.items() if v is not None}
-        with self.transaction(), self._db.transaction() as conn:
-            row = conn.execute("SELECT id FROM concepts WHERE cid=?", (concept_id,)).fetchone()
-            if row is None:
-                changed = {"name": concept_id, **changed}
-                names = ["cid", "token_key", *changed]
-                row_id = conn.execute(
-                    f"INSERT INTO concepts ({','.join(names)})"
-                    f" VALUES ({','.join('?' * len(names))})",
-                    [concept_id, token_key(concept_id), *changed.values()],
-                ).lastrowid
-                assert row_id is not None
-            else:
-                row_id = row[0]
-                if changed:
-                    sets = ",".join(f"{k}=?" for k in changed)
-                    conn.execute(
-                        f"UPDATE concepts SET {sets} WHERE id=?", [*changed.values(), row_id]
-                    )
+        texts = dict(facts or {})
+        if description is not None:
+            texts.setdefault(DEFAULT_ROLE, description)
+        with self.transaction():
+            concept = self._put_node(concept_id, family, concept_type, is_novel, level2=level2)
             if replace_facts:
-                conn.execute("DELETE FROM facts WHERE concept_id=?", (row_id,))
-            conn.executemany(
-                "INSERT OR REPLACE INTO facts VALUES (?,?,?)",
-                [(row_id, role, text) for role, text in facts.items()],
-            )
-            conn.executemany(
-                "INSERT OR IGNORE INTO aliases VALUES (?,?)", [(a, concept_id) for a in aliases]
-            )
+                internal = {self._hot.trace_roles.get(r) for r in (_NAME, _EXTRA, _TACTILE)}
+                for code in self._hot.traces_of(concept):
+                    if code not in internal:
+                        self._do("trace", make_key(concept, code), None, 0)
+            if name is not None:
+                texts[_NAME] = "" if name == concept_id else name
+            if extra is not None:
+                texts[_EXTRA] = json.dumps(dict(extra)) if extra else ""
+            self._put_traces(concept, texts)
+            for alias in aliases:
+                self._do("alias", alias, concept)
             for role, mat in mats.items():
-                key = make_key(row_id, self._role_code(conn, role))
+                key = make_key(concept, self._role_code("vector", role))
                 rows = quantize(mat, self.encoder.quantization)
-                self._stage(conn, np.array([key]), rows)
-                self._apply(key, dequantize(rows.codes, rows.scales)[0], float(rows.norms[0]))
+                self._stage(np.array([key]), rows, staged=False)
+                self._apply_vector(key, dequantize(rows.codes, rows.scales)[0], float(rows.norms[0]))
+        return concept
+
+    def _put_node(
+        self, label: str, family: str | None, kind: str | None, novel: bool | None, *, level2: bool = False
+    ) -> int:
+        concept = self._hot.id_of(label)
+        if concept is None:
+            concept = self._hot.next_id
+            flags = NOVEL * bool(novel) | LEVEL2 * level2
+            self._do(
+                "new", concept, label, self._tag("custom" if family is None else family),
+                self._tag(kind or ""), flags,
+            )
+            return concept
+        old = self._hot.node(concept)
+        assert old is not None
+        new = Node(
+            old.family if family is None else self._tag(family),
+            old.kind if kind is None else self._tag(kind),
+            old.flags if novel is None else (old.flags & ~NOVEL) | NOVEL * bool(novel),
+        )
+        if new != old:
+            self._do("node", concept, *new)
+        return concept
+
+    def _put_traces(self, concept: int, texts: Mapping[str, str | bytes]) -> None:
+        """Store verbatim traces; an empty one removes what was there."""
+        for role, text in texts.items():
+            data = text.encode() if isinstance(text, str) else text
+            code = self._hot.trace_roles.get(role)
+            if not data and (code is None or code not in self._hot.traces_of(concept)):
+                continue
+            key = make_key(concept, self._role_code("trace", role))
+            start = len(self._blob)
+            self._blob += data
+            self._do("trace", key, start if data else None, len(data))
 
     def delete(self, concept_id: str) -> bool:
-        """Remove a concept with its vectors, facts, aliases, and causal edges."""
-        with self.transaction(), self._db.transaction() as conn:
-            row = conn.execute("SELECT id FROM concepts WHERE cid=?", (concept_id,)).fetchone()
-            if row is None:
+        """Remove a concept with its vectors, traces, aliases, and synapses."""
+        with self.transaction():
+            hot = self._hot
+            concept = hot.id_of(concept_id)
+            if concept is None:
                 return False
-            lo, hi = make_key(row[0], 0), make_key(row[0] + 1, 0)
-            keys = {
-                k for (k,) in conn.execute("SELECT key FROM delta WHERE key>=? AND key<?", (lo, hi))
-            }
-            if self._segment is not None:
-                keys.update(self._segment.keys[self._segment.rows_for_concept(row[0])].tolist())
-            for key in sorted(keys):
-                self._seq += 1
-                conn.execute(
-                    "INSERT OR REPLACE INTO delta VALUES (?,?,NULL,NULL,NULL)", (key, self._seq)
-                )
-                self._apply(key, None, 0.0)
-            conn.execute("DELETE FROM concepts WHERE id=?", (row[0],))
-            conn.execute("DELETE FROM aliases WHERE cid=?", (concept_id,))
-            conn.execute(
-                "DELETE FROM edges WHERE source=? OR target=?", (concept_id, concept_id)
-            )
+            keys = self._segment.keys if self._segment is not None else np.empty(0, np.int64)
+            gone = sorted(hot.vector_keys(keys, concept))
+            if gone:
+                self._do("vec", 0, gone, None, 0)
+                for key in gone:
+                    self._apply_vector(key, None, 0.0)
+            for code in hot.traces_of(concept):
+                self._do("trace", make_key(concept, code), None, 0)
+            for matrix, view in enumerate((hot.synapses, hot.hierarchy)):
+                for other, _ in view.neighbors(concept):
+                    self._do("unsyn", matrix, concept, other)
+                for other, _ in view.neighbors(concept, backward=True):
+                    self._do("unsyn", matrix, other, concept)
+            self._do("node", concept, 0, 0, DEAD)
             return True
 
     def stage_batch(
@@ -452,97 +583,72 @@ class CorticalStore:
         edges: Iterable[EdgeRecord] = (),
         pending_edges: Iterable[tuple[str, str, str, int, str]] = (),
         redirects: Iterable[tuple[str, str]] = (),
-        progress: tuple[str, str] | None = None,
+        progress: tuple[str, Any] | None = None,
+        keep_text: bool = True,
     ) -> None:
         """Durably add one bulk batch without holding its vectors in memory.
 
-        Cards are visible after each batch; vectors become searchable at the next ``compact()``.
+        Labels are visible after each batch; vectors become searchable at the next ``compact()``.
         ``pending_edges`` are ``(source_key, target_key, relation, polarity, doc_id)`` rows for
-        :meth:`resolve_pending_edges`, ``redirects`` are ``(alias, concept_id)`` pairs whose
-        concept may arrive later, and ``progress`` is a metadata pair committed atomically with
-        the batch so an interrupted ingest can resume.
+        :meth:`resolve_pending_edges`, ``redirects`` are ``(alias, concept_id)`` pairs, and
+        ``progress`` is a metadata pair committed atomically with the batch so an interrupted
+        ingest can resume. ``keep_text=False`` stores no verbatim text at all.
         """
         mat = validate_matrix(vectors, self.encoder.embedding_dim)
         if len(records) != mat.shape[0]:
             raise ValueError(f"{len(records)} records but {mat.shape[0]} vectors.")
         if len({r.concept_id for r in records}) != len(records):
             raise ValueError("Duplicate concept IDs in one batch.")
-        with self.transaction(), self._db.transaction() as conn:
-            conn.executemany(
-                "INSERT INTO concepts (cid, name, description, family, concept_type, is_novel,"
-                " token_key, source_key, extra) VALUES (?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT (cid) DO UPDATE SET name=excluded.name,"
-                " description=excluded.description, family=excluded.family,"
-                " concept_type=excluded.concept_type, is_novel=excluded.is_novel,"
-                " source_key=excluded.source_key, extra=excluded.extra",
-                [
-                    (
-                        r.concept_id, r.name or r.concept_id,
-                        r.facts.get("define") or r.description, r.family, r.concept_type,
-                        int(r.is_novel), token_key(r.concept_id), r.source_key,
-                        json.dumps(r.extra),
-                    )
-                    for r in records
-                ],
-            )
-            ids = self._db.ids_of(r.concept_id for r in records)
-            conn.executemany(
-                "INSERT OR REPLACE INTO facts VALUES (?,?,?)",
-                [
-                    (ids[r.concept_id], k, v)
-                    for r in records
-                    for k, v in r.facts.items()
-                    if k != "define"
-                ],
-            )
-            conn.executemany(
-                "INSERT OR IGNORE INTO aliases VALUES (?,?)",
-                [*((a, r.concept_id) for r in records for a in r.aliases), *redirects],
-            )
+        with self.transaction():
+            for r in records:
+                concept = self._put_node(r.concept_id, r.family, r.concept_type, r.is_novel)
+                for alias in r.aliases:
+                    self._do("alias", alias, concept)
+                if r.source_key and concept not in self._hot.alias_owners(_SOURCE + r.source_key):
+                    self._do("alias", _SOURCE + r.source_key, concept)
+                texts: dict[str, str] = {}
+                if r.name and r.name not in (r.concept_id, r.concept_id.replace("_", " ")):
+                    texts[_NAME] = r.name
+                if keep_text:
+                    texts.update({DEFAULT_ROLE: r.description, **r.facts})
+                    texts[_EXTRA] = json.dumps(r.extra) if r.extra else ""
+                self._put_traces(concept, texts)
             self.stage_vectors([r.concept_id for r in records], mat, role=role)
+            for alias, cid in redirects:
+                self.add_alias(alias, cid)
             for edge in edges:
                 self.merge_edge(edge)
-            conn.executemany(
-                "INSERT OR REPLACE INTO pending_edges VALUES (?,?,?,?,?)", list(pending_edges)
-            )
+            rows = [list(row) for row in pending_edges]
+            if rows:
+                self._do("pend", rows)
             if progress is not None:
-                self._db.set_meta(*progress)
+                self.set_meta(*progress)
 
     def stage_vectors(
         self, concept_ids: Sequence[str], vectors: npt.ArrayLike, *, role: str = DEFAULT_ROLE
     ) -> None:
         """Durably add vectors for existing concepts; searchable at the next ``compact()``."""
         mat = validate_matrix(vectors, self.encoder.embedding_dim)
-        with self.transaction(), self._db.transaction() as conn:
-            ids = self._db.ids_of(concept_ids)
-            code = self._role_code(conn, role)
+        with self.transaction():
+            ids = self.ids_of(concept_ids)
+            code = self._role_code("vector", role)
             keys = np.array([make_key(ids[c], code) for c in concept_ids], dtype=np.int64)
-            self._stage(conn, keys, quantize(mat, self.encoder.quantization))
+            self._stage(keys, quantize(mat, self.encoder.quantization), staged=True)
 
-    def _role_code(self, conn: sqlite3.Connection, role: str) -> int:
-        code = self._roles.get(role)
-        if code is None:
-            code = len(self._roles)
-            if code >= MAX_ROLES:
-                raise StorageError(f"A store supports at most {MAX_ROLES} roles.")
-            conn.execute("INSERT INTO roles VALUES (?,?)", (code, role))
-            # Replace rather than mutate: readers may be iterating over the old mapping.
-            self._roles = {**self._roles, role: code}
-        return code
-
-    def _stage(
-        self, conn: sqlite3.Connection, keys: npt.NDArray[np.int64], rows: QuantizedRows
-    ) -> None:
+    def _stage(self, keys: npt.NDArray[np.int64], rows: QuantizedRows, *, staged: bool) -> None:
         codes = np.ascontiguousarray(rows.codes, dtype=CODE_DTYPES[self.encoder.quantization])
-        params = []
-        for key, code_row, scale, norm in zip(
-            keys.tolist(), codes, rows.scales.tolist(), rows.norms.tolist(), strict=True
-        ):
-            self._seq += 1
-            params.append((key, self._seq, code_row.tobytes(), scale, norm))
-        conn.executemany("INSERT OR REPLACE INTO delta VALUES (?,?,?,?,?)", params)
+        raw = np.concatenate(
+            [
+                codes.view(np.uint8).reshape(keys.size, self._row_bytes - 8),
+                np.stack([rows.scales, rows.norms], axis=1).astype("<f4").view(np.uint8),
+            ],
+            axis=1,
+        )
+        start = len(self._blob)
+        self._blob += raw.tobytes()
+        self._do("vec", int(staged), keys.tolist(), start, self._row_bytes)
 
-    def _apply(self, key: int, unit: npt.NDArray[np.float32] | None, norm: float) -> None:
+    def _apply_vector(self, key: int, unit: npt.NDArray[np.float32] | None, norm: float) -> None:
         """Make one committed-or-pending vector change visible to searches."""
         with self._mem_lock:
             if unit is None:
@@ -555,18 +661,261 @@ class CorticalStore:
                     if pos == self._dead.size or self._dead[pos] != row:
                         self._dead = np.insert(self._dead, pos, row)
 
-    def merge_edge(self, edge: EdgeRecord) -> bool:
-        """Add an edge, or reinforce a matching one. Returns ``False`` for a contradiction.
+    def add_alias(self, alias: str, concept_id: str) -> None:
+        with self.transaction():
+            concept = self._hot.id_of(concept_id)
+            if concept is None:
+                # The target may arrive in a later batch, so remember it by name.
+                self._do("pend", [["alias", alias, concept_id]])
+            else:
+                self._do("alias", alias, concept)
 
-        Contradicting edges are quarantined instead of overwriting the stored polarity.
-        Repeating a ``doc_id`` that already supports the edge changes nothing.
+    # -- symbols -------------------------------------------------------------------------------
+
+    def id_of(self, concept_id: str) -> int | None:
+        return self._hot.id_of(concept_id)
+
+    def label_of(self, concept: int) -> str | None:
+        return self._hot.label_of(concept)
+
+    def tag_text(self, tag: int) -> str:
+        """Text of a relation or context ID found on a synapse."""
+        return self._hot.tag(tag)
+
+    def ids_of(self, concept_ids: Iterable[str]) -> dict[str, int]:
+        """Map each known concept label to its ID."""
+        hot = self._hot
+        return {c: i for c in concept_ids if (i := hot.id_of(c)) is not None}
+
+    def resolve_alias(self, alias: str) -> str | None:
+        """Concept for an alias, or ``None`` when it is unknown or ambiguous."""
+        hot = self._hot
+        owners = hot.alias_owners(alias)
+        return hot.label_of(owners[0]) if len(owners) == 1 else None
+
+    def by_source(self, source_keys: Iterable[str]) -> dict[str, str]:
+        """Concept labels for corpus source keys."""
+        found = {key: self.resolve_alias(_SOURCE + key) for key in source_keys}
+        return {key: label for key, label in found.items() if label is not None}
+
+    def aliases_of(self, concept_id: str) -> list[str]:
+        hot = self._hot
+        concept = hot.id_of(concept_id)
+        if concept is None:
+            return []
+        entries = np.flatnonzero(np.asarray(hot.base.alias_owner) == concept)
+        found = [hot.base.aliases.text(i) for i in entries.tolist()]
+        found += [alias for alias, owners in list(hot.aliases.items()) if concept in owners]
+        return [a for a in dict.fromkeys(found) if not a.startswith(_SOURCE)]
+
+    def live_ids(self, *, novel_only: bool = False, level2: bool = False) -> npt.NDArray[np.int64]:
+        """Concept IDs in insertion order."""
+        flags = self._hot.flags()
+        keep = (flags & (DEAD | LEVEL2)) == (LEVEL2 if level2 else 0)
+        return np.flatnonzero(keep & (flags & NOVEL > 0) if novel_only else keep)
+
+    def iter_labels(self, *, novel_only: bool = False, level2: bool = False) -> Iterator[str]:
+        hot = self._hot
+        for concept in self.live_ids(novel_only=novel_only, level2=level2).tolist():
+            label = hot.label_of(concept)
+            if label is not None:
+                yield label
+
+    def level2_labels(self, prefix: str) -> list[str]:
+        """Level-2 labels starting with ``prefix``, found in the sorted label index."""
+        hot = self._hot
+        found = [i for i, label in list(hot.labels.items()) if label.startswith(prefix)]
+        found += hot.base.labels.with_prefix(prefix.encode(), hot.base.nodes.family.size)
+        nodes = ((i, hot.node(i)) for i in dict.fromkeys(found))
+        return sorted(
+            hot.label_of(i) or "" for i, n in nodes if n and n.flags & LEVEL2 and not n.flags & DEAD
+        )
+
+    def iter_concepts(self) -> Iterator[ConceptRecord]:
+        for label in self.iter_labels():
+            record = self.get(label)
+            if record is not None:
+                yield record
+
+    def families(self) -> list[str]:
+        hot = self._hot
+        live = self.live_ids()
+        base = live[live < hot.base.nodes.family.size]
+        tags = set(np.unique(hot.base.nodes.family[base]).tolist())
+        tags |= {n.family for n in list(hot.nodes.values()) if not n.flags & (DEAD | LEVEL2)}
+        return sorted(hot.tag(t) for t in tags)
+
+    def find_labels(
+        self, text: str, *, family: str = "", novel_only: bool = False, limit: int = 80
+    ) -> list[str]:
+        """Labels that start with, then contain, the words of ``text``."""
+        hot = self._hot
+        slug = "_".join("".join(c if c.isalnum() else " " for c in text.lower()).split())
+
+        def candidates() -> Iterator[int]:
+            fresh = sorted((label, i) for i, label in list(hot.labels.items()))
+            if not slug:
+                yield from (i for _, i in fresh)
+                yield from np.asarray(hot.base.labels.order).tolist()
+                return
+            yield from (i for label, i in fresh if label.startswith(slug))
+            yield from hot.base.labels.with_prefix(slug.encode(), limit * 4)
+            yield from (i for label, i in fresh if slug in label)
+            yield from hot.base.labels.containing(slug.encode(), limit * 4)
+
+        out: dict[str, None] = {}
+        for concept in candidates():
+            node = hot.node(concept)
+            if (
+                node is None or node.flags & LEVEL2 or (novel_only and not node.flags & NOVEL)
+                or (family and hot.tag(node.family).lower() != family.lower())
+            ):
+                continue
+            out[hot.label_of(concept) or ""] = None
+            if len(out) >= limit:
+                break
+        return list(out)
+
+    @property
+    def roles(self) -> list[str]:
+        return [r for r in self._hot.roles if r not in LEVEL2_ROLES]
+
+    def __len__(self) -> int:
+        return self._hot.counts["concepts"]
+
+    def __contains__(self, concept_id: object) -> bool:
+        return isinstance(concept_id, str) and self._hot.id_of(concept_id) is not None
+
+    def count(self, what: Literal["concepts", "novel", "synapses", "hierarchy"]) -> int:
+        return self._hot.counts[what]
+
+    def get(self, concept_id: str) -> ConceptRecord | None:
+        """Everything known about one concept. Without a verbatim trace the texts are empty."""
+        hot = self._hot
+        concept = hot.id_of(concept_id)
+        node = None if concept is None else hot.node(concept)
+        if concept is None or node is None:
+            return None
+        names = {code: role for role, code in hot.trace_roles.items()}
+        texts = {names[code]: data for code, data in hot.traces_of(concept).items()}
+        texts.pop(_TACTILE, None)
+        name = texts.pop(_NAME, b"").decode()
+        extra = json.loads(texts.pop(_EXTRA, b"") or b"{}")
+        facts = {role: data.decode() for role, data in texts.items()}
+        return ConceptRecord(
+            concept_id, facts.pop(DEFAULT_ROLE, ""), name or concept_id, hot.tag(node.family),
+            hot.tag(node.kind), bool(node.flags & NOVEL), facts, extra=extra,
+        )
+
+    # -- synapses ------------------------------------------------------------------------------
+
+    @property
+    def synapses(self) -> Synapses:
+        """The signed causal matrix ``W``, by concept ID."""
+        return self._hot.synapses
+
+    @property
+    def hierarchy(self) -> Synapses:
+        """The matrix that binds Level-2 schema columns to their slots and instances."""
+        return self._hot.hierarchy
+
+    def _decode_edge(self, hot: Overlay, source: int, target: int, syn: Synapse) -> EdgeRecord:
+        context = json.loads(hot.tag(syn.context)) if syn.context >= 0 else {}
+        return EdgeRecord(
+            hot.label_of(source) or "", hot.label_of(target) or "", hot.tag(syn.relation),
+            syn.polarity, context.get("evidence", ""), context.get("doc", ""), round(syn.weight),
+            list(context.get("episodes", [])), list(context.get("models", [])),
+        )
+
+    def get_edge(self, source: str, target: str) -> EdgeRecord | None:
+        hot = self._hot
+        a, b = hot.id_of(source), hot.id_of(target)
+        syn = None if a is None or b is None else hot.synapses.get(a, b)
+        return None if a is None or b is None or syn is None else self._decode_edge(hot, a, b, syn)
+
+    def edges_from(self, source: str) -> list[EdgeRecord]:
+        hot = self._hot
+        a = hot.id_of(source)
+        if a is None:
+            return []
+        return [self._decode_edge(hot, a, b, syn) for b, syn in hot.synapses.neighbors(a)]
+
+    def edges_to(self, target: str) -> list[EdgeRecord]:
+        hot = self._hot
+        b = hot.id_of(target)
+        if b is None:
+            return []
+        return [
+            self._decode_edge(hot, a, b, syn) for a, syn in hot.synapses.neighbors(b, backward=True)
+        ]
+
+    def iter_edges(self) -> Iterator[EdgeRecord]:
+        hot = self._hot
+        for source, target, syn in hot.synapses:
+            yield self._decode_edge(hot, source, target, syn)
+
+    def strongest_edges(self, limit: int) -> list[EdgeRecord]:
+        """The most reinforced synapses, in matrix order."""
+        hot = self._hot
+        weights = hot.base.synapses.out.weights
+        fresh = [(s, t, syn) for (s, t), syn in list(hot.synapses.overlay.edges.items()) if syn]
+        changed = hot.synapses.overlay.edges
+        chosen = list(fresh)
+        if weights.size:
+            side = hot.base.synapses.out
+            spare = min(weights.size, limit + len(changed))
+            slots = np.sort(np.argpartition(-np.asarray(weights), spare - 1)[:spare])
+            sources = np.searchsorted(side.indptr, slots, side="right") - 1
+            for slot, source in zip(slots.tolist(), sources.tolist(), strict=True):
+                target = int(side.indices[slot])
+                if (source, target) not in changed:
+                    chosen.append((source, target, side.synapse(slot)))
+        chosen = sorted(chosen, key=lambda e: -e[2].weight)[:limit]
+        return [self._decode_edge(hot, *e) for e in sorted(chosen, key=lambda e: e[:2])]
+
+    def put_edge(self, edge: EdgeRecord) -> None:
+        """Insert or fully replace one synapse, creating its endpoints if needed."""
+        if edge.polarity not in (-1, 1):
+            raise ValueError(f"polarity must be -1 or +1, got {edge.polarity}.")
+        fields = {
+            "evidence": edge.evidence_text, "doc": edge.doc_id,
+            "episodes": edge.episodes, "models": edge.source_models,
+        }
+        context = {k: v for k, v in fields.items() if v}
+        with self.transaction():
+            source, target = (self._put_node(c, None, None, None) for c in (edge.source, edge.target))
+            self._do(
+                "syn", 0, source, target, edge.polarity, float(edge.support_count),
+                self._tag(edge.relation),
+                self._tag(json.dumps(context, sort_keys=True)) if context else -1,
+            )
+
+    def delete_edge(self, source: str, target: str) -> bool:
+        with self.transaction():
+            a, b = self._hot.id_of(source), self._hot.id_of(target)
+            if a is None or b is None or self._hot.synapses.get(a, b) is None:
+                return False
+            self._do("unsyn", 0, a, b)
+            return True
+
+    def bind(self, upper: str, lower: str, *, relation: str, order: int = 1, polarity: int = 1) -> None:
+        """Add one synapse of the Level-2 hierarchy between existing columns."""
+        with self.transaction():
+            ids = self.ids_of((upper, lower))
+            self._do("syn", 1, ids[upper], ids[lower], polarity, float(order), self._tag(relation), -1)
+
+    def merge_edge(self, edge: EdgeRecord) -> bool:
+        """Add a synapse, or reinforce a matching one. Returns ``False`` for a contradiction.
+
+        A contradicting claim is quarantined instead of overwriting the stored polarity.
+        Repeating a ``doc_id`` that already supports the synapse changes nothing.
         """
-        with self._db.transaction():
-            old = self._db.get_edge(edge.source, edge.target)
+        with self.transaction():
+            old = self.get_edge(edge.source, edge.target)
             if old is None:
-                self._db.put_edge(edge)
+                self.put_edge(edge)
             elif old.polarity != edge.polarity:
-                self._db.put_object(
+                self.put_object(
                     "contradiction",
                     f"{edge.doc_id}:{edge.source}:{edge.target}:{edge.polarity:+d}",
                     {
@@ -582,53 +931,82 @@ class CorticalStore:
                 )
                 return False
             elif edge.doc_id != old.doc_id and edge.doc_id not in old.episodes:
-                old.support_count += edge.support_count
-                old.episodes.append(edge.doc_id)
-                self._db.put_edge(old)
+                self.put_edge(replace(
+                    old, support_count=old.support_count + edge.support_count,
+                    episodes=[*old.episodes, edge.doc_id],
+                ))
             return True
 
     def resolve_pending_edges(self) -> tuple[int, int]:
-        """Turn pending edges whose target now exists into real ones: ``(added, dropped)``."""
-        added = 0
-        with self.transaction(), self._db.transaction() as conn:
-            rows = conn.execute(
-                "SELECT s.cid, t.cid, p.relation, p.polarity, p.doc_id FROM pending_edges p"
-                " JOIN concepts s ON s.source_key = p.source_key"
-                " JOIN concepts t ON t.source_key = p.target_key WHERE s.id != t.id"
-            ).fetchall()
-            for source, target, relation, polarity, doc_id in rows:
-                added += self.merge_edge(
+        """Turn pending edges whose target now exists into synapses: ``(added, dropped)``."""
+        added = dropped = 0
+        with self.transaction():
+            for row in list(self._hot.pending.values()):
+                if len(row) == 3:  # an alias whose concept arrived later, or never
+                    concept = self._hot.id_of(row[2])
+                    if concept is not None:
+                        self._do("alias", row[1], concept)
+                    continue
+                source_key, target_key, relation, polarity, doc_id = row
+                found = self.by_source((source_key, target_key))
+                source, target = found.get(source_key), found.get(target_key)
+                if source and target and source != target and self.merge_edge(
                     EdgeRecord(source, target, relation, polarity, doc_id=doc_id)
-                )
-            total = conn.execute("SELECT COUNT(*) FROM pending_edges").fetchone()[0]
-            conn.execute("DELETE FROM pending_edges")
-        return added, total - added
+                ):
+                    added += 1
+                else:
+                    dropped += 1
+            if self._hot.pending:
+                self._do("unpend")
+        return added, dropped
 
-    # -- reads ---------------------------------------------------------------------------------
+    # -- small state ---------------------------------------------------------------------------
+
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        return self._hot.meta.get(key, default)
+
+    def set_meta(self, key: str, value: Any) -> None:
+        with self.transaction():
+            self._do("meta", key, value)
+
+    def get_array(self, name: str) -> npt.NDArray[np.float32] | None:
+        raw = self.get_meta(f"array:{name}")
+        if raw is None:
+            return None
+        return np.frombuffer(base64.b64decode(raw["data"]), dtype="<f4").reshape(raw["shape"])
+
+    def set_array(self, name: str, array: npt.ArrayLike) -> None:
+        """Keep one small float32 array, such as a column's role bias."""
+        arr = np.ascontiguousarray(array, dtype="<f4")
+        data = base64.b64encode(arr.tobytes()).decode()
+        self.set_meta(f"array:{name}", {"shape": list(arr.shape), "data": data})
+
+    def put_object(self, kind: str, key: str, payload: Mapping[str, Any]) -> None:
+        with self.transaction():
+            self._do("obj", kind, key, json.loads(json.dumps(payload)))
+
+    def objects(self, kind: str) -> list[tuple[str, dict[str, Any]]]:
+        return list(self._hot.objects.get(kind, {}).items())
+
+    def set_tactile(self, concept_id: str, data: bytes) -> None:
+        """Replace a concept's packed tactile corrections."""
+        with self.transaction():
+            self._put_traces(self.ids_of([concept_id])[concept_id], {_TACTILE: data})
+
+    def tactile_of(self, concept_id: str) -> bytes:
+        hot = self._hot
+        concept, code = hot.id_of(concept_id), hot.trace_roles.get(_TACTILE)
+        if concept is None or code is None:
+            return b""
+        return hot.traces_of(concept).get(code, b"")
+
+    # -- searching -----------------------------------------------------------------------------
 
     def _snapshot(self) -> _Snapshot:
         with self._mem_lock:
             if self._closed:
                 raise StorageError("The cortical store is closed.")
-            return _Snapshot(self._segment, self._dead, self._delta.view())
-
-    @property
-    def db(self) -> ConceptDB:
-        """Concept cards, aliases, edges, and small JSON objects."""
-        return self._db
-
-    @property
-    def roles(self) -> list[str]:
-        return list(self._roles)
-
-    def __len__(self) -> int:
-        return self._db.count("concepts")
-
-    def __contains__(self, concept_id: object) -> bool:
-        return isinstance(concept_id, str) and bool(self._db.ids_of([concept_id]))
-
-    def get(self, concept_id: str) -> ConceptRecord | None:
-        return self._db.concepts([concept_id]).get(concept_id)
+            return _Snapshot(self._segment, self._dead, self._delta.view(), self._hot)
 
     def search(
         self,
@@ -650,16 +1028,21 @@ class CorticalStore:
         raw = validate_matrix(np.asarray(query)[None, :], self.encoder.embedding_dim, name="query")
         units, norms = normalize_rows(raw)
         unit = units[0]
-        snap, roles = self._snapshot(), self._roles
+        snap = self._snapshot()
+        roles = snap.hot.roles
         if top_k <= 0 or norms[0] == 0.0 or (role is not None and role not in roles):
             return []
-        code = None if role is None or len(roles) == 1 else roles[role]
+        wanted = [role] if role is not None else [r for r in list(roles) if r not in LEVEL2_ROLES]
+        allowed = None
+        if len(wanted) < len(roles):
+            allowed = np.zeros(MAX_ROLES, dtype=np.bool_)
+            allowed[[roles[r] for r in wanted]] = True
         # Several roles of one concept can match, so fetch enough rows to still fill top_k.
-        want = top_k if code is not None else top_k * max(1, len(roles))
-        keys, scores = self._search_delta(snap.delta, unit, want, code, metric)
-        if snap.segment is not None:
+        want = top_k * max(1, len(wanted))
+        keys, scores = self._search_delta(snap.delta, unit, want, allowed, metric)
+        if snap.segment is not None and snap.segment.num_rows:
             rows, base_scores = self._search_base(
-                snap, unit, want, code, metric, mode, max(candidates, want),
+                snap, unit, want, allowed, metric, mode, max(candidates, want),
                 min(trust_top or want, want),
             )
             scores = np.concatenate([base_scores, scores])
@@ -669,26 +1052,29 @@ class CorticalStore:
         if metric == "dot":
             scores = scores * norms[0]
 
-        names = self._db.cids_of((keys >> ROLE_BITS).tolist())
         role_names = {c: r for r, c in roles.items()}
-        hits: dict[str, SearchHit] = {}
+        hits: dict[int, SearchHit] = {}
         for key, score in zip(keys.tolist(), scores.tolist(), strict=True):
-            cid = names.get(key >> ROLE_BITS)  # None if deleted since the snapshot
-            if cid is not None and cid not in hits:
-                hits[cid] = SearchHit(cid, role_names.get(key & (MAX_ROLES - 1), ""), score)
-        return list(hits.values())[:top_k]
+            concept = key >> ROLE_BITS
+            if concept not in hits:
+                label = snap.hot.label_of(concept)
+                if label is not None:  # None if deleted since the snapshot
+                    hits[concept] = SearchHit(label, role_names.get(key & (MAX_ROLES - 1), ""), score)
+                    if len(hits) == top_k:
+                        break
+        return list(hits.values())
 
     @staticmethod
     def _search_delta(
         view: DeltaView,
         unit: npt.NDArray[np.float32],
         top_k: int,
-        role_code: int | None,
+        allowed: npt.NDArray[np.bool_] | None,
         metric: SimilarityMetric,
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
         keep = view.live
-        if role_code is not None:
-            keep = keep & ((view.keys & (MAX_ROLES - 1)) == role_code)
+        if allowed is not None:
+            keep = keep & allowed[view.keys & (MAX_ROLES - 1)]
         slots = np.flatnonzero(keep)
         if slots.size == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
@@ -702,7 +1088,7 @@ class CorticalStore:
         snap: _Snapshot,
         unit: npt.NDArray[np.float32],
         top_k: int,
-        role_code: int | None,
+        allowed: npt.NDArray[np.bool_] | None,
         metric: SimilarityMetric,
         mode: SearchMode,
         candidates: int,
@@ -710,7 +1096,7 @@ class CorticalStore:
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
         segment = snap.segment
         assert segment is not None
-        row_filter = self._row_filter(segment, snap.dead, role_code)
+        row_filter = self._row_filter(segment, snap.dead, allowed)
         ladder: tuple[tuple[int, float], ...] = ()
         if mode == "sdr":
             ladder = ((_SDR_PROBES, -1.0),)
@@ -731,9 +1117,9 @@ class CorticalStore:
 
     @staticmethod
     def _row_filter(
-        segment: Segment, dead: npt.NDArray[np.int64], role_code: int | None
+        segment: Segment, dead: npt.NDArray[np.int64], allowed: npt.NDArray[np.bool_] | None
     ) -> RowFilter | None:
-        if dead.size == 0 and role_code is None:
+        if dead.size == 0 and allowed is None:
             return None
 
         def keep(rows: npt.NDArray[np.int64]) -> npt.NDArray[np.bool_]:
@@ -741,8 +1127,8 @@ class CorticalStore:
             if dead.size:
                 pos = np.minimum(np.searchsorted(dead, rows), dead.size - 1)
                 mask &= dead[pos] != rows
-            if role_code is not None:
-                mask &= (segment.keys[rows] & (MAX_ROLES - 1)) == role_code
+            if allowed is not None:
+                mask &= allowed[segment.keys[rows] & (MAX_ROLES - 1)]
             return mask
 
         return keep
@@ -751,19 +1137,19 @@ class CorticalStore:
         self, concept_ids: Iterable[str]
     ) -> dict[str, dict[str, npt.NDArray[np.float32]]]:
         """Stored unit vectors per concept and role."""
-        ids = self._db.ids_of(concept_ids)
-        role_names = {c: r for r, c in self._roles.items()}
-        out: dict[str, dict[str, npt.NDArray[np.float32]]] = {cid: {} for cid in ids}
         with self._mem_lock:
             if self._closed:
                 raise StorageError("The cortical store is closed.")
-            segment, dead, view = self._segment, self._dead, self._delta.view()
+            segment, dead, view, hot = self._segment, self._dead, self._delta.view(), self._hot
+            role_names = {c: r for r, c in hot.roles.items()}
+            ids = {c: i for c in concept_ids if (i := hot.id_of(c)) is not None}
             slots = [
                 (cid, role, slot)
                 for cid, row_id in ids.items()
                 for code, role in role_names.items()
                 if (slot := self._delta.slot(make_key(row_id, code))) is not None
             ]
+        out: dict[str, dict[str, npt.NDArray[np.float32]]] = {cid: {} for cid in ids}
         if segment is not None and ids:
             names = list(ids)
             starts = np.array([make_key(i, 0) for i in ids.values()], dtype=np.int64)
@@ -785,16 +1171,13 @@ class CorticalStore:
         return out
 
     def concepts_without_vectors(self) -> list[str]:
-        """Concepts that exist only as cards, for example after a symbolic-only merge."""
-        with self._db.reader() as conn:
-            ids = np.fromiter((r[0] for r in conn.execute("SELECT id FROM concepts")), np.int64)
+        """Concepts that exist only as symbols, for example after a symbolic-only merge."""
         snap = self._snapshot()
         have = [snap.delta.keys[snap.delta.live] >> ROLE_BITS]
         if snap.segment is not None:
             have.append(np.delete(snap.segment.keys, snap.dead) >> ROLE_BITS)
-        missing = np.setdiff1d(ids, np.concatenate(have)).tolist()
-        names = self._db.cids_of(missing)
-        return [names[i] for i in missing if i in names]
+        missing = np.setdiff1d(self.live_ids(), np.concatenate(have)).tolist()
+        return [label for i in missing if (label := snap.hot.label_of(i)) is not None]
 
     # -- compaction ----------------------------------------------------------------------------
 
@@ -806,7 +1189,7 @@ class CorticalStore:
 
     def compact_async(self) -> threading.Thread:
         """Compact on a background thread; failures land in ``last_compaction_error``."""
-        with self._db.write_lock:
+        with self._write_lock:
             if self._closed:
                 raise StorageError("The cortical store is closed.")
             if self._compactor is not None and self._compactor.is_alive():
@@ -826,40 +1209,42 @@ class CorticalStore:
             return self._compactor
 
     def compact(self) -> CompactionReport | None:
-        """Merge the delta into a new base segment. Returns ``None`` if there was nothing to do.
+        """Merge the hot state into a new base segment. Returns ``None`` if nothing had changed.
 
         Only the cut and the final publish hold the write lock; the merge itself runs alongside
-        reads and writes. Changes made meanwhile stay in the delta.
+        reads and writes. Changes made meanwhile go to the next log and stay hot.
         """
         if self.read_only:
             raise StorageError("The cortical store was opened read-only.")
-        if self._db.in_transaction:
+        if self._owner == threading.get_ident():
             raise StorageError("Cannot compact inside a transaction.")
         t0 = time.perf_counter()
-        with self._compact_lock, self._db.reader() as conn:
-            with self._db.write_lock:
-                if self._closed:
+        with self._compact_lock:
+            with self._write_lock:
+                if self._closed or self._log is None:
                     raise StorageError("The cortical store is closed.")
-                conn.execute("BEGIN")
-                n_delta = conn.execute("SELECT COUNT(*) FROM delta").fetchone()[0]
-                if n_delta == 0:
+                if self._hot.changes == 0:
                     return None
-                cut_seq, cut_slot = self._seq, self._delta.count
-                base, generation = self._segment, self._generation + 1
+                frozen, base = self._hot.frozen(), self._segment
+                self._log.close()
+                self._log_number += 1
+                self._log = HotLog(self.path / _log_name(self._log_number), sync=self._sync)
+                if self._sync:
+                    fsync_file(self.path)
+                cut, generation = self._log_number, self._manifest["generation"] + 1
 
             final = self._segments_dir / f"seg_{generation:08d}"
             tmp = final.with_suffix(".tmp")
             for leftover in (tmp, final):  # from an earlier failed attempt
                 shutil.rmtree(leftover, ignore_errors=True)
             try:
-                rows = self._build_segment(tmp, conn, base)
-                conn.rollback()
+                rows = self._build_segment(tmp, frozen, base)
                 self._fault_hook("segment_built")
                 os.rename(tmp, final)
-                fsync_file(self._segments_dir)
+                if self._sync:
+                    fsync_file(self._segments_dir)
                 self._fault_hook("segment_renamed")
-                segment = Segment(final, self.encoder) if rows else None
-                self._publish(segment, generation, cut_seq, cut_slot)
+                self._publish(Segment(final, self.encoder), generation, cut)
             except BaseException:
                 # An unpublished ``final`` is cleaned up by the next attempt or the next open.
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -867,147 +1252,173 @@ class CorticalStore:
         self._fault_hook("published")
         if base is not None:
             shutil.rmtree(base.directory, ignore_errors=True)
-        if segment is None:
-            shutil.rmtree(final, ignore_errors=True)
-        self._db.reclaim_space()
-        return CompactionReport(generation, rows, n_delta, round(time.perf_counter() - t0, 3))
+        self._remove_old_logs(cut)
+        return CompactionReport(
+            generation, rows, len(frozen.vectors), round(time.perf_counter() - t0, 3)
+        )
 
-    def _publish(
-        self, segment: Segment | None, generation: int, cut_seq: int, cut_slot: int
-    ) -> None:
-        with self._db.write_lock:
-            # Prepared before the commit, so nothing can fail between commit and swap.
-            touched = self._delta.touched_since(cut_slot)
-            tail = self._delta.tail(cut_slot)
-            dead = segment.rows_for_keys(touched) if segment else np.empty(0, dtype=np.int64)
-            with self._db.transaction() as conn:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta VALUES (?,?)",
-                    [
-                        ("segment", segment.directory.name if segment else ""),
-                        ("generation", str(generation)),
-                    ],
-                )
-                if self._seq == cut_seq:
-                    conn.execute("DELETE FROM delta")  # SQLite truncates, skipping the row scan
-                else:
-                    conn.execute("DELETE FROM delta WHERE seq <= ?", (cut_seq,))
-            with self._mem_lock:
-                self._segment, self._dead, self._delta = segment, dead, tail
-                self._generation = generation
+    def _remove_old_logs(self, first: int) -> None:
+        for entry in self.path.glob("hot_*.log"):
+            if int(entry.stem.removeprefix("hot_")) < first:
+                entry.unlink(missing_ok=True)
 
-    def _build_segment(
-        self, directory: Path, conn: sqlite3.Connection, base: Segment | None
-    ) -> int:
-        """Stream base rows and delta rows, merged by key, into ``directory``."""
+    def _publish(self, segment: Segment, generation: int, first_log: int) -> None:
+        with self._write_lock:
+            # Everything written since the cut is in the new log; replay it over the new base.
+            hot = Overlay(segment.cortex)
+            for ops, offset, data, _ in read_frames(self.path / _log_name(first_log)):
+                self._replay(hot, ops, data, first_log, offset)
+            state = self._searchable(segment, hot)
+            manifest = {
+                **self._manifest,
+                "generation": generation, "segment": segment.directory.name, "first_log": first_log,
+            }
+            _write_atomically(
+                self.path / MANIFEST, json.dumps(manifest, indent=2), sync=self._sync
+            )
+            self._manifest = manifest
+            self._swap(*state, hot)
+
+    def _build_segment(self, directory: Path, hot: Overlay, base: Segment | None) -> int:
+        """Write base and frozen overlay, merged, into ``directory``; returns the vector rows."""
         writer = SegmentWriter(directory, self.encoder)
         try:
-            changed = np.fromiter(
-                (r[0] for r in conn.execute("SELECT key FROM delta ORDER BY key")), dtype=np.int64
-            )
-            last = -1
-            for start in range(0, base.num_rows if base else 0, _MERGE_ROWS):
-                assert base is not None
-                rows = np.arange(start, min(start + _MERGE_ROWS, base.num_rows))
-                upper = int(base.keys[rows[-1]])
-                rows = rows[~np.isin(base.keys[rows], changed)]
-                old = (
-                    base.keys[rows], base.vectors.take(rows),
-                    base.sdrs.bits[rows], base.sdrs.valid[rows].astype(np.bool_),
-                )
-                new = self._encode_rows(
-                    conn.execute(
-                        "SELECT key, codes, scale, norm FROM delta WHERE key > ? AND key <= ?"
-                        " AND codes IS NOT NULL ORDER BY key",
-                        (last, upper),
-                    ).fetchall()
-                )
-                keys = np.concatenate([old[0], new[0]])
-                order = np.argsort(keys)
-                writer.append(
-                    keys[order],
-                    QuantizedRows(
-                        *(np.concatenate(p)[order] for p in zip(old[1], new[1], strict=True))
-                    ),
-                    np.concatenate([old[2], new[2]])[order],
-                    np.concatenate([old[3], new[3]])[order],
-                )
-                last = upper
-            cursor = conn.execute(
-                "SELECT key, codes, scale, norm FROM delta WHERE key > ? AND codes IS NOT NULL"
-                " ORDER BY key",
-                (last,),
-            )
-            while batch := cursor.fetchmany(_MERGE_ROWS):
-                writer.append(*self._encode_rows(batch))
-            writer.finalize()
+            self._merge_vectors(writer, hot, base)
+            sizes = self._merge_cortex(directory, hot)
+            state = {
+                "roles": hot.roles, "trace_roles": hot.trace_roles, "meta": hot.meta,
+                "objects": hot.objects, "pending": hot.pending, "counts": hot.counts,
+            }
+            writer.finalize(sizes, state, sync=self._sync)
             return writer.num_rows
         finally:
             writer.close()
 
-    def _encode_rows(
-        self, rows: Sequence[tuple[int, bytes | None, float, float]]
-    ) -> tuple[
+    @staticmethod
+    def _merge_cortex(directory: Path, hot: Overlay) -> dict[str, int]:
+        base, sizes = hot.base, {}
+        flags = hot.flags()
+        dead = np.flatnonzero(flags & DEAD)
+        columns = []
+        for column, field in ((base.nodes.family, 0), (base.nodes.kind, 1)):
+            out = np.concatenate([column, np.zeros(hot.next_id - column.size, dtype=np.int32)])
+            for concept, node in hot.nodes.items():
+                out[concept] = node[field]
+            columns.append(out)
+        for (name, dtype), column in zip(NODE_FILES, [*columns, flags], strict=True):
+            column.astype(dtype).tofile(directory / name)
+
+        sizes["labels"], sizes["labels_live"] = base.labels.write_merged(
+            directory, "labels", list(hot.new_labels()), dead
+        )
+        tags = [hot.tags[i].encode() for i in range(len(base.tags), hot.next_tag)]
+        sizes["tags"], sizes["tags_live"] = base.tags.write_merged(
+            directory, "tags", tags, np.empty(0, dtype=np.int64)
+        )
+        fresh = [(alias.encode(), owner) for alias, owners in hot.aliases.items() for owner in owners]
+        owners = np.concatenate(
+            [base.alias_owner, np.array([owner for _, owner in fresh], dtype=np.int32)]
+        ).astype("<i4")
+        owners.tofile(directory / "aliases_owner.i32.mmap")
+        sizes["aliases"], sizes["aliases_live"] = base.aliases.write_merged(
+            directory, "aliases", [alias for alias, _ in fresh], np.flatnonzero(np.isin(owners, dead))
+        )
+        sizes["synapses"] = hot.synapses.write_merged(directory, "synapses", hot.next_id)
+        sizes["hierarchy"] = hot.hierarchy.write_merged(directory, "hierarchy", hot.next_id)
+        sizes["traces"] = base.traces.write_merged(directory, hot.traces)
+        return sizes
+
+    def _merge_vectors(self, writer: SegmentWriter, hot: Overlay, base: Segment | None) -> None:
+        """Stream base rows and hot rows, merged by key."""
+        changed = np.array(sorted(hot.vectors), dtype=np.int64)
+        fresh = np.array(
+            [k for k in changed.tolist() if hot.vectors[k] is not None], dtype=np.int64
+        )
+        done = 0
+        for start in range(0, base.num_rows if base else 0, _MERGE_ROWS):
+            assert base is not None
+            rows = np.arange(start, min(start + _MERGE_ROWS, base.num_rows))
+            upto = int(np.searchsorted(fresh, base.keys[rows[-1]], side="right"))
+            rows = rows[~np.isin(base.keys[rows], changed)]
+            old = (
+                base.keys[rows], base.vectors.take(rows),
+                base.sdrs.bits[rows], base.sdrs.valid[rows].astype(np.bool_),
+            )
+            new = self._encode_rows(hot, fresh[done:upto])
+            done = upto
+            keys = np.concatenate([old[0], new[0]])
+            order = np.argsort(keys)
+            writer.append(
+                keys[order],
+                QuantizedRows(*(np.concatenate(p)[order] for p in zip(old[1], new[1], strict=True))),
+                np.concatenate([old[2], new[2]])[order],
+                np.concatenate([old[3], new[3]])[order],
+            )
+        for start in range(done, fresh.size, _MERGE_ROWS):
+            writer.append(*self._encode_rows(hot, fresh[start : start + _MERGE_ROWS]))
+
+    def _encode_rows(self, hot: Overlay, keys: npt.NDArray[np.int64]) -> tuple[
         npt.NDArray[np.int64], QuantizedRows, npt.NDArray[np.uint16], npt.NDArray[np.bool_]
     ]:
-        keys, data, _ = self._decode_delta(rows)
+        data = self._read_rows(hot, keys)
         bits, valid = self._sdr.encode(dequantize(data.codes, data.scales))
         return keys, data, bits, valid
 
     # -- maintenance ---------------------------------------------------------------------------
 
     def verify(self) -> None:
-        """Check segment checksums, SQLite integrity, and that every vector has a concept.
+        """Check checksums and that every vector and synapse belongs to a live concept.
 
         Reads everything, so run it on an idle store.
         """
-        segment = self._snapshot().segment
-        if segment is not None:
-            segment.verify()
-        with self._db.reader() as conn:
-            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
-        if result != "ok":
-            raise StorageCorruptionError(f"SQLite integrity check failed: {result}")
         snap = self._snapshot()
+        flags = snap.hot.flags()
         if snap.segment is not None:
-            for start in range(0, snap.segment.num_rows, 50_000):
-                rows = np.arange(start, min(start + 50_000, snap.segment.num_rows))
-                keep = self._row_filter(snap.segment, snap.dead, None)
-                keys = snap.segment.keys[rows if keep is None else rows[keep(rows)]]
-                ids = np.unique(keys >> ROLE_BITS).tolist()
-                missing = len(ids) - len(self._db.cids_of(ids))
-                if missing:
-                    raise StorageCorruptionError(f"{missing} stored vectors have no concept card.")
+            snap.segment.verify()
+            keys = np.delete(np.asarray(snap.segment.keys), snap.dead)
+            if np.any(flags[keys >> ROLE_BITS] & DEAD):
+                raise StorageCorruptionError("Stored vectors belong to a deleted concept.")
+        for view in (snap.hot.synapses, snap.hot.hierarchy):
+            for source, target, _ in view:
+                if (flags[source] | flags[target]) & DEAD:
+                    raise StorageCorruptionError(f"Synapse {source}->{target} has a dead endpoint.")
 
     def stats(self) -> dict[str, Any]:
         snap = self._snapshot()
         return {
             "path": str(self.path),
             "concepts": len(self),
-            "edges": self._db.count("edges"),
+            "edges": self.count("synapses"),
+            "schema_synapses": self.count("hierarchy"),
             "roles": self.roles,
-            "generation": self._generation,
+            "generation": self._manifest["generation"],
             "base_rows": snap.segment.num_rows if snap.segment else 0,
-            "delta_rows": self._db.count("delta"),
-            "disk_mb": round(self._disk_bytes() / 1e6, 2),
-            "segment_mb": round(snap.segment.disk_bytes / 1e6, 2) if snap.segment else 0.0,
+            "delta_rows": len(snap.hot.vectors),
+            "disk_mb": round(self._disk_bytes("*") / 1e6, 2),
+            "symbol_table_mb": round(self._disk_bytes("labels*") / 1e6, 2),
+            "synapses_mb": round(self._disk_bytes("synapses_*") / 1e6, 2),
+            "traces_mb": round(self._disk_bytes("trace*") / 1e6, 2),
             "encoder": asdict(self.encoder),
             "last_compaction_error": (
                 str(self.last_compaction_error) if self.last_compaction_error else None
             ),
         }
 
-    def _disk_bytes(self) -> int:
+    def _disk_bytes(self, pattern: str) -> int:
         total = 0
-        for entry in self.path.rglob("*"):
+        for entry in self.path.rglob(pattern):
             try:
                 total += entry.stat().st_size if entry.is_file() else 0
             except FileNotFoundError:  # removed by a concurrent compaction
                 continue
         return total
 
-    def snapshot_to(self, destination: str | Path) -> Path:
-        """Write a consistent, independent copy of the store to a new directory."""
+    def fork(self, destination: str | Path) -> Path:
+        """Create an independent copy-on-write fork in a new directory.
+
+        Mapped segment files are immutable, so the fork hard-links them (or copies them across
+        filesystems) and copies only the small manifest and hot log.
+        """
         dest = Path(destination)
         if dest.exists():
             raise FileExistsError(f"'{dest}' already exists.")
@@ -1015,32 +1426,44 @@ class CorticalStore:
         shutil.rmtree(tmp, ignore_errors=True)
         (tmp / "segments").mkdir(parents=True)
         try:
-            # Holding the compaction lock keeps the active segment from being replaced.
-            with self._compact_lock, self._db.reader() as conn:
-                target = sqlite3.connect(tmp / DB_NAME)
-                try:
-                    conn.backup(target)
-                    row = target.execute("SELECT value FROM meta WHERE key='segment'").fetchone()
-                finally:
-                    target.close()
-                if row and row[0]:
+            # The compaction lock keeps the active segment; the write lock keeps the log still.
+            with self._compact_lock, self._write_lock:
+                if self._owner is not None:
+                    raise StorageError("Cannot fork inside a transaction.")
+                name = self._manifest["segment"]
+                if name:
                     shutil.copytree(
-                        self._segments_dir / row[0], tmp / "segments" / row[0]
+                        self._segments_dir / name, tmp / "segments" / name, copy_function=_link_or_copy
                     )
-            for entry in tmp.rglob("*"):
-                fsync_file(entry)
+                for entry in self.path.glob("hot_*.log"):
+                    if int(entry.stem.removeprefix("hot_")) >= self._manifest["first_log"]:
+                        shutil.copyfile(entry, tmp / entry.name)
+                shutil.copyfile(self.path / MANIFEST, tmp / MANIFEST)
+            if self._sync:
+                for entry in tmp.rglob("*"):
+                    fsync_file(entry)
             os.rename(tmp, dest)
-            fsync_file(dest.parent)
+            if self._sync:
+                fsync_file(dest.parent)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
         return dest
 
 
+def _link_or_copy(source: str, target: str) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+
+
+
+
 __all__ = [
     "DEFAULT_ROLE",
+    "LEVEL2_ROLES",
     "CompactionReport",
     "CorticalStore",
-    "IncompatibleVectorSpaceError",
     "SearchHit",
 ]

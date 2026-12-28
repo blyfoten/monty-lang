@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from monty_lang.llm_bridge.local_encoder import word_sdr_digest
+
 BackendName = Literal[
     "vertex", "gemini", "openai_compat", "mock", "local", "local_sdr", "local_onnx"
 ]
@@ -19,6 +21,20 @@ LOCAL_BACKENDS: frozenset[str] = frozenset({"local", "local_sdr", "local_onnx"})
 OFFLINE_BACKENDS: frozenset[str] = LOCAL_BACKENDS | {"mock"}
 
 LOCAL_SDR_MODEL_NAME = "word_sdr_semantic_folding"
+
+
+def default_word_sdr_path() -> Path:
+    """Where ``monty-lang fit-encoder`` keeps the fitted Word-SDR model."""
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache) / "monty-lang" / "word_sdr.npz"
+
+
+def _discover_word_sdr_model() -> str | None:
+    chosen = os.environ.get("MONTY_WORD_SDR_MODEL")
+    if chosen is not None:
+        return None if chosen.strip().lower() in ("", "none") else chosen
+    default = default_word_sdr_path()
+    return str(default) if default.is_file() else None
 
 
 def is_local_backend(backend: str) -> bool:
@@ -81,7 +97,8 @@ class LLMBridgeConfig(BaseModel):
         once GPU quotas are approved, e.g. ``http://localhost:8000/v1``).
       - ``mock``: Deterministic offline backend for fast unit tests and CI.
       - ``local`` (alias ``local_sdr``, normalized to ``local``): in-process Word-SDR
-        Semantic Folding encoder. Embedding-only, zero network access.
+        Semantic Folding encoder. Embedding-only, zero network access. Loads the model written
+        by ``monty-lang fit-encoder`` from ``word_sdr_model`` / ``MONTY_WORD_SDR_MODEL``.
       - ``local_onnx``: in-process ONNX Runtime embedding model read from
         ``local_onnx_model`` / ``MONTY_LOCAL_ONNX_MODEL``. Embedding-only.
     """
@@ -121,6 +138,9 @@ class LLMBridgeConfig(BaseModel):
     )
     embedding_dim: int = 64
 
+    # Fitted Word-SDR model (``local`` backend only). ``None`` means spelling-only, no semantics.
+    word_sdr_model: str | None = Field(default_factory=_discover_word_sdr_model)
+
     # Local ONNX encoder settings (``local_onnx`` backend only)
     local_onnx_model: str | None = Field(
         default_factory=lambda: os.environ.get("MONTY_LOCAL_ONNX_MODEL"),
@@ -151,6 +171,10 @@ class LLMBridgeConfig(BaseModel):
         # Report the encoder that really runs, not the cloud default model name.
         if self.backend == "local":
             self.embedding_model = LOCAL_SDR_MODEL_NAME
+            if self.word_sdr_model:
+                # Differently fitted encoders are different vector spaces, so name the fit.
+                digest = word_sdr_digest(self.word_sdr_model)
+                self.embedding_model += f"+{digest}"
         elif self.backend == "local_onnx":
             stem = Path(self.local_onnx_model).stem if self.local_onnx_model else "unconfigured"
             self.embedding_model = f"onnx:{stem}"

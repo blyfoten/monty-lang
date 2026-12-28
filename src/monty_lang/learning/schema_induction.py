@@ -27,12 +27,15 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from monty_lang.envs.curriculum_500 import _slugify
+from monty_lang.naming import slugify as _slugify
 
 if TYPE_CHECKING:
-    from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
+    from monty_lang.learning.cortical_brain import CorticalBrain
     from monty_lang.llm_bridge.client import LLMBridge
 
+
+# A schema must match a topic this many standard deviations better than chance.
+_CHANCE_SIGMAS = 3.3
 
 # Generic English meta-nouns that carry little category meaning on their own
 # (purely linguistic, zero domain-specific words!).
@@ -212,7 +215,7 @@ class SchemaInductionEngine:
     def __init__(self, bridge: LLMBridge) -> None:
         self.bridge = bridge
 
-    def unify_types_semantically(self, kg_brain: ConnectedMontyBrain) -> dict[str, str]:
+    def unify_types_semantically(self, kg_brain: CorticalBrain) -> dict[str, str]:
         """Ensure every node in kg_brain has a clean canonical Level-2 type label."""
         raw_types: dict[str, str] = {}
         for cid in list(kg_brain.concept_descs.keys()):
@@ -253,7 +256,7 @@ class SchemaInductionEngine:
 
     def _cluster_nodes_unsupervised(
         self,
-        kg_brain: ConnectedMontyBrain,
+        kg_brain: CorticalBrain,
         node_ids: list[str],
     ) -> dict[str, str]:
         """100% domain-agnostic Tier-2 coarse abstraction via mean-centered REM clustering.
@@ -327,7 +330,7 @@ class SchemaInductionEngine:
 
     def mine_schemas(
         self,
-        kg_brain: ConnectedMontyBrain,
+        kg_brain: CorticalBrain,
         *,
         min_hops: int = 1,
         max_hops: int = 4,
@@ -614,18 +617,22 @@ class SchemaInductionEngine:
     def propose_hypothesis(
         self,
         topic: str,
-        kg_brain: ConnectedMontyBrain,
+        kg_brain: CorticalBrain,
         *,
         min_similarity: float | None = None,
     ) -> SchemaHypothesis | None:
         """0-LLM Top-Down Prediction: match an unseen topic to Monty's Level-2 Schemas."""
+        from monty_lang.learning.schema_columns import schema_similarity
+
         if not kg_brain.schemas:
             return None
 
+        dim = self.bridge.config.embedding_dim
         if min_similarity is not None:
             thresh = min_similarity
         elif self.bridge.config.is_local:
-            thresh = 0.20  # chance matches reach ~0.18 at d=256; real ones start at ~0.22
+            # Cosines of unrelated directions have a standard deviation of 1/sqrt(dim).
+            thresh = _CHANCE_SIGMAS / float(np.sqrt(dim))
         else:
             thresh = 0.12 if self.bridge.config.is_offline else 0.68
         topic_clean = topic.strip()
@@ -635,17 +642,13 @@ class SchemaInductionEngine:
         best_sch: Level2Schema | None = None
         best_score = -1.0
 
+        similarity = schema_similarity(kg_brain.store, q_vec)
         for sch in kg_brain.schemas.values():
-            if not sch.prototype_vec:
+            scores = similarity.get(sch.schema_id)
+            if not scores or "schema_components" not in scores:
                 continue
-            p_vec = np.asarray(sch.prototype_vec, dtype=np.float64)
-            comp_sim = float(np.dot(q_vec, p_vec))
-            t_vec_raw = getattr(sch, "topic_prototype_vec", None)
-            if t_vec_raw:
-                topic_sim = float(np.dot(q_vec, np.asarray(t_vec_raw, dtype=np.float64)))
-                base_sim = 0.60 * topic_sim + 0.40 * comp_sim
-            else:
-                base_sim = comp_sim
+            comp_sim = scores["schema_components"]
+            base_sim = 0.60 * scores.get("schema_topic", comp_sim) + 0.40 * comp_sim
 
             # Mild lexical bonus ONLY when genuine domain words overlap (no free hop inflation!)
             schema_words = set(

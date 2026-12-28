@@ -52,6 +52,7 @@ from monty_lang.pipelines.bulk_ingest import (
     synthetic_items,
 )
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
+from monty_lang.pipelines.encoder_fit import fit_encoder
 from monty_lang.pipelines.htm_monty import run_htm_monty_hybrid_benchmark
 from monty_lang.pipelines.interactive_tutor import InteractiveTutorLoop
 from monty_lang.pipelines.motor_math_agent import run_motor_solve_experiment
@@ -370,19 +371,23 @@ def chat(
     memory_file: Annotated[
         Path | None,
         typer.Option(
-            help="Monty LTM checkpoint or cortical store directory (default runs/chat_world_model.pkl; local backends use "
-            "their own file because their embedding space differs)."
+            help="Brain directory (default runs/brains/chat_<backend>, created if missing). With a research "
+            "--lm-backend: its .pkl checkpoint."
         ),
     ] = None,
     lm_backend: Annotated[
-        Literal["relational", "monty3d"],
-        typer.Option(help="Monty LM backend: N-D relational (default, fast) or stock monty3d."),
-    ] = "relational",
+        Literal["cortical", "relational", "monty3d"],
+        typer.Option(help="cortical = the unified brain; relational and monty3d are research baselines."),
+    ] = "cortical",
 ) -> None:
-    """Interactive Broca/Wernicke REPL backed by Monty's persistent Long-Term Memory."""
+    """Chat with a persistent Monty brain in the terminal."""
     bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
-    if memory_file is not None and CorticalStore.is_store(memory_file):
-        _chat_with_store(bridge.config, memory_file)
+    if lm_backend == "cortical":
+        path = memory_file or Path(f"runs/brains/chat_{bridge.config.backend}")
+        with _readable_errors():
+            if not path.exists():
+                CorticalStore.create(path, EncoderMetadata.from_bridge_config(bridge.config)).close()
+            _chat_with_store(bridge.config, path)
         return
     system = BrocaWernickeSystem(bridge, lm_backend=lm_backend)
     if memory_file is None:
@@ -421,7 +426,7 @@ def chat(
 
 
 def _chat_with_store(cfg: LLMBridgeConfig, path: Path) -> None:
-    """Chat with a store-backed brain. Everything taught is saved immediately."""
+    """Everything taught is saved immediately."""
     try:
         session = PlaygroundSession(cfg, initial_brain=path)
     except (IncompatibleBrainError, StorageError) as exc:
@@ -429,7 +434,7 @@ def _chat_with_store(cfg: LLMBridgeConfig, path: Path) -> None:
         raise typer.Exit(1) from exc
     try:
         console.print(
-            f"[green]Opened {path} ({len(session.agent.known_concepts):,} concepts).[/green] "
+            f"[green]Opened {path} ({len(session.brain.known_concepts):,} concepts).[/green] "
             "[dim]Type 'quit' or 'exit' to leave.[/dim]"
         )
         while True:
@@ -969,11 +974,11 @@ def build_brain(
     count: Annotated[int, typer.Option(help="Target number of concepts in Monty LTM (e.g. 500 or 1000).")] = 500,
     output: Annotated[
         Path,
-        typer.Option(help="Output path for unified Monty Brain Bundle .pkl."),
-    ] = Path("runs/brains/monty_500_brain.pkl"),
+        typer.Option(help="Output brain directory."),
+    ] = Path("runs/brains/monty_500_brain"),
     workers: Annotated[int, typer.Option(help="Parallel LLM workers for curriculum generation.")] = 6,
 ) -> None:
-    """Build, sleep-consolidate, benchmark, and save a scaled Monty Brain Bundle (500-1,000+ concepts)."""
+    """Build, sleep-consolidate, benchmark, and save a scaled Monty brain directory (500-1,000+ concepts)."""
     cfg = LLMBridgeConfig(
         backend=backend,
         project=project,
@@ -985,7 +990,7 @@ def build_brain(
     )
     bridge = _open_bridge(cfg)
     console.rule(
-        f"[bold cyan]Building Scaled Monty Brain Bundle (target={count} concepts, backend={backend}, d=256)"
+        f"[bold cyan]Building Scaled Monty Brain (target={count} concepts, backend={backend}, d=256)"
     )
 
     rep = build_scaled_monty_brain(
@@ -1007,7 +1012,6 @@ def build_brain(
     tbl.add_row("Unsupervised Cross-Domain Dream Links", str(rep.dream_links_count))
     tbl.add_row("Held-Out 64-Bank 4-Step Recall (at scale)", f"[bold green]{rep.sample_eval_acc_4step*100:.1f}%[/bold green] (margin +{rep.sample_eval_margin_4step:.2f})")
     tbl.add_row("Mean BLAS Eval Latency", f"{rep.mean_eval_ms_per_concept:.2f} ms / concept")
-    tbl.add_row("Bundled Zero-LLM SymPy Motor Solver", str(rep.motor_solver_bundled))
     tbl.add_row("Total Build Time", f"{rep.build_seconds:.1f} s")
     console.print(tbl)
 
@@ -1026,7 +1030,7 @@ def build_brain(
 
     report_path = output.with_suffix(".report.json")
     report_path.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
-    console.print(f"[green]Saved Monty Brain Bundle to {output}[/green]")
+    console.print(f"[green]Saved Monty brain to {output}[/green]")
     console.print(f"[dim]Report written to {report_path}[/dim]")
 
 
@@ -1043,7 +1047,7 @@ def playground(
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     brain: Annotated[
         Path | None,
-        typer.Option(help="Initial brain (.pkl or cortical store directory); auto-discovers runs/ if omitted."),
+        typer.Option(help="Initial brain directory; auto-discovers runs/ if omitted."),
     ] = None,
     understanding: Annotated[
         bool,
@@ -1183,7 +1187,7 @@ def multihop_eval(
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
         Path,
-        typer.Option(help="Directory for connected brain .pkl and multi-hop eval report."),
+        typer.Option(help="Directory for the connected brain and multi-hop eval report."),
     ] = Path("runs/multihop_eval"),
 ) -> None:
     """Autonomous raw-text reading, rumor contradiction quarantine, and 2/3/4-hop reasoning vs. Flat RAG."""
@@ -1372,8 +1376,8 @@ def build_10k_brain(
     ] = Path("runs/corpora/english-wordnet-2024.xml.gz"),
     output: Annotated[
         Path,
-        typer.Option(help="Output path for unified Sparse SDR 10k Brain Bundle .pkl."),
-    ] = Path("runs/brains/monty_10k_real_brain.pkl"),
+        typer.Option(help="Output brain directory."),
+    ] = Path("runs/brains/monty_10k_real_brain"),
     workers: Annotated[int, typer.Option(help="Parallel embedding batch workers.")] = 6,
 ) -> None:
     """Build a chat-ready 10,000+ real-world concept Sparse SDR Monty Brain from Open English WordNet 2024."""
@@ -1411,7 +1415,7 @@ def build_10k_brain(
     tbl.add_row("O(N) Sparse NREM Sleep", f"{rep.nrem_sleep_sec:.2f} s ({rep.nrem_planes_built:,} planes)")
     tbl.add_row("Held-Out 64-Bank 4-Step Recall (inside 10k)", f"[bold green]{rep.eval_64_recall_4step*100:.1f}%[/bold green] (margin +{rep.eval_64_margin:.2f})")
     tbl.add_row("Mean Query Latency (CPU)", f"{rep.mean_query_ms:.2f} ms / query")
-    tbl.add_row("RAM / Disk Footprint", f"{rep.ram_mb:.1f} MB RAM / {rep.disk_mb:.1f} MB .pkl")
+    tbl.add_row("RAM / Disk Footprint", f"{rep.ram_mb:.1f} MB RAM / {rep.disk_mb:.1f} MB disk")
     tbl.add_row("Total Build Time", f"{rep.build_seconds:.1f} s")
     console.print(tbl)
 
@@ -1438,7 +1442,7 @@ def explore(
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
         Path,
-        typer.Option(help="Directory for explored brain .pkl and Q&A transcript report."),
+        typer.Option(help="Directory for the explored brain and Q&A transcript report."),
     ] = Path("runs/curiosity_explore"),
 ) -> None:
     """Let Monty autonomously ask an LLM questions & follow-ups to learn a topic with guardrails."""
@@ -1458,7 +1462,7 @@ def explore(
     )
 
     explorer = CuriosityExplorer(bridge, seed=42)
-    ckpt = output_dir / "explored_brain.pkl"
+    ckpt = output_dir / "explored_brain"
     rep = explorer.explore(topic, max_turns=max_turns, save_path=ckpt)
 
     t_log = Table(title="Autonomous Monty <-> LLM Curiosity Transcript")
@@ -1558,9 +1562,9 @@ def understanding_proof_cmd(
 
 
 # ---------------------------------------------------------------------------
-# Scalable cortical stores (100k-1M concepts)
+# Large brains (100k-1M concepts)
 # ---------------------------------------------------------------------------
-StoreArg = Annotated[Path, typer.Argument(help="Cortical store directory.")]
+StoreArg = Annotated[Path, typer.Argument(help="Brain directory.")]
 QuantizationType = Annotated[
     Literal["int8", "float16"], typer.Option(help="Vector precision for a new store.")
 ]
@@ -1612,6 +1616,9 @@ def ingest(
     resume: Annotated[
         bool, typer.Option(help="Continue an interrupted ingest of the same file.")
     ] = False,
+    keep_text: Annotated[
+        bool, typer.Option(help="Also store descriptions verbatim, so that chat can quote them.")
+    ] = False,
     quantization: QuantizationType = "int8",
     backend: Annotated[BackendType, typer.Option(help="Embedding backend; local = 0 cloud calls.")] = "local",
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
@@ -1620,7 +1627,7 @@ def ingest(
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
 ) -> None:
-    """Stream a large corpus into a cortical store, creating the store if needed."""
+    """Stream a large corpus into a brain directory, creating it if needed."""
     if (corpus is None) == (synthetic <= 0):
         raise typer.BadParameter("Give either a corpus file or --synthetic N.")
     with _readable_errors():
@@ -1643,12 +1650,12 @@ def ingest(
             if corpus is not None:
                 rep = ingest_corpus(
                     store, bridge, corpus, fmt=fmt, language=language, resume=resume, limit=limit,
-                    batch_size=batch_size, workers=workers, on_batch=progress,
+                    batch_size=batch_size, workers=workers, keep_text=keep_text, on_batch=progress,
                 )
             else:
                 rep = ingest_items(
                     store, bridge, synthetic_items(synthetic), limit=limit,
-                    batch_size=batch_size, workers=workers, on_batch=progress,
+                    batch_size=batch_size, workers=workers, keep_text=keep_text, on_batch=progress,
                 )
     tbl = Table(title=f"Ingested into {store_dir}")
     tbl.add_column("Metric")
@@ -1669,6 +1676,27 @@ def ingest(
     console.print(tbl)
 
 
+@app.command("fit-encoder")
+def fit_encoder_cmd(
+    corpus: Annotated[
+        Path,
+        typer.Argument(help="WordNet dict directory or zip, plain .txt, or any format `ingest` reads."),
+    ],
+    output: Annotated[Path, typer.Option(help="Where to save the fitted Word-SDR model.")] = Path(
+        "~/.cache/monty-lang/word_sdr.npz"
+    ),
+) -> None:
+    """Learn offline Word-SDRs from raw text alone (unsupervised co-occurrence, 0 cloud calls)."""
+    t0 = time.perf_counter()
+    with _readable_errors(), console.status("Counting co-occurrences..."):
+        output = output.expanduser()
+        encoder, digest = fit_encoder(corpus, output)
+    summary = ", ".join(f"{k}={v:,}" for k, v in encoder.fit_summary.items())
+    console.print(
+        f"[green]Fitted {output}[/green] ({digest}) in {time.perf_counter() - t0:.1f} s: {summary}"
+    )
+
+
 @app.command("migrate-brain")
 def migrate_brain(
     checkpoint: Annotated[Path, typer.Argument(help="Legacy .pkl brain (only open files you trust).")],
@@ -1681,7 +1709,7 @@ def migrate_brain(
     embedding_model: Annotated[str, typer.Option(help="Embedding model that built it.")] = "gemini-embedding-2",
     embedding_dim: Annotated[int, typer.Option(help="Embedding dimension it used.")] = 256,
 ) -> None:
-    """Convert a legacy pickle brain into a cortical store (no re-embedding, no cloud calls)."""
+    """Convert a legacy pickle brain into a brain directory (no re-embedding, no cloud calls)."""
     with _readable_errors():
         encoder = None
         if backend is not None:
@@ -1706,7 +1734,7 @@ def brain_info(
     verify: Annotated[bool, typer.Option(help="Also check checksums and consistency.")] = False,
     compact: Annotated[bool, typer.Option(help="Merge pending writes into the base first.")] = False,
 ) -> None:
-    """Show, and optionally verify or compact, a cortical store."""
+    """Show, and optionally verify or compact, a brain directory."""
     with _readable_errors(), CorticalStore.open(store_dir, read_only=not compact) as store:
         if compact:
             store.compact()
@@ -1740,15 +1768,15 @@ def brain_query(
             t0 = time.perf_counter()
             hits = store.search(vec, top_k=top_k, mode=mode)
             elapsed = (time.perf_counter() - t0) * 1000.0
-            records = store.db.concepts([h.concept_id for h in hits])
+            records = {h.concept_id: store.get(h.concept_id) for h in hits}
     tbl = Table(title=f"{len(hits)} matches in {elapsed:.2f} ms")
     tbl.add_column("Concept")
     tbl.add_column("Cosine", justify="right")
     tbl.add_column("Description")
     for hit in hits:
-        tbl.add_row(
-            escape(hit.concept_id), f"{hit.score:.3f}", escape(records[hit.concept_id].description[:120])
-        )
+        record = records[hit.concept_id]
+        text = record.description if record else ""
+        tbl.add_row(escape(hit.concept_id), f"{hit.score:.3f}", escape(text[:120]))
     console.print(tbl)
 
 

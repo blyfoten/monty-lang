@@ -1,4 +1,4 @@
-"""Convert legacy ``.pkl`` brains into a :class:`~monty_lang.storage.CorticalStore`.
+"""Convert legacy ``.pkl`` brains into a brain directory.
 
 Legacy columns do not keep the original embeddings, only a rotated projection of them per column.
 Those projections are orthonormal, so the embedding can be solved for from the columns together.
@@ -7,7 +7,6 @@ No text is re-embedded, which means migrating a cloud-built brain makes no cloud
 
 from __future__ import annotations
 
-import json
 import os
 import pickle
 import shutil
@@ -19,9 +18,14 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from monty_lang.learning.cortical_brain import canonical_role
 from monty_lang.learning.relational_lm import RelationalGraphLM, RelationalMontyAgent
-from monty_lang.learning.scalable_brain import canonical_role, save_column_state
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent, SparseSDRRelationalLM
+from monty_lang.learning.schema_columns import write_schemas
+from monty_lang.learning.sparse_sdr_lm import (
+    ColumnStack,
+    SparseSDRRelationalLM,
+    _RoleStorage,
+)
 from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
 from monty_lang.storage import CorticalStore, EdgeRecord, EncoderMetadata
@@ -128,9 +132,14 @@ def _role_vectors(lms: Sequence[Column]) -> dict[str, tuple[list[str], list[Matr
     return out
 
 
-def _tactile_rows(lms: Sequence[Column]) -> dict[str, list[tuple[int, str, str, bytes]]]:
-    """Correction planes and walls, re-rotated from legacy role names to canonical ones."""
-    out: dict[str, list[tuple[int, str, str, bytes]]] = {}
+def _tactile_rows(
+    lms: Sequence[Column], slots: list[str]
+) -> dict[str, list[npt.NDArray[np.float32]]]:
+    """Correction planes and walls per concept, in the row format of ``CorticalBrain``.
+
+    They are re-rotated from legacy role names to canonical ones, which are added to ``slots``.
+    """
+    out: dict[str, list[npt.NDArray[np.float32]]] = {}
     for index, lm in enumerate(lms):
         if isinstance(lm, SparseSDRRelationalLM):
             planes = {lm.id_to_name[c]: m for c, m in lm.tactile_planes.items()}
@@ -138,15 +147,18 @@ def _tactile_rows(lms: Sequence[Column]) -> dict[str, list[tuple[int, str, str, 
         else:
             planes = {c: g.tactile_planes for c, g in lm.ltm.items()}
             walls = {c: g.boundary_vecs for c, g in lm.ltm.items()}
-        for kind, memory in (("plane", planes), ("wall", walls)):
+        for kind, memory in ((1, planes), (0, walls)):
             for cid, by_role in memory.items():
                 for role, entries in by_role.items():
                     slot = canonical_role(role)
+                    if slot not in slots:
+                        slots.append(slot)
                     turn = _rotation(lm, role, slot)
                     for entry in entries:
-                        vecs = entry if kind == "plane" else (entry,)
-                        data = np.concatenate([v @ turn for v in vecs]).astype(np.float32)
-                        out.setdefault(cid, []).append((index, slot, kind, data.tobytes()))
+                        pair = entry if kind else (entry, np.zeros_like(entry))
+                        head = [index, slots.index(slot), kind]
+                        row = np.concatenate([head, *(v @ turn for v in pair)])
+                        out.setdefault(cid, []).append(row.astype("<f4"))
     return out
 
 
@@ -156,9 +168,28 @@ def _rotation(lm: Column, old: str, new: str) -> Matrix:
     return np.asarray(lm._get_role_mat(old) @ lm._get_role_mat(new).T, dtype=np.float64)
 
 
+def _fill_columns(columns: ColumnStack, blobs: list[dict[str, Any]]) -> None:
+    """Restore the arrays that the previous in-memory SDR brain pickled per column."""
+    for lm, blob in zip(columns.lms, blobs, strict=True):
+        lm.id_to_name = list(blob["id_to_name"])
+        lm.name_to_id = {name: i for i, name in enumerate(lm.id_to_name)}
+        lm.role_mean_bias = dict(blob["role_mean_bias"])
+        lm.tactile_planes = dict(blob.get("tactile_planes") or {})
+        lm.boundary_vecs = dict(blob.get("boundary_vecs") or {})
+        for role, saved in blob["roles"].items():
+            order = list(saved["row_to_cid"])
+            lm._roles[role] = _RoleStorage(
+                cid_to_row={cid: i for i, cid in enumerate(order)},
+                row_to_cid=order,
+                vectors=saved["vectors"],
+                sdr_idx=saved["sdr_idx"],
+                sib_counts=saved.get("sib_counts"),
+            )
+
+
 def _load_legacy(
     path: Path, encoder: EncoderMetadata | None
-) -> tuple[dict[str, Any], EncoderMetadata, RelationalMontyAgent | SparseSDRMontyAgent]:
+) -> tuple[dict[str, Any], EncoderMetadata, RelationalMontyAgent | ColumnStack]:
     with path.open("rb") as f:
         payload = pickle.load(f)
     if not isinstance(payload, dict) or not (payload.get("lms") or payload.get("ltms")):
@@ -186,12 +217,13 @@ def _load_legacy(
 
     # Only the column geometry is needed, so a mock bridge of the right width is enough.
     geometry = LLMBridge(LLMBridgeConfig(backend="mock", embedding_dim=encoder.embedding_dim))
-    agent: RelationalMontyAgent | SparseSDRMontyAgent
+    agent: RelationalMontyAgent | ColumnStack
     if payload.get("lms"):
         columns = {
             k: int(meta[k]) for k in ("num_lms", "subspace_dim", "sdr_size", "sdr_k", "seed")
         }
-        agent = SparseSDRMontyAgent(geometry, **columns)
+        agent = ColumnStack(geometry, **columns)
+        _fill_columns(agent, payload["lms"])
     else:
         vectors = (v for g in payload["ltms"][0].values() for v in g.node_vecs.values())
         width = next((int(v.shape[0]) for v in vectors), 48)
@@ -201,7 +233,7 @@ def _load_legacy(
             subspace_dim=int(meta.get("subspace_dim", width)),
             seed=int(meta.get("seed", 42)),
         )
-    agent.load(path)
+        agent.load(path)
     return payload, encoder, agent
 
 
@@ -238,12 +270,13 @@ def migrate_checkpoint(
 
 def _copy_brain(
     payload: dict[str, Any],
-    agent: RelationalMontyAgent | SparseSDRMontyAgent,
+    agent: RelationalMontyAgent | ColumnStack,
     store: CorticalStore,
 ) -> MigrationReport:
     report = MigrationReport()
     lms: Sequence[Column] = agent.lms
-    cards: dict[str, Any] = dict(payload.get("concept_cards") or {})
+    # Old bundles kept family and wording per concept in one dict whose key ends in "cards".
+    cards: dict[str, Any] = next((v for k, v in payload.items() if k.endswith("cards") and v), {})
     descs: dict[str, str] = dict(payload.get("concept_descs") or {})
     types: dict[str, str] = dict(payload.get("concept_types") or {})
     names = list(dict.fromkeys([*agent.known_concepts, *cards, *descs]))
@@ -296,24 +329,24 @@ def _copy_brain(
         report.min_column_fidelity = round(float(values.min()), 6)
         report.mean_column_fidelity = round(float(values.mean()), 6)
 
-    is_sparse = isinstance(agent, SparseSDRMontyAgent)
     meta = payload.get("meta") or {}
-    save_column_state(
-        store,
-        {
-            "num_lms": len(lms),
-            "subspace_dim": lms[0].subspace_dim,
-            "sdr_size": lms[0].sdr_size if is_sparse else 2048,
-            "sdr_k": lms[0].sdr_k if is_sparse else 24,
-            "seed": int(meta.get("seed", 42)),
-        },
-        biases,
-    )
+    first = lms[0]
+    sparse = isinstance(first, SparseSDRRelationalLM)
+    slots: list[str] = []
     with store.transaction():
-        for cid, rows in _tactile_rows(lms).items():
-            store.db.replace_tactile(cid, rows)
+        store.set_meta("columns", {
+            "num_lms": len(lms), "subspace_dim": first.subspace_dim,
+            "sdr_size": first.sdr_size if sparse else 2048,
+            "sdr_k": first.sdr_k if sparse else 24,
+            "seed": int(meta.get("seed", 42)),
+        })
+        for role in biases[0]:
+            store.set_array(f"bias:{role}", np.stack([b[role] for b in biases]))
+        for cid, rows in _tactile_rows(lms, slots).items():
+            store.set_tactile(cid, np.stack(rows).tobytes())
+        store.set_meta("tactile_roles", slots)
         for edge in dict(payload.get("edges") or {}).values():
-            store.db.put_edge(
+            store.put_edge(
                 EdgeRecord(
                     edge.source, edge.target, edge.relation, edge.polarity, edge.evidence_text,
                     edge.doc_id, edge.support_count,
@@ -321,14 +354,15 @@ def _copy_brain(
                     list(getattr(edge, "source_models", None) or []),
                 )
             )
-        for schema_id, schema in dict(payload.get("schemas") or {}).items():
-            store.db.put_object("schema", schema_id, asdict(schema))
-            report.schemas += 1
+        schemas = dict(payload.get("schemas") or {})
+        if schemas:
+            write_schemas(store, schemas)
+            report.schemas = len(schemas)
         for i, event in enumerate(payload.get("quarantined_contradictions") or []):
-            store.db.put_object("contradiction", f"migrated:{i}", asdict(event))
+            store.put_object("contradiction", f"migrated:{i}", asdict(event))
         if payload.get("dream_links"):
-            store.db.set_meta("dream_links", json.dumps(payload["dream_links"]))
-    report.edges = store.db.count("edges")
+            store.set_meta("dream_links", list(payload["dream_links"]))
+    report.edges = store.count("synapses")
     if payload.get("motor_solver"):
         report.not_migrated.append("bundled motor solver (the Playground retrains it on demand)")
     has_planes = (
@@ -337,5 +371,5 @@ def _copy_brain(
         else bool(lms[0].sibling_planes)
     )
     if has_planes:
-        report.not_migrated.append("NREM sibling planes (store-backed brains do not use them)")
+        report.not_migrated.append("NREM sibling planes (rebuilt whenever look-alike concepts are loaded together)")
     return report

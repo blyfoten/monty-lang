@@ -436,24 +436,22 @@ def test_scaled_brain_builder_and_glass_box_playground_session(tmp_path: Path) -
     from monty_lang.web.server import PlaygroundSession
 
     bridge = _mock_bridge()
-    brain_pkl = tmp_path / "brains" / "monty_test_120.pkl"
+    brain_dir = tmp_path / "brains" / "monty_test_120"
     rep = build_scaled_monty_brain(
         bridge,
         target_count=120,
-        output_path=brain_pkl,
+        output_path=brain_dir,
         num_lms=2,
         max_workers=2,
         run_sleep=True,
-        bundle_motor_solver=True,
     )
-    assert brain_pkl.exists()
+    assert brain_dir.exists()
     assert rep.total_concepts >= 115
     assert rep.novel_concepts >= 30
-    assert rep.motor_solver_bundled is True
 
     # Load into Glass-Box PlaygroundSession & test every interactive workflow (0 LLM calls!)
     cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
-    session = PlaygroundSession(cfg, initial_brain=brain_pkl, runs_root=tmp_path)
+    session = PlaygroundSession(cfg, initial_brain=brain_dir, runs_root=tmp_path)
     st = session.get_state()
     assert st["concepts_count"] == rep.total_concepts
     assert st["raw_mode"] is True
@@ -539,7 +537,7 @@ def test_autonomous_reading_contradiction_quarantine_and_multihop_reasoning(
     tmp_path: Path,
 ) -> None:
     from monty_lang.eval.multihop_eval import run_multihop_benchmark
-    from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
+    from monty_lang.learning.cortical_brain import CorticalBrain
 
     bridge = _mock_bridge()
     rep = run_multihop_benchmark(bridge, output_dir=tmp_path, num_lms=2, seed=42)
@@ -555,7 +553,7 @@ def test_autonomous_reading_contradiction_quarantine_and_multihop_reasoning(
     assert rep.monty_overall_acc > rep.flat_rag_overall_acc + 0.5
 
     # Verify spreading activation & custom raw-text ingestion after reload
-    reloaded = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=64, seed=42)
+    reloaded = CorticalBrain(bridge, num_lms=2, subspace_dim=64, seed=42)
     reloaded.load(rep.checkpoint_path)
     spread = reloaded.predict_downstream("kestrel_vane", max_hops=4)
     assert spread["start_concept"] == "kestrel_vane"
@@ -584,11 +582,13 @@ def test_sparse_sdr_inverted_index_scales_prunes_sleeps_and_persists(
     assert len(rep.scale_rows) == 2
     r_3k = rep.scale_rows[-1]
     assert r_3k.num_concepts == 3000
-    # Sparse SDR inverted index prunes > 90% of LTM and runs faster than dense scan!
+    # Only a small working set is paged into the columns, and it finds what a full scan finds.
+    # (At 3,000 concepts paging costs more than scanning, so there is no speedup to assert here;
+    # docs/benchmarks has the search latencies at 100k and 1M.)
     assert r_3k.sparse_pruning_pct > 90.0
-    assert r_3k.speedup_vs_dense > 1.2
-    # O(N) Minicolumn-Bucket Sparse NREM runs cleanly and builds sibling planes
-    assert r_3k.nrem_planes_built > 0
+    assert r_3k.sparse_pre_acc >= r_3k.dense_4step_acc - 0.05
+    # A resident brain builds sibling planes during NREM; a paged one builds them while paging.
+    assert rep.scale_rows[0].nrem_planes_built > 0
     assert r_3k.ram_mb > 0.0
     # Checkpoint round-trip at max scale matches pre-save accuracy
     assert rep.max_scale_disk_mb > 0.0
@@ -601,23 +601,23 @@ def test_unified_monty_chat_routes_all_organs_and_refuses_unknowns(tmp_path: Pat
     from monty_lang.web.server import PlaygroundSession
 
     bridge = _mock_bridge()
-    brain_pkl = tmp_path / "brains" / "chat_test.pkl"
+    brain_dir = tmp_path / "brains" / "chat_test"
     build_scaled_monty_brain(
         bridge,
         target_count=100,
-        output_path=brain_pkl,
+        output_path=brain_dir,
         num_lms=2,
         max_workers=2,
         run_sleep=True,
-        bundle_motor_solver=True,
     )
 
     session = PlaygroundSession(
         LLMBridgeConfig(backend="mock", embedding_dim=64),
-        initial_brain=brain_pkl,
+        initial_brain=brain_dir,
         runs_root=tmp_path,
     )
     assert session.raw_mode is True
+    session._read_vespera()  # a saved brain does not get the demo graph by itself
 
     # 1) Lookup invented concept
     t1 = session.chat_turn("What is a vortel_ring?")["turn"]
@@ -693,26 +693,26 @@ def test_real_wordnet_sparse_brain_builds_and_loads_in_playground(tmp_path: Path
     from monty_lang.web.server import PlaygroundSession
 
     bridge = _mock_bridge()
-    out_pkl = tmp_path / "brains" / "monty_sparse_test.pkl"
+    out_dir = tmp_path / "brains" / "monty_sparse_test"
     rep = build_real_10k_monty_brain(
         bridge,
         wordnet_xml_gz=tmp_path / "missing_wordnet.xml.gz",  # offline fallback test
         curriculum_json=tmp_path / "missing_curr.json",
         target_total=120,
-        output_path=out_pkl,
+        output_path=out_dir,
         num_lms=2,
         subspace_dim=48,
         sdr_size=512,
         sdr_k=16,
         candidate_k=64,
     )
-    assert out_pkl.exists()
+    assert out_dir.exists()
     assert rep.total_concepts >= 90
 
     # Load Sparse SDR bundle directly into PlaygroundSession & test Chat + Poke + Sleep!
     session = PlaygroundSession(
         LLMBridgeConfig(backend="mock", embedding_dim=64),
-        initial_brain=out_pkl,
+        initial_brain=out_dir,
         runs_root=tmp_path,
     )
     st = session.get_state()
@@ -736,7 +736,7 @@ def test_curiosity_explorer_learns_verifies_and_discovers_multihop_chains(
 
     bridge = _mock_bridge()
     explorer = CuriosityExplorer(bridge, seed=42)
-    ckpt = tmp_path / "explored.pkl"
+    ckpt = tmp_path / "explored"
     rep = explorer.explore("electric motor", max_turns=10, save_path=ckpt)
     assert ckpt.exists()
     assert rep.turns_executed == 10
@@ -751,11 +751,12 @@ def test_curiosity_explorer_learns_verifies_and_discovers_multihop_chains(
 
 
 def test_level2_schema_induction_and_hands_to_feet_transfer(tmp_path: Path) -> None:
-    from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.knowledge_graph_lm import CausalEdge
     from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 
     bridge = _mock_bridge()
-    kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
 
     # Teach two distinct concrete motor pathways (vocal cords + hands)
     pathways = [
@@ -797,8 +798,8 @@ def test_level2_schema_induction_and_hands_to_feet_transfer(tmp_path: Path) -> N
     assert [s["status"] for s in hyp.predicted_slots[1:]] == ["missing", "missing", "missing"]
 
     # 3) CuriosityExplorer uses schema_slot_fill and converges early (<= 5 turns vs 10!)
-    explorer = CuriosityExplorer(bridge, kg_brain=kg, seed=42)
-    ckpt = tmp_path / "schema_brain.pkl"
+    explorer = CuriosityExplorer(bridge, brain=kg, seed=42)
+    ckpt = tmp_path / "schema_brain"
     rep = explorer.explore("brain motor control of human feet", max_turns=10, save_path=ckpt)
     assert rep.schema_transfer_used is True
     assert rep.pre_llm_hypothesis is not None
@@ -810,14 +811,14 @@ def test_level2_schema_induction_and_hands_to_feet_transfer(tmp_path: Path) -> N
     assert rep.schemas_mined_after[0]["support"] >= 3
 
     # 4) Checkpoint round-trip preserves induced Level-2 schemas & concept types
-    kg_reloaded = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_reloaded = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     kg_reloaded.load(ckpt)
     assert len(kg_reloaded.schemas) >= 1
     assert "motor_cortex" in kg_reloaded.concept_types
 
     # 5) Regression test: shared hub edge across 2 episodes (e.g. motor_cortex -> corticospinal_tract
     # confirmed by both hands & feet) bridges cleanly, while single-episode edges never bleed!
-    kg_shared = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_shared = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     for cid in (
         "motor_cortex",
         "corticospinal_tract",
@@ -861,7 +862,7 @@ def test_level2_schema_induction_and_hands_to_feet_transfer(tmp_path: Path) -> N
     assert shared_mined[0]["invariant_anchors"]["1"] == "corticospinal_tract"
 
     # 6) Regression test: single-episode synonyms MUST NOT self-induce a Level-2 schema!
-    kg_single = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_single = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     for src, tgt in [
         ("excitation_system", "rotor"),
         ("rotor", "stator_voltage"),
@@ -883,7 +884,7 @@ def test_level2_schema_induction_and_hands_to_feet_transfer(tmp_path: Path) -> N
 
     # 7) Domain-agnostic generality check: brand-new SOFTWARE CACHING domain (mixed signs [-1, +1])
     # Zero software keywords exist in schema_induction.py!
-    kg_sw = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_sw = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     for src, tgt, rel, pol, ep in [
         ("redis_cache_hits", "origin_database_load", "reduces", -1, "explore:redis_application_cache"),
         ("origin_database_load", "api_response_latency", "increases", 1, "explore:redis_application_cache"),
@@ -915,8 +916,8 @@ def test_six_universal_cognitive_coordinates_and_legacy_compat() -> None:
         UNIVERSAL_ROLES,
         resolve_role_for_ltm,
     )
+    from monty_lang.learning.cortical_brain import CorticalBrain
     from monty_lang.learning.relational_lm import RelationalMontyAgent
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
 
     bridge = _mock_bridge()
     assert UNIVERSAL_ROLES == (
@@ -931,7 +932,7 @@ def test_six_universal_cognitive_coordinates_and_legacy_compat() -> None:
     assert resolve_role_for_ltm("define", {"identity", "context"}) == "identity"
 
     # 1) Teach non-engineering concepts across all 6 Universal Cognitive Coordinates
-    agent = SparseSDRMontyAgent(bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42)
+    agent = CorticalBrain(bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42)
     concepts = {
         "french_revolution": {
             "identity": "Radical 1789 political upheaval overthrowing the Bourbon monarchy in France.",
@@ -980,18 +981,17 @@ def test_six_universal_cognitive_coordinates_and_legacy_compat() -> None:
 def test_sparse_sdr_hive_mind_multi_llm_fork_and_merge(tmp_path: Path) -> None:
     import pytest
 
-    from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.knowledge_graph_lm import CausalEdge
     from monty_lang.pipelines.hive_mind_merge import (
         ForkAssignment,
         run_sparse_hive_mind_merge,
     )
 
     bridge = _mock_bridge()
-    base = SparseSDRMontyAgent(
+    base = CorticalBrain(
         bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42
     )
-    cards: dict[str, dict[str, object]] = {}
     baseline_items = {
         "vortel_ring": "Hollow ceramic collar converting glacier drill vibration into warm brine.",
         "dax": "Bioluminescent tide-pool signal stone that flashes amber when salt drops.",
@@ -1002,10 +1002,9 @@ def test_sparse_sdr_hive_mind_multi_llm_fork_and_merge(tmp_path: Path) -> None:
         base.start_episode(mode="train", target_name=cid)
         base.step_text("identity", txt)
         base.end_episode()
-        cards[cid] = {"family": "novel", "is_novel": True, "facts": {"identity": txt}}
+        base.store.upsert(cid, description=txt, family="novel", is_novel=True)
 
-    kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
-    out_pkl = tmp_path / "hive_merged.pkl"
+    out_dir = tmp_path / "hive_merged"
 
     # Fork 4 parallel Sparse SDR workers against 4 distinct model labels & topics!
     assignments = [
@@ -1016,15 +1015,13 @@ def test_sparse_sdr_hive_mind_multi_llm_fork_and_merge(tmp_path: Path) -> None:
     ]
     rep = run_sparse_hive_mind_merge(
         embed_bridge=bridge,
-        base_agent=base,
-        base_kg=kg,
-        concept_cards=cards,
+        brain=base,
         assignments=assignments,
         max_workers=4,
         run_post_merge_nrem=True,
-        save_merged_agent_path=out_pkl,
+        save_merged_path=out_dir,
     )
-    assert out_pkl.exists()
+    assert out_dir.exists()
     assert rep.num_forks == 4
     assert rep.baseline_retention_before == 1.0
     assert rep.baseline_retention_after == 1.0
@@ -1032,8 +1029,8 @@ def test_sparse_sdr_hive_mind_multi_llm_fork_and_merge(tmp_path: Path) -> None:
     assert rep.edges_added >= 4
 
     # Verify cross-LLM consensus & cross-LLM conflict quarantine directly on KG merge!
-    kg_a = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
-    kg_b = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_a = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_b = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     for k_i, m_name, pol_conflict in ((kg_a, "llm_alpha", 1), (kg_b, "llm_beta", -1)):
         for n in ("rate_hike", "inflation", "housing_price"):
             k_i.concept_descs[n] = n.replace("_", " ")
@@ -1051,17 +1048,20 @@ def test_sparse_sdr_hive_mind_multi_llm_fork_and_merge(tmp_path: Path) -> None:
     assert len(merge_stats["cross_model_conflicts"]) == 1
     assert len(kg_a.quarantined_contradictions) == 1
 
-    # Verify incompatible seed merge raises ValueError cleanly
-    wrong_seed = SparseSDRMontyAgent(
+    # Prototypes are independent of the column seed, but tactile planes are not
+    wrong_seed = CorticalBrain(
         bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=999
     )
+    wrong_seed.store.upsert("dax", vectors={"define": bridge.embed(["a stone"])[0]})
+    base.merge_from(wrong_seed)
+    wrong_seed.refine_from_feedback("dax", "define", "a stone", accepted=False, rejected_text="a fish")
     with pytest.raises(ValueError, match="incompatible"):
         base.merge_from(wrong_seed)
 
 
 def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tmp_path) -> None:
-    from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.knowledge_graph_lm import CausalEdge
     from monty_lang.llm_bridge.client import LLMBridge, LLMBridgeConfig
     from monty_lang.pipelines.curiosity_forager import (
         ContinuousCuriosityForager,
@@ -1071,10 +1071,7 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
 
     cfg = LLMBridgeConfig(backend="mock", embedding_dim=128)
     bridge = LLMBridge(cfg)
-    agent = SparseSDRMontyAgent(
-        bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42
-    )
-    kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg = CorticalBrain(bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42)
     kg.concept_descs["solar_panel"] = "A photovoltaic panel converting sunlight to DC power."
     kg.concept_descs["battery_bank"] = "An energy storage bank of rechargeable cells."
     kg.edges[("solar_panel", "battery_bank")] = CausalEdge(
@@ -1086,18 +1083,11 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
         "seed_ep",
         episodes=["seed_ep"],
     )
-    cards = {
-        "microgrid": {"family": "energy", "facts": {"define": "A localized power grid."}},
-        "inverter": {"family": "energy", "facts": {"define": "Converts DC electricity to AC."}},
-    }
+    kg.store.upsert("microgrid", description="A localized power grid.", family="energy")
+    kg.store.upsert("inverter", description="Converts DC electricity to AC.", family="energy")
 
-    autosave_path = tmp_path / "forager_kg.pkl"
-    forager = ContinuousCuriosityForager(
-        bridge=bridge,
-        kg_brain=kg,
-        main_agent=agent,
-        concept_cards=cards,
-    )
+    autosave_path = tmp_path / "forager_brain"
+    forager = ContinuousCuriosityForager(bridge=bridge, brain=kg)
     st = forager.run_sync(
         ForagerConfig(
             max_cycles=3,
@@ -1106,7 +1096,7 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
             min_turns_per_cycle=3,
             cooldown_seconds=0.0,
             tutor_models=["mock-alpha", "mock-beta"],
-            autosave_kg_path=str(autosave_path),
+            autosave_path=str(autosave_path),
         )
     )
     assert not st.running
@@ -1123,10 +1113,9 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
         run_parallel_swarm_forager,
     )
 
-    swarm_agent = SparseSDRMontyAgent(
+    swarm_agent = CorticalBrain(
         bridge, num_lms=2, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42
     )
-    swarm_cards: dict[str, dict[str, object]] = {}
     for cid, txt in {
         "electric_generator": "Converts mechanical rotation into alternating electrical current.",
         "steam_turbine": "Extracts thermal energy from pressurized steam into shaft rotation.",
@@ -1138,14 +1127,11 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
         swarm_agent.start_episode(mode="train", target_name=cid)
         swarm_agent.step_text("identity", f"{cid.replace('_', ' ')}: {txt}")
         swarm_agent.end_episode()
-        swarm_cards[cid] = {"family": "energy", "is_novel": False, "facts": {"identity": txt}}
+        swarm_agent.store.upsert(cid, description=txt, family="energy")
 
-    swarm_kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     swarm_rep = run_parallel_swarm_forager(
         embed_bridge=bridge,
-        base_agent=swarm_agent,
-        base_kg=swarm_kg,
-        concept_cards=swarm_cards,
+        brain=swarm_agent,
         specs=[
             SwarmForagerSpec("inst_1", "electrical generation", ["mock-a", "mock-b"], max_cycles=2, max_total_llm_calls=8, max_turns_per_cycle=4, min_turns_per_cycle=3, forage_mode="balanced"),
             SwarmForagerSpec("inst_2", "thermal turbines", ["mock-b", "mock-a"], max_cycles=2, max_total_llm_calls=8, max_turns_per_cycle=4, min_turns_per_cycle=3, forage_mode="analogy"),
@@ -1185,8 +1171,8 @@ def test_continuous_curiosity_forager_picks_internal_gaps_and_respects_budget(tm
 
 def test_understanding_proof_semantic_fusion_and_cortical_xray(tmp_path) -> None:
     from monty_lang.eval.understanding_proof import run_understanding_proof
-    from monty_lang.learning.knowledge_graph_lm import CausalEdge, ConnectedMontyBrain
-    from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.knowledge_graph_lm import CausalEdge
     from monty_lang.llm_bridge.client import LLMBridge, LLMBridgeConfig
     from monty_lang.web.server import PlaygroundSession
 
@@ -1194,8 +1180,8 @@ def test_understanding_proof_semantic_fusion_and_cortical_xray(tmp_path) -> None
     bridge = LLMBridge(cfg)
 
     # 1. Cross-fork semantic entity fusion (rotor_assembly_rotation -> rotor_rotation)
-    kg_a = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
-    kg_b = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_a = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
+    kg_b = CorticalBrain(bridge, num_lms=2, subspace_dim=48, seed=42)
     kg_a.concept_descs["rotor_rotation"] = "Spinning motion of the generator rotor shaft."
     kg_a.concept_descs["alternating_current"] = "Oscillating electrical current induced in stator coils."
     kg_a.edges[("rotor_rotation", "alternating_current")] = CausalEdge(
@@ -1240,7 +1226,7 @@ def test_understanding_proof_semantic_fusion_and_cortical_xray(tmp_path) -> None
     assert by_id["test_4_lie_detection"].full_monty_acc == 1.0
 
     # 3. Cortical Column X-Ray & Live TBP Ablations
-    sdr = SparseSDRMontyAgent(
+    sdr = CorticalBrain(
         bridge, num_lms=3, subspace_dim=48, sdr_size=256, sdr_k=12, seed=42
     )
     for cid, txt in {

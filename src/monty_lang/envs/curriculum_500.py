@@ -1,24 +1,20 @@
 """Scalable 500+ Concept Curriculum Generator & Unified Monty Brain Builder.
 
-Builds a large, inspectable, self-contained Monty brain (``monty_500_brain.pkl``)
-combining:
+Builds a large, inspectable, self-contained Monty brain directory combining:
   1. Our curated 64 confusable-concept bank (``CONCEPT_BANK_64``).
-  2. 6 exact SymPy mechanical/math laws learned via tactile self-play + REM.
+  2. 6 exact SymPy mechanical/math laws with tactile planes against known misconceptions.
   3. 32 completely invented "Truth-Serum" concepts (impossible for any LLM to
      know from pretraining, so users can test genuine Monty LTM vs. LLM recall).
   4. Scalable domain expansion via Vertex AI / Gemini / vLLM (or deterministic
      procedural fallback in ``mock`` mode) across 16 technical & scientific
      domains up to ``target_count`` (default 500, supports 1,000+).
-  5. Offline NREM synaptic downscaling & sibling plane sorting + unsupervised
-     cross-domain Dream Link discovery + bundled SymPy Motor Solver LTM.
+  5. Offline NREM centering + unsupervised cross-domain Dream Link discovery.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import pickle
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
@@ -27,16 +23,18 @@ from typing import Any
 
 import numpy as np
 
+from monty_lang.envs.brain_builder import (
+    bank_recall,
+    discover_dream_links,
+    save_links,
+    teach_items,
+    teach_laws,
+)
 from monty_lang.envs.concept_bank_64 import CONCEPT_BANK_64, STRESS_ROLES
 from monty_lang.envs.sympy_verifier import MECHANICAL_MATH_LAWS
-from monty_lang.learning.relational_lm import RelationalMontyAgent, _unit
-from monty_lang.learning.sleep import DreamLink, SleepConsolidator
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.pipelines.interactive_tutor import InteractiveTutorLoop
-from monty_lang.pipelines.motor_math_agent import (
-    MotorMathAgent,
-    build_training_problems,
-)
+from monty_lang.naming import slugify as _slugify
 
 logger = logging.getLogger(__name__)
 
@@ -274,16 +272,10 @@ class BrainBuildReport:
     sample_eval_margin_4step: float
     mean_eval_ms_per_concept: float
     build_seconds: float
-    motor_solver_bundled: bool
     top_dream_links: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def _slugify(name: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
-    return s[:40] if s else "concept"
 
 
 def _parse_json_array(raw: str) -> list[dict[str, Any]]:
@@ -371,90 +363,25 @@ def _generate_domain_batch(
     return valid
 
 
-def _discover_cross_domain_links(
-    agent: RelationalMontyAgent,
-    family_of: dict[str, str],
-    *,
-    top_k: int = 20,
-) -> list[DreamLink]:
-    """Vectorized cross-domain analogy discovery over directed edge_deltas (fast even at N=2,000!)."""
-    edge_keys = [("define", "cause"), ("cause", "effect"), ("define", "effect")]
-    lm0 = agent.lms[0]
-    cids: list[str] = []
-    fams: list[str] = []
-    sigs: list[np.ndarray] = []
-
-    for cid in agent.known_concepts:
-        fam = family_of.get(cid)
-        if not fam:
-            continue
-        g = lm0.ltm.get(cid)
-        if g is None:
-            continue
-        parts = [g.edge_deltas[k] for k in edge_keys if k in g.edge_deltas]
-        if len(parts) == len(edge_keys):
-            cids.append(cid)
-            fams.append(fam)
-            sigs.append(_unit(np.concatenate(parts)))
-
-    if len(cids) < 2:
-        return []
-
-    mat = np.vstack(sigs)  # (N, 3*d)
-    sim_mat = mat @ mat.T  # Single BLAS call even for N=2000!
-    n = len(cids)
-    # Mask same-domain and lower triangle
-    candidates: list[tuple[float, int, int]] = []
-    for i in range(n):
-        fi = fams[i]
-        row = sim_mat[i]
-        # Top-4 cross-domain candidates per concept keeps list O(N) instead of O(N^2)
-        order = np.argsort(row)[::-1]
-        picked = 0
-        for j_np in order:
-            j = int(j_np)
-            if j <= i or fams[j] == fi:
-                continue
-            candidates.append((float(row[j]), i, j))
-            picked += 1
-            if picked >= 3:
-                break
-
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    links: list[DreamLink] = []
-    for sim, i, j in candidates[:top_k]:
-        links.append(
-            DreamLink(
-                concept_a=cids[i],
-                family_a=fams[i],
-                concept_b=cids[j],
-                family_b=fams[j],
-                structural_similarity=round(sim, 4),
-            )
-        )
-    return links
-
-
 def build_scaled_monty_brain(
     bridge: LLMBridge,
     *,
     target_count: int = 500,
-    output_path: str | Path = Path("runs/brains/monty_500_brain.pkl"),
+    output_path: str | Path = Path("runs/brains/monty_500_brain"),
     curriculum_cache_path: str | Path | None = None,
     num_lms: int = 3,
     seed: int = 42,
     max_workers: int = 6,
     run_sleep: bool = True,
-    bundle_motor_solver: bool = True,
 ) -> BrainBuildReport:
-    """Build, consolidate, benchmark, and persist a scaled Monty Brain Bundle."""
+    """Build, consolidate, benchmark, and persist a scaled Monty brain directory."""
     t0 = time.perf_counter()
-    out_pkl = Path(output_path)
-    out_pkl.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(output_path)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
     cache_json = (
         Path(curriculum_cache_path)
         if curriculum_cache_path is not None
-        else out_pkl.with_suffix(".concepts.json")
+        else out_dir.with_suffix(".concepts.json")
     )
 
     # 1. Assemble seed concepts: 64 curated bank + 24 extra truth-serum novel concepts
@@ -527,147 +454,43 @@ def build_scaled_monty_brain(
         # Save generated curriculum JSON for full inspectability & reproducibility
         cache_json.write_text(json.dumps(concepts, indent=2), encoding="utf-8")
 
-    # 3. Train 6 exact SymPy mechanical/math laws via InteractiveTutorLoop + REM!
-    tutor = InteractiveTutorLoop(bridge, num_lms=num_lms, seed=seed)
-    tutor.run(checkpoint_dir=None)
-    agent = tutor.agent
-    subspace_dim = agent.lms[0].subspace_dim
+    # 3. Batch-embed every concept text and the held-out clues
+    texts = [item[role] for item in concepts for role in STRESS_ROLES]
+    texts += [c.eval[role] for c in CONCEPT_BANK_64 for role in STRESS_ROLES]
+    unique = list(dict.fromkeys(texts))
+    vectors: dict[str, np.ndarray] = {}
+    for i in range(0, len(unique), 64):
+        chunk = unique[i : i + 64]
+        vectors.update(zip(chunk, bridge.embed(chunk), strict=True))
 
-    # 4. Batch-embed all concept texts cleanly (64 per call -> fast!)
-    all_texts: list[str] = []
-    for item in concepts:
-        for role in STRESS_ROLES:
-            all_texts.append(item[role])
-    vec_map: dict[str, np.ndarray] = {}
-    unique_texts = list(dict.fromkeys(all_texts))
-    batch_size = 64
-    for i in range(0, len(unique_texts), batch_size):
-        chunk = unique_texts[i : i + batch_size]
-        vecs = bridge.embed(chunk)
-        for t, v in zip(chunk, vecs, strict=True):
-            vec_map[t] = v
-
-    # 5. Ingest every concept 1-shot into Monty's LTM + build inspectable concept_cards
-    concept_cards: dict[str, dict[str, Any]] = {}
-    for law_id, law in MECHANICAL_MATH_LAWS.items():
-        concept_cards[law_id] = {
-            "family": f"sympy_{law.domain}",
-            "is_novel": False,
-            "equation": law.equation_str,
-            "facts": {
-                "define": law.initial_define,
-                "perturbation:scale_up": law.true_perturbation,
-                "boundary": law.true_boundary,
-            },
-        }
-
-    for item in concepts:
-        nm = item["name"]
-        agent.start_episode(mode="train", target_name=nm)
-        for role in STRESS_ROLES:
-            agent.step_text(role, item[role], embedding=vec_map[item[role]])
-        agent.end_episode()
-        concept_cards[nm] = {
-            "family": item["family"],
-            "is_novel": bool(item.get("is_novel", False)),
-            "facts": {r: item[r] for r in STRESS_ROLES},
-        }
-
-    # 6. Offline NREM + REM Sleep Consolidation
-    n_centered = 0
-    n_planes = 0
-    if run_sleep:
-        consolidator = SleepConsolidator()
-        n_centered, n_planes = consolidator.run_nrem(
-            agent, top_k_siblings=2, min_collision_sim=0.30
+    # 4. Teach, sleep, and test in a scratch brain; the output appears only once it is complete
+    brain = CorticalBrain(bridge, num_lms=num_lms, seed=seed)
+    try:
+        teach_items(brain, concepts, vectors)
+        teach_laws(brain)
+        centered, planes = brain.run_nrem_sleep() if run_sleep else (0, 0)
+        family_of = {c.concept_id: c.family for c in brain.store.iter_concepts()}
+        links = discover_dream_links(brain, family_of)
+        save_links(brain, links)
+        recall = bank_recall(brain, vectors)
+        brain.save(out_dir)
+        return BrainBuildReport(
+            output_path=str(out_dir),
+            total_concepts=len(brain.known_concepts),
+            novel_concepts=brain.store.count("novel"),
+            sympy_laws=len(MECHANICAL_MATH_LAWS),
+            domains_count=len(set(family_of.values())),
+            embedding_dim=bridge.config.embedding_dim,
+            subspace_dim=brain.subspace_dim,
+            num_lms=num_lms,
+            nrem_roles_centered=centered,
+            nrem_sibling_planes=planes,
+            dream_links_count=len(links),
+            sample_eval_acc_4step=recall.accuracy,
+            sample_eval_margin_4step=recall.margin,
+            mean_eval_ms_per_concept=recall.ms_per_concept,
+            build_seconds=round(time.perf_counter() - t0, 2),
+            top_dream_links=[asdict(link) for link in links[:8]],
         )
-        # Action-conditioned REM stabilization for the 6 SymPy laws
-        consolidator.run_rem_dreaming(agent, bridge)
-
-    family_of = {cid: meta["family"] for cid, meta in concept_cards.items()}
-    dream_links = _discover_cross_domain_links(agent, family_of, top_k=24)
-
-    # 7. Bundle a pre-trained SymPy Motor Solver LTM right inside the brain file!
-    motor_payload: dict[str, Any] | None = None
-    if bundle_motor_solver:
-        motor = MotorMathAgent(bridge, num_lms=num_lms, seed=seed)
-        train_probs = build_training_problems()
-        for _epoch in range(2):
-            for prob in train_probs:
-                motor.learn_from_episode(prob)
-        SleepConsolidator().run_nrem(motor.agent, top_k_siblings=3, min_collision_sim=0.10)
-        motor_payload = {
-            "ltms": [lm.ltm for lm in motor.agent.lms],
-            "role_mean_biases": [lm.role_mean_bias for lm in motor.agent.lms],
-            "sibling_planes": [lm.sibling_planes for lm in motor.agent.lms],
-            "subspace_dim": motor.subspace_dim,
-            "num_lms": num_lms,
-            "seed": seed,
-        }
-
-    # 8. Quick held-out recall + BLAS latency benchmark on the 64-concept bank eval clues
-    eval_entries = [c for c in CONCEPT_BANK_64 if c.name in concept_cards]
-    eval_texts = [c.eval[r] for c in eval_entries for r in STRESS_ROLES]
-    eval_vecs: dict[str, np.ndarray] = {}
-    for i in range(0, len(eval_texts), batch_size):
-        chunk = eval_texts[i : i + batch_size]
-        vecs = bridge.embed(chunk)
-        for t, v in zip(chunk, vecs, strict=True):
-            eval_vecs[t] = v
-
-    hits = []
-    margins = []
-    t_eval_start = time.perf_counter()
-    for c in eval_entries:
-        agent.start_episode(mode="eval")
-        snap = None
-        for role in STRESS_ROLES:
-            snap = agent.step_text(role, c.eval[role], embedding=eval_vecs[c.eval[role]])
-        assert snap is not None
-        hits.append(1.0 if snap.top_concept == c.name else 0.0)
-        margins.append(snap.margin)
-    eval_ms = ((time.perf_counter() - t_eval_start) * 1000.0) / max(len(eval_entries), 1)
-
-    # 9. Persist Unified Brain Bundle (.pkl — 100% backward-compatible with RelationalMontyAgent.load!)
-    payload: dict[str, Any] = {
-        "ltms": [lm.ltm for lm in agent.lms],
-        "role_mean_biases": [lm.role_mean_bias for lm in agent.lms],
-        "sibling_planes": [lm.sibling_planes for lm in agent.lms],
-        "meta": {
-            "embedding_dim": bridge.config.embedding_dim,
-            "subspace_dim": subspace_dim,
-            "num_lms": num_lms,
-            "seed": seed,
-            "embedding_model": bridge.config.embedding_model,
-            "backend": bridge.config.backend,
-        },
-        "concept_cards": concept_cards,
-        "dream_links": [asdict(d) for d in dream_links],
-        "motor_solver": motor_payload,
-    }
-    with out_pkl.open("wb") as f:
-        pickle.dump(payload, f)
-
-    novel_count = sum(1 for m in concept_cards.values() if m.get("is_novel"))
-    domains = {m["family"] for m in concept_cards.values()}
-    elapsed = time.perf_counter() - t0
-
-    return BrainBuildReport(
-        output_path=str(out_pkl),
-        total_concepts=len(agent.known_concepts),
-        novel_concepts=novel_count,
-        sympy_laws=len(MECHANICAL_MATH_LAWS),
-        domains_count=len(domains),
-        embedding_dim=bridge.config.embedding_dim,
-        subspace_dim=subspace_dim,
-        num_lms=num_lms,
-        nrem_roles_centered=n_centered,
-        nrem_sibling_planes=n_planes,
-        dream_links_count=len(dream_links),
-        sample_eval_acc_4step=round(float(np.mean(hits)), 4),
-        sample_eval_margin_4step=round(float(np.mean(margins)), 3),
-        mean_eval_ms_per_concept=round(eval_ms, 2),
-        build_seconds=round(elapsed, 2),
-        motor_solver_bundled=motor_payload is not None,
-        top_dream_links=[asdict(d) for d in dream_links[:8]],
-    )
+    finally:
+        brain.close()

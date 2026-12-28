@@ -144,69 +144,96 @@ def test_determinism_in_process_and_across_subprocesses() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_semantic_similarity_synonyms_paraphrases_and_morphology() -> None:
+def _similarity(enc: WordSDRSemanticFoldingEncoder, a: str, b: str) -> float:
+    return _cosine(*enc.encode([a, b], dim=256))
+
+
+def test_without_a_corpus_only_word_forms_are_similar() -> None:
+    """No synonym knowledge is built in: it has to be learned by ``fit``."""
     enc = WordSDRSemanticFoldingEncoder()
-
-    related_pairs = [
-        ("the temperature increased", "the heat rose"),
-        ("auger rotation speed", "rotating auger speed"),
-        ("pressure decreases", "pressure drops"),
-        ("rapidly cooling liquid", "fast chilling water"),
-        ("heating the ceramic vessel", "heat inside the clay bowl"),
-    ]
-    unrelated_pairs = [
-        ("the temperature increased", "a brass foghorn"),
-        ("auger rotation speed", "autumn honey treaty"),
-        ("pressure decreases", "a brass foghorn"),
-        ("rapidly cooling liquid", "corporate bond maturity"),
-    ]
-
-    related_scores: list[float] = []
-    for a, b in related_pairs:
-        va, vb = enc.encode([a, b], dim=256)
-        related_scores.append(_cosine(va, vb))
-
-    unrelated_scores: list[float] = []
-    for a, b in unrelated_pairs:
-        va, vb = enc.encode([a, b], dim=256)
-        unrelated_scores.append(_cosine(va, vb))
-
-    max_unrelated = max(unrelated_scores)
-    min_related = min(related_scores)
-
-    assert min_related > max_unrelated + 0.20, (
-        f"Expected all related pairs ({related_scores}) to clearly exceed "
-        f"all unrelated pairs ({unrelated_scores})"
-    )
-    # Specifically verify key pairs requested
-    assert related_scores[0] > 0.35  # ("the temperature increased", "the heat rose")
-    assert related_scores[1] > 0.70  # ("auger rotation speed", "rotating auger speed")
-    assert related_scores[2] > 0.55  # ("pressure decreases", "pressure drops")
+    assert not enc.is_fitted
+    assert _similarity(enc, "auger rotation speed", "rotating auger speed") > 0.7
+    for a, b in (("the temperature increased", "the heat rose"), ("fast", "rapid"), ("bowl", "vessel")):
+        assert abs(_similarity(enc, a, b)) < 0.2
 
 
-def test_antonym_and_negation_separation() -> None:
+# Ordinary sentences in which the paired words share contexts but never appear together.
+_WEATHER = [
+    "the {} of the oven went up during baking", "a thermometer measures the {} of the water",
+    "summer brings high {} to the desert", "the {} of the engine must stay low",
+    "ice melts when the {} goes up", "warm clothes protect against low {}",
+]
+_SPEEDY = [
+    "a {} runner won the race", "the {} train arrived early", "a {} car passed the slow truck",
+    "she gave a {} answer to the question", "the {} river carried the boat away",
+    "a {} pulse can be a sign of stress",
+]
+_OTHER = [
+    "the painter sold a portrait to the museum", "farmers sell honey at the village market",
+    "the violin concerto ended with applause", "a treaty was signed by both governments",
+    "bread and cheese were served at lunch", "the poet wrote verses about autumn",
+]
+
+
+def _corpus() -> list[str]:
+    pairs = ((_WEATHER, ("temperature", "heat")), (_SPEEDY, ("fast", "rapid")))
+    return [t.format(w) for frames, words in pairs for w in words for t in frames] * 2 + _OTHER * 2
+
+
+def test_fit_learns_synonyms_from_running_text_alone() -> None:
+    enc = WordSDRSemanticFoldingEncoder().fit(_corpus())
+    assert enc.is_fitted
+    for a, b, other in (("temperature", "heat", "violin"), ("fast", "rapid", "treaty")):
+        assert _similarity(enc, a, b) > 0.5
+        assert _similarity(enc, a, b) > _similarity(enc, a, other) + 0.3
+
+
+def test_a_fitted_model_survives_saving_and_names_its_space(tmp_path: Path) -> None:
+    from monty_lang.llm_bridge import LLMBridge, LLMBridgeConfig
+    from monty_lang.storage import EncoderMetadata, IncompatibleVectorSpaceError
+
+    enc = WordSDRSemanticFoldingEncoder().fit(_corpus())
+    model = tmp_path / "words.npz"
+    digest = enc.save(model)
+    again = WordSDRSemanticFoldingEncoder.load(model)
+    texts = ["the temperature of the rapid river", "unseen zorblax words", ""]
+    assert np.array_equal(again.encode(texts, dim=256), enc.encode(texts, dim=256))
+    assert again.fit_summary == enc.fit_summary
+
+    fitted = LLMBridge(LLMBridgeConfig(backend="local", word_sdr_model=str(model)))
+    plain = LLMBridge(LLMBridgeConfig(backend="local"))
+    assert digest[:8] in fitted.config.embedding_model
+    assert np.allclose(fitted.embed(texts), enc.encode(texts, dim=256))
+    spaces = [EncoderMetadata.from_bridge_config(b.config) for b in (fitted, plain)]
+    with pytest.raises(IncompatibleVectorSpaceError):  # vectors from the two are not comparable
+        spaces[0].require_same_space(spaces[1])
+
+
+def test_fit_encoder_reads_wordnet_glosses_but_not_its_relations(tmp_path: Path) -> None:
+    from monty_lang.pipelines.encoder_fit import fit_encoder, iter_texts
+
+    entry = "00001740 03 n 02 entity 0 thing 0 001 ~ 00001930 n 0000 | that which exists  \n"
+    folder = tmp_path / "dict"
+    folder.mkdir()
+    for part in ("noun", "verb", "adj", "adv"):
+        (folder / f"data.{part}").write_text("  1 license text | ignored\n" + entry, encoding="utf-8")
+    assert list(iter_texts(folder)) == ["entity that which exists", "thing that which exists"] * 4
+
+    text = tmp_path / "corpus.txt"
+    text.write_text("\n".join(_corpus()), encoding="utf-8")
+    encoder, digest = fit_encoder(text, tmp_path / "model.npz")
+    assert encoder.is_fitted and digest and (tmp_path / "model.npz").exists()
+
+
+def test_negation_changes_the_encoding() -> None:
     enc = WordSDRSemanticFoldingEncoder()
-    v_inc, v_rose, v_dec, v_not_inc = enc.encode(
-        [
-            "the temperature increased",
-            "the heat rose",
-            "the temperature decreased",
-            "the temperature did not increase",
-        ],
-        dim=256,
-    )
-
-    sim_paraphrase = _cosine(v_inc, v_rose)
-    sim_antonym = _cosine(v_inc, v_dec)
-    sim_negated = _cosine(v_inc, v_not_inc)
-
-    assert sim_paraphrase > sim_antonym
-    assert sim_paraphrase > sim_negated
+    plain, negated = "the temperature did increase", "the temperature did not increase"
+    assert _similarity(enc, plain, negated) < 0.9
 
 
 def test_corpus_fit_semantic_folding_learns_novel_synonyms() -> None:
-    # Invented domain words with zero lexical overlap and absent from built-in lexicon
-    enc = WordSDRSemanticFoldingEncoder(use_builtin_semantics=True)
+    # Invented domain words with zero lexical overlap
+    enc = WordSDRSemanticFoldingEncoder()
     before_a, before_b, _ = enc.encode(
         ["zorblax", "flibber", "quuxmorn"], dim=256
     )
@@ -476,7 +503,7 @@ def test_long_unrelated_texts_have_near_zero_similarity() -> None:
 
 
 def test_binarize_never_activates_silent_bits() -> None:
-    enc = WordSDRSemanticFoldingEncoder(use_builtin_semantics=False)
+    enc = WordSDRSemanticFoldingEncoder()
     support = enc.encode_sdr("ox") > 0
     binary = enc.encode_sdr("ox", binarize_k=2000)
     assert np.array_equal(binary > 0, support)

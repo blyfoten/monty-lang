@@ -1,6 +1,5 @@
-"""Scalable cortical storage: memory-mapped vectors, SDR index, SQLite cards, delta buffer."""
+"""Cortical brain memory: mapped prototypes, SDR index, signed synapses, symbols, hot delta."""
 
-from monty_lang.storage.concept_db import ConceptRecord, EdgeRecord
 from monty_lang.storage.cortical_store import (
     DEFAULT_ROLE,
     CompactionReport,
@@ -14,6 +13,7 @@ from monty_lang.storage.metadata import (
     StorageError,
     StoreLockedError,
 )
+from monty_lang.storage.records import ConceptRecord, EdgeRecord
 
 __all__ = [
     "DEFAULT_ROLE",

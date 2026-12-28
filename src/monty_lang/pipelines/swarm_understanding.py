@@ -1,7 +1,7 @@
 """Deterministic Swarm-Fused "Understanding" Brain for the Playground (0 LLM chat calls).
 
 Splits the multi-domain Understanding Proof curriculum across several forked
-``ConnectedMontyBrain`` instances, as if parallel swarm members had each studied a
+``CorticalBrain`` instances, as if parallel swarm members had each studied a
 few domains. One extra fork re-observes two domains under its own entity names
 ("storage_tank_temperature" for "tank_temperature"). The forks are merged with
 cross-fork semantic entity fusion, then slept on (NREM + REM) so the result carries
@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from monty_lang.eval.understanding_proof import _seed_understanding_kg
-from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge
 
 
@@ -64,13 +64,13 @@ class SwarmFusionSummary:
         return asdict(self)
 
 
-def _new_brain(bridge: LLMBridge) -> ConnectedMontyBrain:
-    return ConnectedMontyBrain(
+def _new_brain(bridge: LLMBridge) -> CorticalBrain:
+    return CorticalBrain(
         bridge, num_lms=2, subspace_dim=min(96, bridge.config.embedding_dim), seed=42
     )
 
 
-def _build_fork(curriculum: ConnectedMontyBrain, spec: SwarmForkSpec) -> ConnectedMontyBrain:
+def _build_fork(curriculum: CorticalBrain, spec: SwarmForkSpec) -> CorticalBrain:
     """Teach one fork its share of ``curriculum``, renaming entities to the fork's aliases."""
     fork = _new_brain(curriculum.bridge)
     for edge in curriculum.edges.values():
@@ -101,7 +101,7 @@ def _build_fork(curriculum: ConnectedMontyBrain, spec: SwarmForkSpec) -> Connect
 
 def build_swarm_fused_understanding_brain(
     bridge: LLMBridge,
-) -> tuple[ConnectedMontyBrain, SwarmFusionSummary]:
+) -> tuple[CorticalBrain, SwarmFusionSummary]:
     """Build, fuse, and consolidate the swarm forks; fully offline with a ``mock`` bridge."""
     chat_calls_before = bridge.stats.chat_calls
     curriculum = _new_brain(bridge)

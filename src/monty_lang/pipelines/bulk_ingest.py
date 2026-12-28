@@ -34,9 +34,9 @@ from typing import Any, BinaryIO, Literal
 import numpy as np
 import numpy.typing as npt
 
-from monty_lang.envs.curriculum_500 import _slugify
 from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.local_encoder import WordSDRSemanticFoldingEncoder
+from monty_lang.naming import slugify as _slugify
 from monty_lang.storage import ConceptRecord, CorticalStore, EdgeRecord, EncoderMetadata
 
 CorpusFormat = Literal["auto", "wikipedia", "wikidata", "jsonl", "tsv"]
@@ -402,9 +402,12 @@ def _word(value: int) -> str:
 _worker_encoder: WordSDRSemanticFoldingEncoder | None = None
 
 
-def _init_worker(seed: int) -> None:
+def _init_worker(seed: int, model: str) -> None:
     global _worker_encoder
-    _worker_encoder = WordSDRSemanticFoldingEncoder(seed=seed)
+    _worker_encoder = (
+        WordSDRSemanticFoldingEncoder.load(model) if model
+        else WordSDRSemanticFoldingEncoder(seed=seed)
+    )
 
 
 def _encode_in_worker(texts: list[str], dim: int) -> npt.NDArray[np.float32]:
@@ -436,10 +439,11 @@ def _embed_batches[T](
         for payload, texts in batches:
             yield payload, bridge.embed(texts, cache=False)
         return
+    initargs = (bridge.config.seed, bridge.config.word_sdr_model or "")
     context = multiprocessing.get_context("spawn")
     dim = bridge.config.embedding_dim
     with _single_threaded_children(), ProcessPoolExecutor(
-        workers, mp_context=context, initializer=_init_worker, initargs=(bridge.config.seed,)
+        workers, mp_context=context, initializer=_init_worker, initargs=initargs
     ) as pool:
         waiting: deque[tuple[T, Future[npt.NDArray[np.float32]]]] = deque()
         try:
@@ -477,9 +481,9 @@ def _to_records(
 ) -> tuple[list[ConceptRecord], list[EdgeRecord], list[tuple[str, str, str, int, str]]]:
     """Assign concept IDs without ever overwriting an unrelated concept of the same name."""
     unique = {item.source_key: item for item in items}
-    known = store.db.cids_by_source(unique)
+    known = store.by_source(unique)
     slugs = {key: _concept_slug(item.name) for key, item in unique.items()}
-    taken = set(store.db.ids_of(slugs.values()))
+    taken = set(store.ids_of(slugs.values()))
     records, edges, pending = [], [], []
     for key, item in unique.items():
         cid = known.get(key)
@@ -526,9 +530,13 @@ def ingest_items(
     limit: int | None = None,
     resume_key: str | None = None,
     report: IngestReport | None = None,
+    keep_text: bool = False,
     on_batch: Callable[[IngestReport], None] | None = None,
 ) -> IngestReport:
     """Embed ``items`` and commit them batch by batch, then compact.
+
+    ``keep_text`` also stores each description verbatim, so the chat can quote it. Without it the
+    brain keeps only labels, prototypes, and synapses.
 
     If interrupted, committed batches are kept. Calling again with the same ``resume_key`` skips
     them.
@@ -537,10 +545,10 @@ def ingest_items(
     report = report or IngestReport()
     progress_key = f"ingest:{resume_key}"
     if resume_key is not None:
-        report.resumed_after = int(store.db.get_meta(progress_key, "0") or 0)
+        report.resumed_after = int(store.get_meta(progress_key, 0))
     calls_before = bridge.stats.remote_calls
-    edges_before = store.db.count("edges")
-    contradictions_before = len(store.db.objects("contradiction"))
+    edges_before = store.count("synapses")
+    contradictions_before = len(store.objects("contradiction"))
     t0 = time.perf_counter()
 
     source = itertools.islice(items, report.resumed_after, limit)
@@ -572,7 +580,8 @@ def ingest_items(
             edges=edges,
             pending_edges=pending,
             redirects=[(a, c) for a, c in redirects if a != c],
-            progress=(progress_key, str(seen)) if resume_key is not None else None,
+            keep_text=keep_text,
+            progress=(progress_key, seen) if resume_key is not None else None,
         )
         report.items_read += len(batch)
         report.concepts_written += len(records)
@@ -584,8 +593,8 @@ def ingest_items(
     report.embed_and_store_seconds = round(time.perf_counter() - t0, 3)
     compaction = store.compact()
     report.compact_seconds = compaction.seconds if compaction else 0.0
-    report.edges_added = store.db.count("edges") - edges_before
-    report.contradictions = len(store.db.objects("contradiction")) - contradictions_before
+    report.edges_added = store.count("synapses") - edges_before
+    report.contradictions = len(store.objects("contradiction")) - contradictions_before
     report.remote_calls = bridge.stats.remote_calls - calls_before
     report.store = store.stats()
     return report
@@ -611,7 +620,7 @@ def ingest_corpus(
     key = f"{corpus.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{fmt}:{language}"
     report = IngestReport()
     if not resume:
-        store.db.set_meta(f"ingest:{key}", "0")
+        store.set_meta(f"ingest:{key}", 0)
     with open_corpus(corpus) as fh:
         items = READERS[fmt](io.BufferedReader(fh, 1 << 20), report, language=language)  # type: ignore[arg-type]
         try:

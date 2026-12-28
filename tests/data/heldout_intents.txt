@@ -1,0 +1,68 @@
+# Held-out paraphrases for the Cortical Intent Column. They were fixed before the final training
+# sentences were written, and are never used for training or tuning.
+#   action | utterance | causes (comma separated, with sign) | effect or topic | overall polarity
+diagnose | Why is auger speed so low? | | auger_speed | -1
+diagnose | What is making ash fallout go up? | | ash_fallout | +1
+diagnose | Tank temperature dropped last night, do you know the reason? | | tank_temperature | -1
+diagnose | What led to the fall in turbine rpm? | | turbine_rpm | -1
+diagnose | Can you find out why ice friction rose? | | ice_friction | +1
+diagnose | I'm seeing a decline in auger speed. What might explain it? | | auger_speed | -1
+diagnose | What's the culprit behind rising silt drag? | | silt_drag | +1
+diagnose | Track down the source of the drop in tank temperature | | tank_temperature | -1
+diagnose | Glare leak is getting worse, what's going on? | | glare_leak | +1
+improve | How could I make auger speed go up? | | auger_speed | +1
+improve | How should we lower ash fallout? | | ash_fallout | -1
+improve | What would help to increase turbine rpm? | | turbine_rpm | +1
+improve | Tell me how to bring ice friction down | | ice_friction | -1
+improve | Is there any way to reduce silt drag? | | silt_drag | -1
+predict | What happens when solar heater goes up? | solar_heater+ | |
+predict | What does raising cinder spring do to ash fallout? | cinder_spring+ | ash_fallout |
+predict | If vortel ring drops, what will happen to auger speed? | vortel_ring- | auger_speed |
+predict | Let's say cryo chiller is increased. How does tank temperature change? | cryo_chiller+ | tank_temperature |
+predict | What should I expect if brine jacket goes down? | brine_jacket- | |
+predict | What is the impact of more zorblax coil on turbine rpm? | zorblax_coil+ | turbine_rpm |
+predict | Tell me what occurs after plume sieve speeds up | plume_sieve+ | |
+predict | Predict what a drop in kestrel dial does to glare leak | kestrel_dial- | glare_leak |
+verify | Is it correct that brine jacket raises ice friction? | brine_jacket | ice_friction | +1
+verify | Does solar heater lower tank temperature? | solar_heater | tank_temperature | -1
+verify | So cinder spring decreases ash fallout, right? | cinder_spring | ash_fallout | -1
+verify | Would zorblax coil increase turbine rpm? | zorblax_coil | turbine_rpm | +1
+verify | My colleague says cryo chiller warms tank temperature. Is this true? | cryo_chiller | tank_temperature | +1
+verify | Check whether ice friction reduces auger speed | ice_friction | auger_speed | -1
+verify | Do you agree that vortel ring increases ice friction? | vortel_ring | ice_friction | +1
+verify | Can plume sieve really cut ash fallout? | plume_sieve | ash_fallout | -1
+compare | How do solar heater and cryo chiller compare? | solar_heater,cryo_chiller | |
+compare | Weigh solar heater against cryo chiller | solar_heater,cryo_chiller | |
+compare | Solar heater and cryo chiller are both on, what's the net result? | solar_heater,cryo_chiller | |
+compare | Is solar heater stronger than cryo chiller? | solar_heater,cryo_chiller | |
+analogy | Ice friction is to vortel ring as what is to zorblax coil? | | |
+analogy | Vortel ring has ice friction; what is the counterpart in zorblax coil? | | |
+analogy | Which part of zorblax coil matches ice friction in vortel ring? | | |
+recall | What's a vortel ring? | | vortel_ring |
+recall | Tell me more about brine jacket | | brine_jacket |
+recall | Could you explain plume sieve to me? | | plume_sieve |
+recall | What exactly is the cryo chiller? | | cryo_chiller |
+recall | Do you know anything about zorblax coil? | | zorblax_coil |
+recall | Define kestrel dial | | kestrel_dial |
+recall | Show me what you have on cinder spring | | cinder_spring |
+teach | Learn this: a glimmer fern is a glowing plant | | |
+teach | Remember, a frost bell is a chime that rings below zero | | |
+teach | FYI copper mist raises valve pressure | | |
+teach | I want you to know that a dune anchor is a buried steel plate | | |
+teach | Add to your memory that warm fog lowers sail tension | | |
+teach | A tide lantern is a lamp powered by waves | | |
+opposite | What about the opposite case? | | |
+opposite | And if it went the other way? | | |
+opposite | What if it were the opposite? | | |
+reverse | Is the reverse true as well? | | |
+reverse | What about the other way around? | | |
+reverse | Does that also work in reverse? | | |
+solve | Solve 3*x + 2 = 11 for x | | |
+solve | What is the derivative of x^3? | | |
+solve | Rearrange E = m*v^2/2 to get v | | |
+sleep | Please go to sleep now | | |
+sleep | Run a sleep cycle | | |
+sleep | Consolidate what you learned today | | |
+clue | a spinning disc that filters soot out of the air | | |
+clue | the flexible tube that carries warm salty water | | |
+clue | something that turns sunlight into heat | | |

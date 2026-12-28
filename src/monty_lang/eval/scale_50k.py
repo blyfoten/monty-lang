@@ -21,8 +21,10 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from monty_lang.envs.brain_builder import disk_mb as directory_mb
 from monty_lang.envs.concept_bank_64 import CONCEPT_BANK_64, STRESS_ROLES
-from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent, _unit32_rows
+from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.sparse_sdr_lm import _unit32_rows
 from monty_lang.llm_bridge.client import LLMBridge
 
 
@@ -127,7 +129,7 @@ def _generate_realistic_haystack(
 
 
 def _eval_needles(
-    agent: SparseSDRMontyAgent,
+    agent: CorticalBrain,
     needle_names: list[str],
     eval_by_role: dict[str, npt.NDArray[np.float32]],
     *,
@@ -220,7 +222,7 @@ def run_scale_50k_benchmark(
 
     for n_target in scale_points:
         n_dist = max(0, n_target - len(needle_names))
-        agent = SparseSDRMontyAgent(
+        agent = CorticalBrain(
             bridge,
             num_lms=num_lms,
             subspace_dim=sub_d,
@@ -287,15 +289,15 @@ def run_scale_50k_benchmark(
             )
         )
 
-        # Verify full .pkl save & reload persistence at the largest scale point!
+        # Verify full save & reload persistence at the largest scale point!
         if verify_max_checkpoint and n_target == max_n:
-            ckpt = out_dir / f"monty_sparse_{n_target}.pkl"
+            ckpt = out_dir / f"monty_sparse_{n_target}"
             ts0 = time.perf_counter()
             agent.save(ckpt)
             save_sec = round(time.perf_counter() - ts0, 2)
-            disk_mb = round(ckpt.stat().st_size / (1024.0 * 1024.0), 2)
+            disk_mb = directory_mb(ckpt)
 
-            reloaded = SparseSDRMontyAgent(
+            reloaded = CorticalBrain(
                 bridge,
                 num_lms=num_lms,
                 subspace_dim=sub_d,
@@ -310,8 +312,6 @@ def run_scale_50k_benchmark(
             reloaded_acc, _, _, _ = _eval_needles(
                 reloaded, needle_names, eval_by_role, use_sparse_index=True
             )
-            # Clean up huge 50k checkpoint file after verifying disk size & reload if in tmp,
-            # or keep it neatly inside runs/scale_50k/ (which is gitignored)!
 
     return Scale50kReport(
         backend=bridge.config.backend,

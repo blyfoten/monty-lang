@@ -23,10 +23,7 @@ column capable of storing and querying 50,000+ concepts in milliseconds on CPU:
 
 from __future__ import annotations
 
-import pickle
-import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -724,51 +721,29 @@ class SparseSDRRelationalLM:
                 and post_top != xray.get("pre_vote_top")
             )
 
-    def run_sparse_nrem(
+    def build_sibling_planes(
         self,
         *,
         top_k_siblings: int = 1,
-        neighbor_pool: int = 96,
+        neighbor_pool: int = 512,
         min_collision_sim: float = 0.35,
-    ) -> tuple[int, int]:
-        """Scalable O(N) Minicolumn-Bucket NREM Sleep: downscaling + local sibling planes.
+    ) -> int:
+        """Separate look-alike concepts with contrastive planes; returns how many were built.
 
-        Groups concepts by their peak cortical minicolumn (winner-take-all SDR bit)
-        so each minicolumn bucket holds ~N/2048 (~24 at N=50,000) concepts, computing
-        exact local contrastive sibling planes in < 1s with zero O(N^2) RAM!
+        Concepts are grouped by their strongest SDR bit and compared only within a group, or all
+        together when there are at most ``neighbor_pool`` of them.
         """
-        roles_centered = 0
         planes_built = 0
-
-        for role, store in self._roles.items():
+        for store in self._roles.values():
             m = store.vectors.shape[0]
-            if m < 4:
+            if m < 2:
                 continue
+            peak_col = np.zeros(m, dtype=np.int32)
+            if m > neighbor_pool:
+                for start in range(0, m, 4096):
+                    acts = store.vectors[start : start + 4096] @ self._sdr_proj
+                    peak_col[start : start + 4096] = np.argmax(acts, axis=1)
 
-            # 1) O(N) Synaptic Downscaling (removes shared background drift)
-            mean_v = _unit32(np.mean(store.vectors, axis=0))
-            self.role_mean_bias[role] = mean_v
-            store.vectors = _unit32_rows(
-                store.vectors - np.float32(0.65) * mean_v[None, :]
-            )
-
-            # Recompute k-WTA SDRs AND capture each concept's #1 peak minicolumn!
-            peak_col = np.empty(m, dtype=np.int32)
-            sdrs = np.empty((m, self.sdr_k), dtype=np.uint16)
-            chunk = 4096
-            for start in range(0, m, chunk):
-                end = min(m, start + chunk)
-                acts = store.vectors[start:end] @ self._sdr_proj  # (B, sdr_size)
-                top = np.argpartition(acts, -self.sdr_k, axis=1)[:, -self.sdr_k :]
-                sdrs[start:end] = np.sort(top, axis=1).astype(np.uint16)
-                peak_col[start:end] = np.argmax(acts, axis=1).astype(np.int32)
-
-            store.sdr_idx = sdrs
-            store.inv_dirty = True
-            self._rebuild_inverted_index(store)
-            roles_centered += 1
-
-            # 2) O(N) Cortical Minicolumn-Bucket Lateral Inhibition (float16 compact planes!)
             mids = np.zeros((m, top_k_siblings, self.subspace_dim), dtype=np.float16)
             norms = np.zeros((m, top_k_siblings, self.subspace_dim), dtype=np.float16)
             cnts = np.zeros(m, dtype=np.uint8)
@@ -833,7 +808,7 @@ class SparseSDRRelationalLM:
             store.sib_normals = norms
             store.sib_counts = cnts
 
-        return roles_centered, planes_built
+        return planes_built
 
     def memory_bytes(self) -> int:
         """Exact byte footprint of stored vectors, SDRs, inverted indexes, edges, and NREM planes."""
@@ -854,187 +829,9 @@ class SparseSDRRelationalLM:
             total += emat.nbytes
         return int(total)
 
-    def clone_fork(self) -> SparseSDRRelationalLM:
-        """Create an isolated in-memory fork sharing the exact projection coordinate frame."""
-        fork = SparseSDRRelationalLM(
-            self.lm_id,
-            input_dim=self.input_dim,
-            subspace_dim=self.subspace_dim,
-            sdr_size=self.sdr_size,
-            sdr_k=self.sdr_k,
-            candidate_k=self.candidate_k,
-            node_weight=self.node_weight,
-            sdr_weight=self.sdr_weight,
-            edge_weight=self.edge_weight,
-            vote_weight=self.vote_weight,
-            seed=self.seed,
-        )
-        fork.id_to_name = list(self.id_to_name)
-        fork.name_to_id = dict(self.name_to_id)
-        fork.role_mean_bias = {r: v.copy() for r, v in self.role_mean_bias.items()}
-        fork._edges = {
-            rk: (dict(c2r), emat.copy()) for rk, (c2r, emat) in self._edges.items()
-        }
-        fork.tactile_planes = {
-            cid: {r: [(m.copy(), n.copy()) for m, n in plist] for r, plist in rmap.items()}
-            for cid, rmap in self.tactile_planes.items()
-        }
-        fork.boundary_vecs = {
-            cid: {r: [v.copy() for v in vlist] for r, vlist in rmap.items()}
-            for cid, rmap in self.boundary_vecs.items()
-        }
-        for r, st in self._roles.items():
-            fork._roles[r] = _RoleStorage(
-                cid_to_row=dict(st.cid_to_row),
-                row_to_cid=list(st.row_to_cid),
-                vectors=st.vectors.copy(),
-                sdr_idx=st.sdr_idx.copy(),
-                sib_midpoints=None if st.sib_midpoints is None else st.sib_midpoints.copy(),
-                sib_normals=None if st.sib_normals is None else st.sib_normals.copy(),
-                sib_counts=None if st.sib_counts is None else st.sib_counts.copy(),
-                inv_offsets=None if st.inv_offsets is None else st.inv_offsets.copy(),
-                inv_rows=None if st.inv_rows is None else st.inv_rows.copy(),
-                inv_dirty=st.inv_dirty,
-            )
-        return fork
 
-    def merge_from(self, other: SparseSDRRelationalLM) -> dict[str, int]:
-        """Losslessly merge another SparseSDRRelationalLM forked from the same seed/frame."""
-        if (
-            self.input_dim != other.input_dim
-            or self.subspace_dim != other.subspace_dim
-            or self.sdr_size != other.sdr_size
-            or self.sdr_k != other.sdr_k
-            or self.seed != other.seed
-        ):
-            raise ValueError(
-                "Cannot merge SparseSDRRelationalLM instances with incompatible "
-                "projection seed or dimensions."
-            )
-
-        before_concepts = len(self.id_to_name)
-        other_to_local: dict[int, int] = {}
-        for o_cid, name in enumerate(other.id_to_name):
-            other_to_local[o_cid] = self._ensure_cid(name)
-
-        new_rows_total = 0
-        merged_overlaps = 0
-        planes_added = 0
-
-        for role, o_store in other._roles.items():
-            if len(o_store.row_to_cid) == 0:
-                continue
-            self._get_role_mat(role)  # ensure role matrix exists
-            my_store = self._roles.get(role)
-            if my_store is None:
-                remapped_cids = [other_to_local[c] for c in o_store.row_to_cid]
-                self._roles[role] = _RoleStorage(
-                    cid_to_row={cid: i for i, cid in enumerate(remapped_cids)},
-                    row_to_cid=remapped_cids,
-                    vectors=o_store.vectors.copy(),
-                    sdr_idx=o_store.sdr_idx.copy(),
-                    inv_dirty=True,
-                )
-                new_rows_total += len(remapped_cids)
-                continue
-
-            append_cids: list[int] = []
-            append_vecs: list[npt.NDArray[np.float32]] = []
-            append_sdrs: list[npt.NDArray[np.uint16]] = []
-            mutated = False
-
-            for o_row, o_cid in enumerate(o_store.row_to_cid):
-                l_cid = other_to_local[o_cid]
-                o_vec = o_store.vectors[o_row]
-                if l_cid not in my_store.cid_to_row:
-                    append_cids.append(l_cid)
-                    append_vecs.append(o_vec)
-                    append_sdrs.append(o_store.sdr_idx[o_row])
-                else:
-                    my_row = my_store.cid_to_row[l_cid]
-                    my_vec = my_store.vectors[my_row]
-                    # Skip untouched baseline concepts inherited identically by both forks
-                    if float(np.dot(my_vec, o_vec)) < 0.9998:
-                        fused = _unit32(my_vec + o_vec)
-                        my_store.vectors[my_row] = fused
-                        my_store.sdr_idx[my_row] = _kwta_indices(
-                            fused, self._sdr_proj, self.sdr_k
-                        )
-                        merged_overlaps += 1
-                        mutated = True
-
-            if append_cids:
-                base_n = len(my_store.row_to_cid)
-                for offset, l_cid in enumerate(append_cids):
-                    my_store.cid_to_row[l_cid] = base_n + offset
-                my_store.row_to_cid.extend(append_cids)
-                my_store.vectors = np.vstack(
-                    [my_store.vectors, np.vstack(append_vecs).astype(np.float32)]
-                )
-                my_store.sdr_idx = np.vstack(
-                    [my_store.sdr_idx, np.vstack(append_sdrs).astype(np.uint16)]
-                )
-                new_rows_total += len(append_cids)
-                mutated = True
-
-            if mutated:
-                my_store.inv_dirty = True
-                if my_store.sib_counts is not None and my_store.sib_counts.shape[0] != len(
-                    my_store.row_to_cid
-                ):
-                    my_store.sib_midpoints = None
-                    my_store.sib_normals = None
-                    my_store.sib_counts = None
-
-        # Merge tactile planes & boundary vectors
-        for o_cid, rmap in other.tactile_planes.items():
-            l_cid = other_to_local[o_cid]
-            dst_rmap = self.tactile_planes.setdefault(l_cid, {})
-            for r, plist in rmap.items():
-                dst_list = dst_rmap.setdefault(r, [])
-                for mid, norm in plist:
-                    if not any(float(np.dot(norm, en)) > 0.999 for _, en in dst_list):
-                        dst_list.append((mid.copy(), norm.copy()))
-                        planes_added += 1
-
-        for o_cid, rmap in other.boundary_vecs.items():
-            l_cid = other_to_local[o_cid]
-            dst_rmap = self.boundary_vecs.setdefault(l_cid, {})
-            for r, vlist in rmap.items():
-                dst_list = dst_rmap.setdefault(r, [])
-                for bv in vlist:
-                    if not any(float(np.dot(bv, ev)) > 0.999 for ev in dst_list):
-                        dst_list.append(bv.copy())
-
-        for rk, (o_c2r, o_emat) in other._edges.items():
-            if rk not in self._edges:
-                remapped = {other_to_local[oc]: row for oc, row in o_c2r.items()}
-                self._edges[rk] = (remapped, o_emat.copy())
-            else:
-                my_c2r, my_emat = self._edges[rk]
-                new_rows: list[npt.NDArray[np.float32]] = []
-                for oc, o_row in o_c2r.items():
-                    lc = other_to_local[oc]
-                    if lc not in my_c2r:
-                        my_c2r[lc] = my_emat.shape[0] + len(new_rows)
-                        new_rows.append(o_emat[o_row])
-                if new_rows:
-                    self._edges[rk] = (
-                        my_c2r,
-                        np.vstack([my_emat, np.vstack(new_rows).astype(np.float32)]),
-                    )
-
-        self.ensure_indexes_built()
-        return {
-            "new_concepts": len(self.id_to_name) - before_concepts,
-            "new_role_rows": new_rows_total,
-            "merged_overlaps": merged_overlaps,
-            "tactile_planes_added": planes_added,
-        }
-
-
-class SparseSDRMontyAgent:
-    """Multi-column Sparse-SDR Monty Agent scaling smoothly to 50,000+ concepts on CPU."""
+class ColumnStack:
+    """Several voting cortical columns in RAM: the working set of a ``CorticalBrain``."""
 
     def __init__(
         self,
@@ -1114,7 +911,7 @@ class SparseSDRMontyAgent:
     ) -> HypothesisSnapshot:
         if embedding is None:
             if self.bridge is None:
-                raise RuntimeError("SparseSDRMontyAgent requires a bridge to embed text.")
+                raise RuntimeError("A brain without a bridge cannot embed text.")
             vec = self.bridge.embed([text])[0]
         else:
             vec = embedding
@@ -1337,132 +1134,13 @@ class SparseSDRMontyAgent:
             all_evidences=top10,
         )
 
-    def run_sparse_nrem(
-        self,
-        *,
-        top_k_siblings: int = 1,
-        neighbor_pool: int = 96,
-        min_collision_sim: float = 0.35,
-    ) -> tuple[int, int, float]:
-        t0 = time.perf_counter()
-        c_tot, p_tot = 0, 0
-        for lm in self.lms:
-            c, p = lm.run_sparse_nrem(
-                top_k_siblings=top_k_siblings,
-                neighbor_pool=neighbor_pool,
-                min_collision_sim=min_collision_sim,
-            )
-            c_tot += c
-            p_tot += p
-        return c_tot, p_tot, round(time.perf_counter() - t0, 3)
-
     def memory_mb(self) -> float:
         return round(sum(lm.memory_bytes() for lm in self.lms) / (1024.0 * 1024.0), 2)
 
-    def clone_fork(self, *, bridge: LLMBridge | None = None) -> SparseSDRMontyAgent:
-        """Fork this SparseSDRMontyAgent in memory so parallel workers share the exact seed frame."""
-        fork = SparseSDRMontyAgent(
-            bridge if bridge is not None else self.bridge,
-            input_dim=self.input_dim,
-            num_lms=self.num_lms,
-            subspace_dim=self.subspace_dim,
-            sdr_size=self.sdr_size,
-            sdr_k=self.sdr_k,
-            candidate_k=self.candidate_k,
-            seed=self.seed,
-        )
-        fork.lms = [lm.clone_fork() for lm in self.lms]
-        return fork
 
-    def merge_from(
-        self,
-        other: SparseSDRMontyAgent,
-        *,
-        run_nrem: bool = False,
-    ) -> dict[str, int | float]:
-        """Losslessly merge another forked SparseSDRMontyAgent into this agent."""
-        if len(self.lms) != len(other.lms):
-            raise ValueError("Cannot merge SparseSDRMontyAgent with different num_lms.")
-        stats_list = [
-            dst.merge_from(src) for dst, src in zip(self.lms, other.lms, strict=True)
-        ]
-        summary: dict[str, int | float] = {
-            "new_concepts": stats_list[0]["new_concepts"] if stats_list else 0,
-            "new_role_rows": sum(s["new_role_rows"] for s in stats_list),
-            "merged_overlaps": sum(s["merged_overlaps"] for s in stats_list),
-            "tactile_planes_added": sum(s["tactile_planes_added"] for s in stats_list),
-            "total_concepts_after": self.num_concepts,
-        }
-        if run_nrem:
-            c_tot, p_tot, elapsed = self.run_sparse_nrem()
-            summary["nrem_roles_centered"] = c_tot
-            summary["nrem_planes_built"] = p_tot
-            summary["nrem_seconds"] = elapsed
-        return summary
+def __getattr__(name: str) -> Any:
+    if name == "SparseSDRMontyAgent":  # previous name of the single unified engine
+        from monty_lang.learning.cortical_brain import CorticalBrain
 
-    def save(self, path: str | Path) -> Path:
-        """Persist compact float32 + uint16 checkpoint (inverted index rebuilt fast on load)."""
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        lm_blobs = []
-        for lm in self.lms:
-            roles_blob = {}
-            for r, st in lm._roles.items():
-                roles_blob[r] = {
-                    "row_to_cid": st.row_to_cid,
-                    "vectors": st.vectors,
-                    "sdr_idx": st.sdr_idx,
-                    "sib_midpoints": st.sib_midpoints,
-                    "sib_normals": st.sib_normals,
-                    "sib_counts": st.sib_counts,
-                }
-            lm_blobs.append(
-                {
-                    "id_to_name": lm.id_to_name,
-                    "roles": roles_blob,
-                    "role_mean_bias": lm.role_mean_bias,
-                    "edges": lm._edges,
-                    "tactile_planes": lm.tactile_planes,
-                    "boundary_vecs": lm.boundary_vecs,
-                }
-            )
-        payload = {
-            "meta": {
-                "input_dim": self.input_dim,
-                "num_lms": self.num_lms,
-                "subspace_dim": self.subspace_dim,
-                "sdr_size": self.sdr_size,
-                "sdr_k": self.sdr_k,
-                "candidate_k": self.candidate_k,
-                "seed": self.seed,
-            },
-            "lms": lm_blobs,
-        }
-        with out.open("wb") as f:
-            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
-        return out
-
-    def load(self, path: str | Path) -> None:
-        with Path(path).open("rb") as f:
-            payload = pickle.load(f)
-        for lm, blob in zip(self.lms, payload["lms"], strict=True):
-            lm.id_to_name = list(blob["id_to_name"])
-            lm.name_to_id = {nm: i for i, nm in enumerate(lm.id_to_name)}
-            lm.role_mean_bias = dict(blob["role_mean_bias"])
-            lm._edges = dict(blob["edges"])
-            lm.tactile_planes = dict(blob.get("tactile_planes") or {})
-            lm.boundary_vecs = dict(blob.get("boundary_vecs") or {})
-            lm._roles = {}
-            for r, rb in blob["roles"].items():
-                r2c = list(rb["row_to_cid"])
-                lm._roles[r] = _RoleStorage(
-                    cid_to_row={cid: i for i, cid in enumerate(r2c)},
-                    row_to_cid=r2c,
-                    vectors=rb["vectors"],
-                    sdr_idx=rb["sdr_idx"],
-                    sib_midpoints=rb["sib_midpoints"],
-                    sib_normals=rb["sib_normals"],
-                    sib_counts=rb["sib_counts"],
-                    inv_dirty=True,
-                )
-            lm.ensure_indexes_built()
+        return CorticalBrain
+    raise AttributeError(name)
