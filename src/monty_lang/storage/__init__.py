@@ -14,6 +14,7 @@ from monty_lang.storage.metadata import (
     StoreLockedError,
 )
 from monty_lang.storage.records import ConceptRecord, EdgeRecord
+from monty_lang.storage.typed_synapses import TypedNeighbor, TypedSynapses
 
 __all__ = [
     "DEFAULT_ROLE",
@@ -27,4 +28,6 @@ __all__ = [
     "StorageCorruptionError",
     "StorageError",
     "StoreLockedError",
+    "TypedNeighbor",
+    "TypedSynapses",
 ]

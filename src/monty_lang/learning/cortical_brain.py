@@ -14,11 +14,11 @@ import itertools
 import shutil
 import time
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -916,6 +916,86 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
     def memory_mb(self) -> float:
         """RAM held by the columns. Mapped files belong to the page cache and are not counted."""
         return super().memory_mb()
+
+    # -- Stage 2 typed relational traversal ----------------------------------------------------
+
+    def _ground_for_typed(self, concept: str) -> str | None:
+        if concept in self.store:
+            return concept
+        resolved = self.store.resolve_alias(concept)
+        if resolved is not None:
+            return resolved
+        cid, _ = self.ground_concept(concept)
+        return cid
+
+    def step_typed(
+        self,
+        concept: str,
+        relation: str | int,
+        *,
+        direction: Literal["out", "in"] = "out",
+        top_k: int = 16,
+        min_weight: float = 0.0,
+    ) -> list[tuple[str, float, int]]:
+        """Direct single-hop typed movement on the underlying store."""
+        return self.store.step_typed(
+            concept, relation, direction=direction, top_k=top_k, min_weight=min_weight
+        )
+
+    def query_typed(
+        self,
+        concept: str,
+        relation: str | int,
+        *,
+        direction: Literal["out", "in"] = "out",
+        top_k: int = 16,
+        min_weight: float = 0.0,
+    ) -> list[tuple[str, float, int]]:
+        """Ground concept (exact, alias, or SDR) then execute one typed movement."""
+        cid = self._ground_for_typed(concept)
+        if cid is None:
+            return []
+        return self.store.step_typed(
+            cid, relation, direction=direction, top_k=top_k, min_weight=min_weight
+        )
+
+    def traverse_typed(
+        self,
+        concept: str,
+        relations: Sequence[str | int],
+        *,
+        directions: Sequence[Literal["out", "in"]] | None = None,
+        beam_width: int = 16,
+    ) -> list[tuple[str, float, list[str]]]:
+        """Multi-hop typed beam traversal from a grounded concept."""
+        cid = self._ground_for_typed(concept)
+        if cid is None:
+            return []
+        return self.store.beam_traverse_typed(
+            cid, relations, directions=directions, beam_width=beam_width
+        )
+
+    def score_typed_candidates(
+        self,
+        concept: str,
+        relation: str | int,
+        candidates: Iterable[str],
+        *,
+        direction: Literal["out", "in"] = "out",
+    ) -> list[tuple[str, float]]:
+        """Relation-conditioned candidate scoring on the Stage 2 typed graph."""
+        cid = self._ground_for_typed(concept)
+        if cid is None:
+            return [(c, 0.0) for c in candidates]
+        return self.store.score_typed_candidates(cid, relation, candidates, direction=direction)
+
+    def typed_relations_of(
+        self, concept: str, *, direction: Literal["out", "in"] = "out"
+    ) -> list[tuple[str, int]]:
+        cid = self._ground_for_typed(concept)
+        if cid is None:
+            return []
+        return self.store.typed_relations_of(cid, direction=direction)
 
     def graph_summary(self) -> dict[str, Any]:
         """The whole graph, or the most reinforced part of a large one."""

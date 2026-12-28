@@ -16,6 +16,11 @@ import numpy.typing as npt
 from monty_lang.storage.hot_log import Op
 from monty_lang.storage.segment import ROLE_BITS, Cortex
 from monty_lang.storage.synapses import Synapse, SynapseOverlay, Synapses
+from monty_lang.storage.typed_synapses import (
+    TypedEdge,
+    TypedSynapseOverlay,
+    TypedSynapses,
+)
 
 NOVEL, LEVEL2, DEAD = 1, 2, 4
 _ABSENT = object()
@@ -47,7 +52,17 @@ class Overlay:
         self._matrices = (SynapseOverlay(), SynapseOverlay())
         self.synapses = Synapses(base.synapses, self._matrices[0])
         self.hierarchy = Synapses(base.hierarchy, self._matrices[1])
+        self._typed_overlay = TypedSynapseOverlay()
+        self.typed_synapses = TypedSynapses(base.typed_synapses, self._typed_overlay)
         state = base.state
+        self.typed_relations: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in state.get("typed_relations", {}).items()
+        }
+        self.typed_relation_ids: dict[str, int] = {
+            str(v["label"]): int(k)
+            for k, v in self.typed_relations.items()
+            if "label" in v
+        }
         self.roles: dict[str, int] = dict(state.get("roles", {}))
         self.trace_roles: dict[str, int] = dict(state.get("trace_roles", {}))
         self.meta: dict[str, Any] = dict(state.get("meta", {}))
@@ -56,7 +71,12 @@ class Overlay:
         }
         self.pending: dict[str, list[Any]] = dict(state.get("pending", {}))
         self.counts: dict[str, int] = {
-            "concepts": 0, "novel": 0, "synapses": 0, "hierarchy": 0, **state.get("counts", {}),
+            "concepts": 0,
+            "novel": 0,
+            "synapses": 0,
+            "hierarchy": 0,
+            "typed_synapses": 0,
+            **state.get("counts", {}),
         }
         self.next_id = len(base.labels)
         self.next_tag = len(base.tags)
@@ -97,6 +117,9 @@ class Overlay:
         out.objects = {k: dict(v) for k, v in self.objects.items()}
         for mine, theirs in zip(out._matrices, self._matrices, strict=True):
             mine.edges.update(theirs.edges)
+        out._typed_overlay.edges.update(self._typed_overlay.edges)
+        out.typed_relations = {k: dict(v) for k, v in self.typed_relations.items()}
+        out.typed_relation_ids = dict(self.typed_relation_ids)
         out.next_id, out.next_tag = self.next_id, self.next_tag
         return out
 
@@ -252,6 +275,45 @@ class Overlay:
             if node not in side:
                 self.put(side, node, {})
             self.put(side[node], other, True)
+
+    def _op_tsyn(self, op: Op, *_: Any) -> None:
+        """[tsyn, source, relation, target, weight, support, flags]."""
+        self._set_typed_synapse(op[1], op[2], op[3], TypedEdge(op[4], op[5], op[6]))
+
+    def _op_untsyn(self, op: Op, *_: Any) -> None:
+        self._set_typed_synapse(op[1], op[2], op[3], None)
+
+    def _set_typed_synapse(
+        self, source: int, relation: int, target: int, new: TypedEdge | None
+    ) -> None:
+        hot = self._typed_overlay
+        change = int(new is not None) - int(
+            self.typed_synapses.get(source, relation, target) is not None
+        )
+        if change:
+            self.put(self.counts, "typed_synapses", self.counts["typed_synapses"] + change)
+        self.put(hot.edges, (source, relation, target), new)
+        out_key = (source, relation)
+        if out_key not in hot.out_idx:
+            self.put(hot.out_idx, out_key, {})
+        self.put(hot.out_idx[out_key], target, True)
+        if source not in hot.out_rels:
+            self.put(hot.out_rels, source, {})
+        self.put(hot.out_rels[source], relation, True)
+        in_key = (target, relation)
+        if in_key not in hot.in_idx:
+            self.put(hot.in_idx, in_key, {})
+        self.put(hot.in_idx[in_key], source, True)
+        if target not in hot.in_rels:
+            self.put(hot.in_rels, target, {})
+        self.put(hot.in_rels[target], relation, True)
+
+    def _op_trel(self, op: Op, *_: Any) -> None:
+        """[trel, rel_id, info_dict]."""
+        _, rel_id, info = op
+        self.put(self.typed_relations, str(rel_id), dict(info))
+        if "label" in info:
+            self.put(self.typed_relation_ids, str(info["label"]), int(rel_id))
 
     def _op_obj(self, op: Op, *_: Any) -> None:
         _, kind, key, payload = op

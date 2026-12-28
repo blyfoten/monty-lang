@@ -30,6 +30,7 @@ from monty_lang.storage.sdr_index import MmapSDRIndex, SDRIndexBuilder
 from monty_lang.storage.symbols import SymbolTable
 from monty_lang.storage.synapses import SynapseBase
 from monty_lang.storage.traces import TraceTable
+from monty_lang.storage.typed_synapses import TypedSynapseBase
 
 ROLE_BITS = 8
 MAX_ROLES = 1 << ROLE_BITS
@@ -68,12 +69,14 @@ class Cortex(NamedTuple):
     hierarchy: SynapseBase
     traces: TraceTable
     state: dict[str, Any]
+    typed_synapses: TypedSynapseBase = TypedSynapseBase.empty()
 
     @classmethod
     def empty(cls) -> Cortex:
         return cls(
             SymbolTable.empty(), SymbolTable.empty(), SymbolTable.empty(), np.empty(0, "<i4"),
             NodeColumns.empty(), SynapseBase.empty(), SynapseBase.empty(), TraceTable.empty(), {},
+            TypedSynapseBase.empty(),
         )
 
 
@@ -194,6 +197,18 @@ class Segment:
             hierarchy=SynapseBase.open(directory, "hierarchy", nodes, sizes["hierarchy"]),
             traces=TraceTable.open(directory, sizes["traces"]),
             state=self._meta["state"],
+            typed_synapses=(
+                TypedSynapseBase.open(
+                    directory,
+                    "typed",
+                    nodes,
+                    sizes["typed_groups_out"],
+                    sizes["typed_groups_in"],
+                    sizes["typed_synapses"],
+                )
+                if "typed_synapses" in sizes
+                else TypedSynapseBase.empty()
+            ),
         )
 
     def rows_for_keys(self, keys: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:

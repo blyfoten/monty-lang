@@ -67,6 +67,7 @@ from monty_lang.storage.segment import (
     make_key,
 )
 from monty_lang.storage.synapses import Synapse, Synapses
+from monty_lang.storage.typed_synapses import TypedSynapses
 
 logger = logging.getLogger(__name__)
 
@@ -786,7 +787,9 @@ class CorticalStore:
     def __contains__(self, concept_id: object) -> bool:
         return isinstance(concept_id, str) and self._hot.id_of(concept_id) is not None
 
-    def count(self, what: Literal["concepts", "novel", "synapses", "hierarchy"]) -> int:
+    def count(
+        self, what: Literal["concepts", "novel", "synapses", "hierarchy", "typed_synapses"]
+    ) -> int:
         return self._hot.counts[what]
 
     def get(self, concept_id: str) -> ConceptRecord | None:
@@ -818,6 +821,214 @@ class CorticalStore:
     def hierarchy(self) -> Synapses:
         """The matrix that binds Level-2 schema columns to their slots and instances."""
         return self._hot.hierarchy
+
+    @property
+    def typed_synapses(self) -> TypedSynapses:
+        """Stage 2 relation-grouped typed synapses (forward and inverse)."""
+        return self._hot.typed_synapses
+
+    def typed_relations(self) -> dict[int, dict[str, Any]]:
+        """Return {relation_id: metadata_dict} for all registered typed relations."""
+        return {int(k): dict(v) for k, v in self._hot.typed_relations.items()}
+
+    def typed_relation_id(self, label: str) -> int | None:
+        return self._hot.typed_relation_ids.get(label)
+
+    def typed_relation_label(self, rel_id: int) -> str | None:
+        info = self._hot.typed_relations.get(str(rel_id))
+        return None if info is None else str(info.get("label", f"rel_{rel_id}"))
+
+    def _resolve_typed_relation(self, relation: str | int) -> int | None:
+        if isinstance(relation, int):
+            return relation if str(relation) in self._hot.typed_relations or relation >= 0 else None
+        return self.typed_relation_id(relation)
+
+    def register_typed_relation(
+        self,
+        label: str,
+        *,
+        source: str = "infobox",
+        support: int = 0,
+        constructions: list[str] | None = None,
+        inverse_constructions: list[str] | None = None,
+        rel_id: int | None = None,
+    ) -> int:
+        """Register or update a typed relation and return its compact uint16 relation ID."""
+        with self.transaction():
+            existing = self._hot.typed_relation_ids.get(label)
+            if existing is not None:
+                rid = existing
+            elif rel_id is not None:
+                rid = int(rel_id)
+            else:
+                used = [int(k) for k in self._hot.typed_relations]
+                rid = (max(used) + 1) if used else 0
+            info: dict[str, Any] = {
+                "id": rid,
+                "label": label,
+                "source": source,
+                "support": int(support),
+                "constructions": list(constructions or []),
+                "inverse_constructions": list(inverse_constructions or []),
+            }
+            self._do("trel", rid, info)
+            return rid
+
+    def add_typed_synapses(
+        self,
+        edges: Iterable[tuple[str, str | int, str, float, int]],
+        *,
+        chunk: int = 100_000,
+    ) -> int:
+        """Bulk-write typed synapses (source, relation, target, weight, support).
+
+        Both endpoints must exist; unknown endpoints and self-loops are skipped. String relations
+        not yet registered are registered automatically.
+        """
+        written = 0
+        rows = list(edges)
+        for start in range(0, len(rows), chunk):
+            with self.transaction():
+                hot = self._hot
+                next_rid = (max((int(k) for k in hot.typed_relations), default=-1)) + 1
+                for source, rel, target, weight, support in rows[start : start + chunk]:
+                    a, b = hot.id_of(source), hot.id_of(target)
+                    if a is None or b is None or a == b:
+                        continue
+                    if isinstance(rel, int):
+                        rid = rel
+                    else:
+                        rid_opt = hot.typed_relation_ids.get(rel)
+                        if rid_opt is None:
+                            rid = next_rid
+                            next_rid += 1
+                            self._do(
+                                "trel",
+                                rid,
+                                {
+                                    "id": rid,
+                                    "label": rel,
+                                    "source": "manual",
+                                    "support": 0,
+                                    "constructions": [],
+                                    "inverse_constructions": [],
+                                },
+                            )
+                        else:
+                            rid = rid_opt
+                    old = hot.typed_synapses.get(a, rid, b)
+                    w = float(weight)
+                    sup = max(1, int(support))
+                    if old is not None and old.weight >= w and old.support >= sup:
+                        continue
+                    merged_w = max(w, old.weight) if old is not None else w
+                    merged_sup = max(sup, old.support) if old is not None else sup
+                    self._do("tsyn", a, rid, b, merged_w, merged_sup, 0)
+                    written += 1
+        return written
+
+    def step_typed(
+        self,
+        concept_id: str,
+        relation: str | int,
+        *,
+        direction: Literal["out", "in"] = "out",
+        top_k: int = 16,
+        min_weight: float = 0.0,
+    ) -> list[tuple[str, float, int]]:
+        """Single typed movement returning [(target_label, weight, support), ...]."""
+        hot = self._hot
+        node = hot.id_of(concept_id)
+        rid = self._resolve_typed_relation(relation)
+        if node is None or rid is None:
+            return []
+        neighbors = (
+            hot.typed_synapses.move(node, rid, top_k=top_k, min_weight=min_weight)
+            if direction == "out"
+            else hot.typed_synapses.move_inv(node, rid, top_k=top_k, min_weight=min_weight)
+        )
+        out: list[tuple[str, float, int]] = []
+        for n in neighbors:
+            lbl = hot.label_of(n.dst)
+            if lbl is not None:
+                out.append((lbl, n.weight, n.support))
+        return out
+
+    def typed_relations_of(
+        self, concept_id: str, *, direction: Literal["out", "in"] = "out"
+    ) -> list[tuple[str, int]]:
+        """Return [(relation_label, edge_count), ...] for concept_id."""
+        hot = self._hot
+        node = hot.id_of(concept_id)
+        if node is None:
+            return []
+        return [
+            (self.typed_relation_label(rid) or f"rel_{rid}", cnt)
+            for rid, cnt in hot.typed_synapses.relations_of(node, direction=direction)
+        ]
+
+    def beam_traverse_typed(
+        self,
+        concept_id: str,
+        relations: Sequence[str | int],
+        *,
+        directions: Sequence[Literal["out", "in"]] | None = None,
+        beam_width: int = 16,
+        top_k_per_node: int = 32,
+    ) -> list[tuple[str, float, list[str]]]:
+        """Multi-hop typed beam traversal returning [(label, score, path_labels), ...]."""
+        hot = self._hot
+        start = hot.id_of(concept_id)
+        if start is None:
+            return []
+        rids: list[int] = []
+        for r in relations:
+            rid = self._resolve_typed_relation(r)
+            if rid is None:
+                return []
+            rids.append(rid)
+        hits = hot.typed_synapses.beam_traverse(
+            start, rids, directions=directions, beam_width=beam_width, top_k_per_node=top_k_per_node
+        )
+        out: list[tuple[str, float, list[str]]] = []
+        for node, score, path in hits:
+            lbl = hot.label_of(node)
+            if lbl is None:
+                continue
+            path_labels = [hot.label_of(p) or str(p) for p in path]
+            out.append((lbl, score, path_labels))
+        return out
+
+    def score_typed_candidates(
+        self,
+        concept_id: str,
+        relation: str | int,
+        candidates: Iterable[str],
+        *,
+        direction: Literal["out", "in"] = "out",
+        prior_weight: float = 0.05,
+    ) -> list[tuple[str, float]]:
+        """Relation-conditioned scoring over explicit candidate labels."""
+        hot = self._hot
+        node = hot.id_of(concept_id)
+        rid = self._resolve_typed_relation(relation)
+        cand_list = list(candidates)
+        if node is None or rid is None:
+            return [(c, 0.0) for c in cand_list]
+        id_to_label: dict[int, str] = {}
+        missing: list[str] = []
+        for c in cand_list:
+            cid = hot.id_of(c)
+            if cid is None:
+                missing.append(c)
+            else:
+                id_to_label[cid] = c
+        scored = hot.typed_synapses.score_candidates(
+            node, rid, id_to_label.keys(), direction=direction, prior_weight=prior_weight
+        )
+        out = [(id_to_label[cid], sc) for cid, sc in scored]
+        out.extend((c, 0.0) for c in missing)
+        return out
 
     def _decode_edge(self, hot: Overlay, source: int, target: int, syn: Synapse) -> EdgeRecord:
         context = json.loads(hot.tag(syn.context)) if syn.context >= 0 else {}
@@ -1319,6 +1530,7 @@ class CorticalStore:
             state = {
                 "roles": hot.roles, "trace_roles": hot.trace_roles, "meta": hot.meta,
                 "objects": hot.objects, "pending": hot.pending, "counts": hot.counts,
+                "typed_relations": hot.typed_relations,
             }
             writer.finalize(sizes, state, sync=self._sync)
             return writer.num_rows
@@ -1356,6 +1568,11 @@ class CorticalStore:
         )
         sizes["synapses"] = hot.synapses.write_merged(directory, "synapses", hot.next_id)
         sizes["hierarchy"] = hot.hierarchy.write_merged(directory, "hierarchy", hot.next_id)
+        (
+            sizes["typed_synapses"],
+            sizes["typed_groups_out"],
+            sizes["typed_groups_in"],
+        ) = hot.typed_synapses.write_merged(directory, "typed", hot.next_id)
         sizes["traces"] = base.traces.write_merged(directory, hot.traces)
         return sizes
 
@@ -1421,6 +1638,8 @@ class CorticalStore:
             "concepts": len(self),
             "edges": self.count("synapses"),
             "schema_synapses": self.count("hierarchy"),
+            "typed_synapses": self.count("typed_synapses"),
+            "typed_relations": len(snap.hot.typed_relations),
             "roles": self.roles,
             "generation": self._manifest["generation"],
             "base_rows": snap.segment.num_rows if snap.segment else 0,
@@ -1428,6 +1647,7 @@ class CorticalStore:
             "disk_mb": round(self._disk_bytes("*") / 1e6, 2),
             "symbol_table_mb": round(self._disk_bytes("labels*") / 1e6, 2),
             "synapses_mb": round(self._disk_bytes("synapses_*") / 1e6, 2),
+            "typed_synapses_mb": round(self._disk_bytes("typed_*") / 1e6, 2),
             "traces_mb": round(self._disk_bytes("trace*") / 1e6, 2),
             "encoder": asdict(self.encoder),
             "last_compaction_error": (
