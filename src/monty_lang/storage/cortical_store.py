@@ -34,6 +34,12 @@ import numpy as np
 import numpy.typing as npt
 
 from monty_lang.storage.delta import DeltaBuffer, DeltaView
+from monty_lang.storage.event_frames import (
+    ClaimVerification,
+    EventFrameStore,
+    InstanceComparison,
+    RoleQueryResult,
+)
 from monty_lang.storage.hot_log import HotLog, Op, read_frames
 from monty_lang.storage.metadata import (
     FORMAT_VERSION,
@@ -56,6 +62,7 @@ from monty_lang.storage.quantized_memmap import (
     validate_matrix,
 )
 from monty_lang.storage.records import ConceptRecord, EdgeRecord
+from monty_lang.storage.role_binding import RolePermutationTable
 from monty_lang.storage.sdr_index import SDR65kEncoder
 from monty_lang.storage.segment import (
     MAX_ROLES,
@@ -181,6 +188,8 @@ class CorticalStore:
         self._ops: list[Op] = []
         self._blob = bytearray()
         self._log: HotLog | None = None
+        self._role_binding: RolePermutationTable | None = None
+        self._event_frames: EventFrameStore | None = None
         # Tests set this to interrupt compaction at a named step.
         self._fault_hook: Callable[[str], None] = lambda step: None
 
@@ -391,6 +400,12 @@ class CorticalStore:
                 self._delta = DeltaBuffer(1)
             if self._log is not None:
                 self._log.close()
+            if self._role_binding is not None:
+                self._role_binding.close()
+                self._role_binding = None
+            if self._event_frames is not None:
+                self._event_frames.close()
+                self._event_frames = None
             self._release_lock()
 
     def __enter__(self) -> Self:
@@ -821,6 +836,101 @@ class CorticalStore:
     def hierarchy(self) -> Synapses:
         """The matrix that binds Level-2 schema columns to their slots and instances."""
         return self._hot.hierarchy
+
+    # -- Stage 3: role binding & event frames --------------------------------------------------
+
+    @property
+    def role_binding(self) -> RolePermutationTable:
+        """Stage 3 sparse permutation role-binding mmap tables matching this store SDR space."""
+        if self._role_binding is None:
+            rb_dir = self.path / "role_binding"
+            if RolePermutationTable.exists(rb_dir):
+                self._role_binding = RolePermutationTable.open(rb_dir)
+            elif not self.read_only:
+                self._role_binding = RolePermutationTable.create(
+                    rb_dir, sdr_bits=self.encoder.sdr_bits
+                )
+            else:
+                self._role_binding = RolePermutationTable.in_memory(
+                    sdr_bits=self.encoder.sdr_bits
+                )
+        return self._role_binding
+
+    @property
+    def event_frames(self) -> EventFrameStore:
+        """Stage 3 native mmap event-frame, construction, alignment, and instance store."""
+        if self._event_frames is None:
+            ef_dir = self.path / "event_frames"
+            if EventFrameStore.exists(ef_dir):
+                self._event_frames = EventFrameStore.open(ef_dir, read_only=self.read_only)
+            else:
+                self._event_frames = EventFrameStore.empty()
+                self._event_frames.read_only = self.read_only
+        return self._event_frames
+
+    def set_event_frames(self, ef_store: EventFrameStore, *, persist: bool = True) -> None:
+        """Attach a consolidated EventFrameStore and optionally persist to mmap files."""
+        if self._event_frames is not None:
+            self._event_frames.close()
+        if persist and not self.read_only:
+            ef_dir = self.path / "event_frames"
+            ef_store.save(ef_dir)
+            self._event_frames = EventFrameStore.open(ef_dir, read_only=False)
+        else:
+            self._event_frames = ef_store
+
+    def save_event_frames(self) -> Path:
+        """Persist hot event-frame instances to native mmap files."""
+        if self.read_only:
+            raise PermissionError("Cannot save event frames on a read-only CorticalStore")
+        ef_dir = self.path / "event_frames"
+        self.event_frames.save(ef_dir)
+        self._event_frames.close()
+        self._event_frames = EventFrameStore.open(ef_dir, read_only=False)
+        return ef_dir
+
+    def instantiate_event(
+        self,
+        pattern: str,
+        slot_entities: Mapping[int, str] | Sequence[str],
+        *,
+        evidence_id: str = "",
+        time_id: str = "",
+        place_id: str = "",
+    ) -> int:
+        return self.event_frames.instantiate_event(
+            pattern,
+            slot_entities,
+            evidence_id=evidence_id,
+            time_id=time_id,
+            place_id=place_id,
+        )
+
+    def query_event_role(
+        self,
+        instance_id: int,
+        query_pattern: str,
+        query_surface_slot: int,
+        known_slot_entities: Mapping[int, str] | None = None,
+    ) -> RoleQueryResult:
+        return self.event_frames.query_event_role(
+            instance_id, query_pattern, query_surface_slot, known_slot_entities
+        )
+
+    def verify_event_claim(
+        self,
+        instance_id: int,
+        claim_pattern: str,
+        claim_slot_entities: Mapping[int, str] | Sequence[str],
+    ) -> ClaimVerification:
+        return self.event_frames.verify_event_claim(
+            instance_id, claim_pattern, claim_slot_entities
+        )
+
+    def compare_event_instances(
+        self, instance_a: int, instance_b: int
+    ) -> InstanceComparison:
+        return self.event_frames.compare_event_instances(instance_a, instance_b)
 
     @property
     def typed_synapses(self) -> TypedSynapses:
@@ -1690,6 +1800,10 @@ class CorticalStore:
                     if int(entry.stem.removeprefix("hot_")) >= self._manifest["first_log"]:
                         shutil.copyfile(entry, tmp / entry.name)
                 shutil.copyfile(self.path / MANIFEST, tmp / MANIFEST)
+                for sub in ("role_binding", "event_frames"):
+                    src_sub = self.path / sub
+                    if src_sub.is_dir():
+                        shutil.copytree(src_sub, tmp / sub, copy_function=_link_or_copy)
             if self._sync:
                 for entry in tmp.rglob("*"):
                     fsync_file(entry)

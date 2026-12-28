@@ -14,7 +14,7 @@ import itertools
 import shutil
 import time
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -46,6 +46,10 @@ from monty_lang.learning.cortical_views import (
     TextColumn,
     to_edge,
 )
+from monty_lang.learning.event_alignment import (
+    EventAlignmentConsolidator,
+    SurfaceMention,
+)
 from monty_lang.learning.language_agent import HypothesisSnapshot
 from monty_lang.learning.schema_columns import read_schemas, write_schemas
 from monty_lang.learning.schema_induction import (
@@ -61,6 +65,13 @@ from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
 from monty_lang.naming import slugify as _slugify
 from monty_lang.storage import DEFAULT_ROLE, CorticalStore, EncoderMetadata
+from monty_lang.storage.event_frames import (
+    ClaimVerification,
+    EventFrameStore,
+    InstanceComparison,
+    RoleQueryResult,
+)
+from monty_lang.storage.role_binding import RolePermutationTable
 
 Vector = npt.NDArray[np.float64] | npt.NDArray[np.float32]
 
@@ -996,6 +1007,79 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         if cid is None:
             return []
         return self.store.typed_relations_of(cid, direction=direction)
+
+    # -- Stage 3: role binding & event frames --------------------------------------------------
+
+    @property
+    def role_binding(self) -> RolePermutationTable:
+        return self.store.role_binding
+
+    @property
+    def event_frames(self) -> EventFrameStore:
+        return self.store.event_frames
+
+    def consolidate_event_frames(
+        self,
+        mentions: Iterable[SurfaceMention],
+        *,
+        min_pair_support: int = 2,
+        min_purity: float = 0.70,
+        min_aligned_slots: int = 2,
+        persist: bool = True,
+    ) -> EventFrameStore:
+        """Induce Stage 3 event frames and participant slot alignments from mentions (0 LLMs)."""
+        consolidator = EventAlignmentConsolidator()
+        consolidator.observe_corpus(mentions)
+        ef_store = consolidator.consolidate(
+            min_pair_support=min_pair_support,
+            min_purity=min_purity,
+            min_aligned_slots=min_aligned_slots,
+        )
+        self.store.set_event_frames(ef_store, persist=persist)
+        return self.store.event_frames
+
+    def instantiate_event(
+        self,
+        pattern: str,
+        slot_entities: Mapping[int, str] | Sequence[str],
+        *,
+        evidence_id: str = "",
+        time_id: str = "",
+        place_id: str = "",
+    ) -> int:
+        return self.store.instantiate_event(
+            pattern,
+            slot_entities,
+            evidence_id=evidence_id,
+            time_id=time_id,
+            place_id=place_id,
+        )
+
+    def query_event_role(
+        self,
+        instance_id: int,
+        query_pattern: str,
+        query_surface_slot: int,
+        known_slot_entities: Mapping[int, str] | None = None,
+    ) -> RoleQueryResult:
+        return self.store.query_event_role(
+            instance_id, query_pattern, query_surface_slot, known_slot_entities
+        )
+
+    def verify_event_claim(
+        self,
+        instance_id: int,
+        claim_pattern: str,
+        claim_slot_entities: Mapping[int, str] | Sequence[str],
+    ) -> ClaimVerification:
+        return self.store.verify_event_claim(
+            instance_id, claim_pattern, claim_slot_entities
+        )
+
+    def compare_event_instances(
+        self, instance_a: int, instance_b: int
+    ) -> InstanceComparison:
+        return self.store.compare_event_instances(instance_a, instance_b)
 
     def graph_summary(self) -> dict[str, Any]:
         """The whole graph, or the most reinforced part of a large one."""
