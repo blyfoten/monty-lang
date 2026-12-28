@@ -473,9 +473,9 @@ def ground_phrase_to_kg(
     err_id = kg_brain.agent.prediction_error(cid, "identity", clean)
     err_def = kg_brain.agent.prediction_error(cid, "define", clean)
     best_sim = 1.0 - min(err_id, err_def)
-    is_mock = kg_brain.bridge.config.backend == "mock"
-    sim_thresh = 0.45 if is_mock else 0.52
-    margin_thresh = 0.30 if is_mock else 0.25
+    is_offline = kg_brain.bridge.config.is_offline
+    sim_thresh = 0.45 if is_offline else 0.52
+    margin_thresh = 0.30 if is_offline else 0.25
 
     if best_sim >= sim_thresh and margin >= margin_thresh:
         return cid, round(best_sim, 3), "cortical_grounding"

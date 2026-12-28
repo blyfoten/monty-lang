@@ -29,8 +29,8 @@ from typing import Any
 
 from monty_lang.learning.knowledge_graph_lm import ConnectedMontyBrain
 from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
-from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
+from monty_lang.llm_bridge.config import LLMBridgeConfig, is_local_backend
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 
 
@@ -134,6 +134,10 @@ def run_sparse_hive_mind_merge(
 
     def _build_tutor_bridge(assign: ForkAssignment) -> LLMBridge:
         backend = assign.backend or embed_bridge.config.backend
+        if is_local_backend(backend):
+            raise LocalGenerationUnavailableError(
+                f"Fork '{assign.fork_id}' needs a teacher LLM, but '{backend}' is embedding-only."
+            )
         if backend == "mock":
             return LLMBridge(
                 LLMBridgeConfig(

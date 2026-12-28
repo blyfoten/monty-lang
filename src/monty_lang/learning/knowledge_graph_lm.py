@@ -304,9 +304,9 @@ class ConnectedMontyBrain:
         hint_triples: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Stateless Wernicke parser extracting signed causal edges from raw English prose."""
-        if hint_triples is not None and self.bridge.config.backend == "mock":
+        if hint_triples is not None and self.bridge.config.is_offline:
             return hint_triples
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.is_offline:
             return _heuristic_extract_triples(text)
 
         known_hint = ", ".join(sorted(self.concept_descs.keys())[:30])
@@ -504,7 +504,7 @@ class ConnectedMontyBrain:
 
         # Optional semantic embedding matrix when running on a real neural embedding backend
         sim_mat: np.ndarray | None = None
-        if self.bridge.config.backend != "mock":
+        if not self.bridge.config.is_offline:
             ex_texts = [
                 f"{c.replace('_', ' ')}: {self.concept_descs[c][:140]}" for c in existing_ids
             ]
@@ -1261,7 +1261,7 @@ def verbalize_proof_with_broca(
             f"Monty found no verified causal path between '{proof.start_concept}' "
             f"and '{proof.target_concept}' in Long-Term Memory."
         )
-    if bridge.config.backend == "mock":
+    if bridge.config.is_offline:
         chain_str = " -> ".join(
             f"{e['source']} ({e['relation']}, {e['polarity']:+d}) {e['target']}"
             for e in proof.edge_chain
@@ -1303,7 +1303,7 @@ def _flat_rag_answer(
         f"[{doc_texts[int(i)][0]}] {doc_texts[int(i)][1]}" for i in top_idx
     )
 
-    if bridge.config.backend == "mock":
+    if bridge.config.is_offline:
         # Offline baseline: can only resolve if retrieved docs contain direct bridge
         return 0, retrieved_ids, "(mock flat RAG cannot bridge missing intermediate hops)"
 

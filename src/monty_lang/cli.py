@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from monty_lang.envs.curriculum_500 import build_scaled_monty_brain
@@ -30,7 +31,11 @@ from monty_lang.eval.scale_stress import (
 from monty_lang.eval.sweep import run_parallel_sweep
 from monty_lang.learning.sleep import run_sleep_experiment
 from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.llm_bridge.config import BackendName, LLMBridgeConfig
+from monty_lang.llm_bridge.local_encoder import (
+    LocalEncoderUnavailableError,
+    benchmark_encoder,
+)
 from monty_lang.pipelines.audio_htm_monty import run_audio_benchmark
 from monty_lang.pipelines.broca_wernicke import (
     BrocaWernickeSystem,
@@ -40,12 +45,25 @@ from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 from monty_lang.pipelines.htm_monty import run_htm_monty_hybrid_benchmark
 from monty_lang.pipelines.interactive_tutor import InteractiveTutorLoop
 from monty_lang.pipelines.motor_math_agent import run_motor_solve_experiment
-from monty_lang.web.server import PlaygroundSession, start_playground_server
+from monty_lang.web.server import (
+    IncompatibleBrainError,
+    PlaygroundSession,
+    start_playground_server,
+)
 
 app = typer.Typer(help="Run TBP Monty + LLM + HTM language-learning experiments.")
 console = Console()
 
-BackendType = Literal["vertex", "gemini", "openai_compat", "mock"]
+BackendType = BackendName
+
+
+def _open_bridge(cfg: LLMBridgeConfig) -> LLMBridge:
+    """Create the bridge, exiting with a readable message if the local encoder can't load."""
+    try:
+        return LLMBridge(cfg)
+    except LocalEncoderUnavailableError as exc:
+        console.print(f"[red]Local encoder unavailable:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
 
 
 def _make_bridge(
@@ -64,14 +82,14 @@ def _make_bridge(
         embedding_model=embedding_model,
         base_url=base_url,
     )
-    return LLMBridge(cfg)
+    return _open_bridge(cfg)
 
 
 @app.command("check-bridge")
 def check_bridge(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -81,6 +99,21 @@ def check_bridge(
 ) -> None:
     """Quick connectivity test for the configured LLM + embedding bridge."""
     bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
+    encoder = bridge.local_encoder
+    if encoder is not None:
+        vecs = bridge.embed(["ceramic mug", "brass foghorn"])
+        bench = benchmark_encoder(encoder, dim=bridge.config.embedding_dim)
+        console.print(f"[green]Local encoder OK:[/green] {encoder.name} (embedding-only, chat skipped)")
+        console.print(
+            f"[green]Embed OK:[/green] shape={vecs.shape}, cosine={float(vecs[0] @ vecs[1]):.3f}"
+        )
+        console.print(
+            f"[green]Latency:[/green] first-seen text "
+            f"{bridge.stats.total_embed_seconds * 1000.0 / bridge.stats.embedded_texts:.3f} ms, "
+            f"warm median {bench['median_ms']:.3f} ms, p95 {bench['p95_ms']:.3f} ms per query"
+        )
+        console.print(f"[green]Cloud calls:[/green] {bridge.stats.remote_calls}")
+        return
     reply = bridge.generate_text("Reply with exactly 3 words: Monty bridge online.")
     vecs = bridge.embed(["ceramic mug", "brass foghorn"])
     console.print(f"[green]Chat OK:[/green] {reply}")
@@ -91,7 +124,7 @@ def check_bridge(
 def run_all(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "mock",
     project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -271,7 +304,7 @@ def run_all(
 def sweep(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "mock",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -311,7 +344,7 @@ def sweep(
 def chat(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -319,9 +352,12 @@ def chat(
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     memory_file: Annotated[
-        Path,
-        typer.Option(help="Path to Monty persistent LTM world-model checkpoint."),
-    ] = Path("runs/chat_world_model.pkl"),
+        Path | None,
+        typer.Option(
+            help="Monty LTM checkpoint (default runs/chat_world_model.pkl; local backends use "
+            "their own file because their embedding space differs)."
+        ),
+    ] = None,
     lm_backend: Annotated[
         Literal["relational", "monty3d"],
         typer.Option(help="Monty LM backend: N-D relational (default, fast) or stock monty3d."),
@@ -330,6 +366,9 @@ def chat(
     """Interactive Broca/Wernicke REPL backed by Monty's persistent Long-Term Memory."""
     bridge = _make_bridge(backend, project, location, chat_model, embedding_model, base_url)
     system = BrocaWernickeSystem(bridge, lm_backend=lm_backend)
+    if memory_file is None:
+        suffix = f"_{bridge.config.backend}" if bridge.config.is_local else ""
+        memory_file = Path(f"runs/chat_world_model{suffix}.pkl")
     if memory_file.exists():
         system.load(memory_file)
         console.print(
@@ -366,7 +405,7 @@ def chat(
 def stress_test(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -473,7 +512,7 @@ def stress_test(
 def hierarchy_eval(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -538,7 +577,7 @@ def hierarchy_eval(
 def self_play(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -561,7 +600,7 @@ def self_play(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold magenta]Closed-Loop Conversational Touch: Monty <-> {chat_model} + SymPy (backend={backend}, d=256)"
     )
@@ -609,7 +648,7 @@ def self_play(
 def fork_study(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -633,7 +672,7 @@ def fork_study(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold cyan]Brain-Forking Study: Base -> Similar vs. Different Cohorts (backend={backend}, d=256)"
     )
@@ -694,7 +733,7 @@ def fork_study(
 def sleep(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -721,7 +760,7 @@ def sleep(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold magenta]Monty Offline Sleep & Dreaming Study (backend={backend}, d=256)"
     )
@@ -785,7 +824,7 @@ def sleep(
 def motor_solve(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -808,7 +847,7 @@ def motor_solve(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold green]Goal-Directed Symbolic Motor Solver: Monty + SymPy (backend={backend}, 0 LLM chat calls)"
     )
@@ -875,7 +914,7 @@ def motor_solve(
 def build_brain(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -899,7 +938,7 @@ def build_brain(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold cyan]Building Scaled Monty Brain Bundle (target={count} concepts, backend={backend}, d=256)"
     )
@@ -950,7 +989,7 @@ def build_brain(
 def playground(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend for embeddings & optional Broca mode: vertex, gemini, openai_compat, or mock."),
+        typer.Option(help="LLM backend for embeddings & optional Broca mode: vertex, gemini, openai_compat, mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -978,7 +1017,11 @@ def playground(
         embedding_dim=256,
         base_url=base_url,
     )
-    session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
+    try:
+        session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
+    except (LocalEncoderUnavailableError, IncompatibleBrainError) as exc:
+        console.print(f"[red]Cannot start playground:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
     server = start_playground_server(session, host=host, port=port)
     st = session.get_state()
     console.rule("[bold green]Monty Glass-Box Web Playground")
@@ -988,6 +1031,11 @@ def playground(
         f"({st['concepts_count']} concepts, {st['novel_count']} novel, {st['num_lms']} LMs, d={st['embedding_dim']})\n"
         f"Default Mode: [bold green]RAW MONTY (0 LLM Chat Calls)[/bold green] — press Ctrl+C to stop."
     )
+    if st["local_encoder"]:
+        console.print(
+            f"Embeddings: [bold green]100% offline local encoder[/bold green] "
+            f"({st['local_encoder']['name']}, 0 cloud calls)"
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1000,7 +1048,7 @@ def playground(
 def audio_eval(
     backend: Annotated[
         BackendType,
-        typer.Option(help="Text column embedding backend: vertex, gemini, openai_compat, or mock."),
+        typer.Option(help="Text column embedding backend: vertex, gemini, openai_compat, mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -1023,7 +1071,7 @@ def audio_eval(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold cyan]Level 1 Auditory Monty: Cochlea + Change-Gated HTM + Dual Audio/Text (backend={backend})"
     )
@@ -1080,7 +1128,7 @@ def audio_eval(
 def multihop_eval(
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -1103,7 +1151,7 @@ def multihop_eval(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold magenta]Autonomous Raw-Text Reading & Multi-Hop Reasoning in Monty (backend={backend}, d=256)"
     )
@@ -1183,7 +1231,7 @@ def multihop_eval(
 def scale_50k(
     backend: Annotated[
         BackendType,
-        typer.Option(help="Embedding backend for the 64 real confusable needles: vertex, gemini, openai_compat, or mock."),
+        typer.Option(help="Embedding backend for the 64 real confusable needles: vertex, gemini, openai_compat, mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -1208,7 +1256,7 @@ def scale_50k(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     pts = tuple(p for p in (500, 5000, 20000, max_concepts) if p <= max_concepts)
     if max_concepts not in pts:
         pts = (*pts, max_concepts)
@@ -1264,7 +1312,7 @@ def scale_50k(
 def build_10k_brain(
     backend: Annotated[
         BackendType,
-        typer.Option(help="Embedding backend: vertex, gemini, openai_compat, or mock."),
+        typer.Option(help="Embedding backend: vertex, gemini, openai_compat, mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -1292,7 +1340,7 @@ def build_10k_brain(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold green]Building Real-World {count:,}-Concept Sparse SDR Monty Brain (WordNet 2024 + Monty Curriculum)"
     )
@@ -1335,7 +1383,7 @@ def explore(
     max_turns: Annotated[int, typer.Option(help="Hard cap on autonomous Q&A turns (1..30).")] = 10,
     backend: Annotated[
         BackendType,
-        typer.Option(help="LLM partner backend: vertex, gemini, openai_compat (vLLM), or mock."),
+        typer.Option(help="LLM partner backend: vertex, gemini, openai_compat (vLLM), mock, local (offline encoder), or local_onnx."),
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
@@ -1358,7 +1406,7 @@ def explore(
         embedding_dim=256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(
         f"[bold magenta]Autonomous Curious Monty Explorer: '{topic}' (max_turns={max_turns}, backend={backend})"
     )
@@ -1409,7 +1457,7 @@ def explore(
 
 @app.command("understanding-proof")
 def understanding_proof_cmd(
-    backend: Annotated[BackendType, typer.Option(help="LLM/embedding backend.")] = "mock",
+    backend: Annotated[BackendType, typer.Option(help="LLM/embedding backend (local = 100% offline encoder).")] = "mock",
     project: Annotated[str, typer.Option(help="GCP project ID (defaults to .env).")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
@@ -1428,7 +1476,7 @@ def understanding_proof_cmd(
         embedding_dim=768 if backend == "vertex" else 256,
         base_url=base_url,
     )
-    bridge = LLMBridge(cfg)
+    bridge = _open_bridge(cfg)
     console.rule(f"[bold green]0-LLM Understanding Proof Benchmark (backend={backend})")
     rep = run_understanding_proof(bridge)
 
@@ -1454,7 +1502,13 @@ def understanding_proof_cmd(
     console.print(tbl)
     out_file = output_dir / "understanding_proof.json"
     out_file.write_text(json.dumps(rep.to_dict(), indent=2), encoding="utf-8")
-    console.print(f"[dim]Saved proof report to {out_file} ({rep.elapsed_seconds}s, 0 LLM chat calls)[/dim]")
+    console.print(f"[dim]Saved proof report to {out_file} ({rep.elapsed_seconds}s, {rep.llm_chat_calls_at_test_time} LLM chat calls)[/dim]")
+    if bridge.config.is_local:
+        console.print(
+            f"[green]Local encoder:[/green] {rep.embedding_model}, "
+            f"{rep.embed_ms_per_text:.3f} ms/text over {rep.embedded_texts} texts, "
+            f"{rep.remote_calls} cloud calls"
+        )
 
 
 if __name__ == "__main__":

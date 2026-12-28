@@ -27,7 +27,7 @@ The 5 Tests:
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -131,6 +131,9 @@ class UnderstandingProofReport:
     schemas_mined: list[dict[str, Any]]
     tests: list[ProofTestScore]
     ablation_summary: dict[str, Any]
+    embedded_texts: int = 0
+    embed_ms_per_text: float = 0.0
+    remote_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -247,6 +250,7 @@ def _seed_understanding_kg(kg: ConnectedMontyBrain) -> list[str]:
 def run_understanding_proof(bridge: LLMBridge) -> UnderstandingProofReport:
     """Execute the complete 5-part 0-LLM Understanding Proof benchmark."""
     t0 = time.perf_counter()
+    before = replace(bridge.stats)
 
     # Build fresh Full Monty KG + Flat Vector Baseline on the exact same training data!
     kg = ConnectedMontyBrain(bridge, num_lms=2, subspace_dim=min(96, bridge.config.embedding_dim), seed=42)
@@ -679,10 +683,12 @@ def run_understanding_proof(bridge: LLMBridge) -> UnderstandingProofReport:
     overall_l1 = round(float(np.mean([t.monty_l1_acc for t in tests])), 4)
     overall_full = round(float(np.mean([t.full_monty_acc for t in tests])), 4)
 
+    embedded = bridge.stats.embedded_texts - before.embedded_texts
+    embed_ms = (bridge.stats.total_embed_seconds - before.total_embed_seconds) * 1000.0
     return UnderstandingProofReport(
         backend=bridge.config.backend,
         embedding_model=bridge.config.embedding_model,
-        llm_chat_calls_at_test_time=0,
+        llm_chat_calls_at_test_time=bridge.stats.chat_calls - before.chat_calls,
         elapsed_seconds=round(time.perf_counter() - t0, 2),
         overall_flat_vector_acc=overall_flat,
         overall_monty_l1_acc=overall_l1,
@@ -699,4 +705,7 @@ def run_understanding_proof(bridge: LLMBridge) -> UnderstandingProofReport:
             "margin_gain_from_tbp": round(full_sdr_margin - ablated_margin, 3),
             "sample_xray": xray_sample,
         },
+        embedded_texts=embedded,
+        embed_ms_per_text=round(embed_ms / embedded, 3) if embedded else 0.0,
+        remote_calls=bridge.stats.remote_calls - before.remote_calls,
     )

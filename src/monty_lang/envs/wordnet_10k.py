@@ -268,7 +268,7 @@ def _embed_all_parallel(
     chunks = [unique[i : i + batch_size] for i in range(0, len(unique), batch_size)]
     vec_map: dict[str, npt.NDArray[np.float32]] = {}
 
-    if bridge.config.backend == "mock" or len(chunks) <= 2:
+    if bridge.config.is_offline or len(chunks) <= 2:
         for ch in chunks:
             vecs = bridge.embed(ch)
             for t, v in zip(ch, vecs, strict=True):

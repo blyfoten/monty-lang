@@ -230,7 +230,7 @@ class SchemaInductionEngine:
         # purely via embedding geometry — ZERO hand-coded domain dictionaries!
         unique_types = sorted(set(raw_types.values()))
         remap: dict[str, str] = {t: t for t in unique_types}
-        if self.bridge.config.backend != "mock" and 2 <= len(unique_types) <= 80:
+        if not self.bridge.config.is_offline and 2 <= len(unique_types) <= 80:
             vecs = self.bridge.embed([t.replace("_", " ") for t in unique_types])
             order = sorted(range(len(unique_types)), key=lambda i: (len(unique_types[i]), unique_types[i]))
             canon_indices: list[int] = []
@@ -281,7 +281,7 @@ class SchemaInductionEngine:
         unit = centered / norms
         sim_mat = unit @ unit.T
 
-        merge_thresh = 0.24 if self.bridge.config.backend == "mock" else 0.42
+        merge_thresh = 0.24 if self.bridge.config.is_offline else 0.42
         max_cluster_size = max(4, len(node_ids) // 3)
         clusters: list[list[int]] = [[i] for i in range(len(node_ids))]
 
@@ -466,7 +466,7 @@ class SchemaInductionEngine:
                 # For coarse superclass schemas on live embeddings, verify the supporting
                 # episode topics are actually in the same broad domain (avg pairwise sim >= 0.54)
                 # so engines unify with engines, NOT engines with human organs!
-                if tier_level == "coarse" and self.bridge.config.backend != "mock" and len(ep_topics) >= 2:
+                if tier_level == "coarse" and not self.bridge.config.is_offline and len(ep_topics) >= 2:
                     t_vecs = [_unit_vec(v) for v in self.bridge.embed(ep_topics[:6])]
                     sims = [
                         float(np.dot(t_vecs[i], t_vecs[j]))
@@ -622,11 +622,12 @@ class SchemaInductionEngine:
         if not kg_brain.schemas:
             return None
 
-        thresh = (
-            min_similarity
-            if min_similarity is not None
-            else (0.12 if self.bridge.config.backend == "mock" else 0.68)
-        )
+        if min_similarity is not None:
+            thresh = min_similarity
+        elif self.bridge.config.is_local:
+            thresh = 0.20  # chance matches reach ~0.18 at d=256; real ones start at ~0.22
+        else:
+            thresh = 0.12 if self.bridge.config.is_offline else 0.68
         topic_clean = topic.strip()
         q_vec = _unit_vec(self.bridge.embed([topic_clean])[0])
         topic_tokens = set(re.findall(r"[a-z0-9]+", topic_clean.lower()))

@@ -169,7 +169,7 @@ def _pick_dangling_causal_node(
         node_desc = kg_brain.concept_descs.get(node, "").strip()
         score = float(ind) + (0.5 if len(node.split("_")) >= 2 else 0.0)
 
-        if focus_vec is not None and bridge.config.backend != "mock":
+        if focus_vec is not None and not bridge.config.is_offline:
             probe_txt = f"{pretty} ({parent_desc}): {node_desc[:120]}"
             nv = bridge.embed([probe_txt])[0]
             nn = float(np.linalg.norm(nv))
@@ -240,7 +240,7 @@ def _pick_analogy_sibling(
             direct_neighbors.add(src)
 
     # Fast path: query Monty's 10k Sparse SDR inverted index across ALL concepts!
-    if main_agent is not None and bridge.config.backend != "mock":
+    if main_agent is not None and not bridge.config.is_offline:
         try:
             main_agent.start_episode(mode="eval")
             snap = main_agent.step_text("identity", query_txt)
@@ -384,7 +384,7 @@ def pick_next_internal_gap(
         recent_nodes = list(kg_brain.concept_descs.keys())[-4:]
         anchor = ", ".join(n.replace("_", " ") for n in recent_nodes)
 
-    if anchor and main_agent is not None and bridge.config.backend != "mock":
+    if anchor and main_agent is not None and not bridge.config.is_offline:
         try:
             main_agent.start_episode(mode="eval")
             snap = main_agent.step_text("identity", anchor)
@@ -449,7 +449,7 @@ def pick_next_internal_gap(
                 break
 
     if shallow_candidates:
-        if anchor and bridge.config.backend != "mock":
+        if anchor and not bridge.config.is_offline:
             a_vec = bridge.embed([anchor])[0]
             a_norm = float(np.linalg.norm(a_vec))
             if a_norm > 1e-8:
@@ -519,7 +519,7 @@ class ContinuousCuriosityForager:
         )
 
     def _build_tutor_for_model(self, model_name: str) -> LLMBridge:
-        if self.bridge.config.backend == "mock" or model_name == self.bridge.config.chat_model:
+        if self.bridge.config.is_offline or model_name == self.bridge.config.chat_model:
             return self.bridge
         return LLMBridge(
             LLMBridgeConfig(

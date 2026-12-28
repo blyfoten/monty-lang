@@ -145,7 +145,7 @@ class ActiveDialogueEnvironment:
         self.bridge = bridge
         self.scenarios = scenarios or DIALOGUE_SCENARIOS
         self.use_llm_responses = (
-            use_llm_responses and bridge.config.backend != "mock"
+            use_llm_responses and not bridge.config.is_offline
         )
         self.rng = np.random.default_rng(seed)
         self._active: DialogueScenario | None = None

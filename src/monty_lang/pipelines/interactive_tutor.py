@@ -267,7 +267,7 @@ class InteractiveTutorLoop:
                 action.law_id, action.claimed_direction or "increase"
             )
             status: ContactStatus = "confirmed" if sym_res.passed else "rejected"
-            if self.bridge.config.backend == "mock":
+            if self.bridge.config.is_offline:
                 reply = sym_res.truth_statement
             else:
                 reply = self.bridge.generate_text(
@@ -284,7 +284,7 @@ class InteractiveTutorLoop:
             return status, reply, sym_res
 
         if action.action_type == "probe_boundary":
-            if self.bridge.config.backend == "mock":
+            if self.bridge.config.is_offline:
                 reply = law.true_boundary
             else:
                 reply = self.bridge.generate_text(
@@ -301,7 +301,7 @@ class InteractiveTutorLoop:
 
         # attempt_transfer: Monty tests its newly revised understanding and gets confirmation
         sym_res = verify_law_with_sympy(action.law_id, "decrease" if action.law_id != "hooke_spring_energy" else "4x")
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.is_offline:
             reply = law.true_perturbation
         else:
             reply = self.bridge.generate_text(

@@ -65,8 +65,8 @@ from monty_lang.learning.sparse_sdr_lm import (
     SparseSDRMontyAgent,
     SparseSDRRelationalLM,
 )
-from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
+from monty_lang.llm_bridge.config import LLMBridgeConfig, is_local_backend
 from monty_lang.pipelines.audio_htm_monty import (
     AUDIO_BENCHMARK_CONCEPTS,
     AuditoryHTMFrontEnd,
@@ -215,6 +215,24 @@ def _discover_brain_files(search_root: Path) -> list[str]:
     return [str(p) for p in found]
 
 
+class IncompatibleBrainError(ValueError):
+    """Raised when a saved brain's vectors live in a different embedding space."""
+
+
+def _check_embedding_space(meta: dict[str, Any], cfg: LLMBridgeConfig, path: Path) -> None:
+    """Refuse to mix local-encoder vectors with vectors from any other encoder."""
+    saved = str(meta.get("backend") or "unknown")
+    if not (cfg.is_local or is_local_backend(saved)):
+        return
+    saved_space = (saved, meta.get("embedding_model"))
+    if saved_space != (cfg.backend, cfg.embedding_model):
+        raise IncompatibleBrainError(
+            f"Brain '{path}' was embedded with {saved_space[0]} ({saved_space[1]}), which is not "
+            f"comparable with the active {cfg.backend} ({cfg.embedding_model}) encoder. "
+            "Rebuild it with this backend or start fresh."
+        )
+
+
 class PlaygroundSession:
     """Thread-safe Glass-Box controller wrapping Monty's LTM, Sleep, and Motor Solver."""
 
@@ -261,26 +279,36 @@ class PlaygroundSession:
         if initial_brain is not None and Path(initial_brain).exists():
             self.load_brain(initial_brain)
         else:
-            brains = _discover_brain_files(self.runs_root)
-            if brains:
-                self.load_brain(brains[0])
+            for candidate in _discover_brain_files(self.runs_root):
+                try:
+                    self.load_brain(candidate)
+                    break
+                except IncompatibleBrainError as exc:
+                    logger.warning("Skipping auto-discovered brain: %s", exc)
             else:
                 self.reset_episode()
+
+    @property
+    def voice_available(self) -> bool:
+        """False on embedding-only local backends, where Broca has no LLM to speak through."""
+        return not self.bridge.config.is_local
+
+    def set_raw_mode(self, raw_mode: bool) -> dict[str, Any]:
+        self.raw_mode = raw_mode or not self.voice_available
+        return self.get_state()
+
+    def _require_teacher_llm(self) -> None:
+        if self.bridge.config.is_local:
+            raise LocalGenerationUnavailableError(
+                "Curiosity learning needs a teacher LLM, and the "
+                f"'{self.bridge.config.backend}' backend is 100% offline. "
+                "Teach Monty directly instead ('Remember that <concept> is ...')."
+            )
 
     def _rebuild_bridge_for_dim(self, embedding_dim: int) -> None:
         if self.bridge.config.embedding_dim == embedding_dim:
             return
-        new_cfg = LLMBridgeConfig(
-            backend=self.base_cfg.backend,
-            project=self.base_cfg.project,
-            location=self.base_cfg.location,
-            chat_model=self.base_cfg.chat_model,
-            embedding_model=self.base_cfg.embedding_model,
-            embedding_dim=embedding_dim,
-            base_url=self.base_cfg.base_url,
-            api_key=self.base_cfg.api_key,
-        )
-        self.bridge = LLMBridge(new_cfg)
+        self.bridge = LLMBridge(self.base_cfg.model_copy(update={"embedding_dim": embedding_dim}))
 
     def _hydrate_missing_cards(self) -> None:
         bank_by_name = {c.name: c for c in CONCEPT_BANK_64}
@@ -324,7 +352,8 @@ class PlaygroundSession:
         # Try loading pre-saved vertex motor solver checkpoint if dim matches
         default_motor = self.runs_root / "vertex_motor_solve" / "motor_solver_brain.pkl"
         motor = MotorMathAgent(self.bridge, num_lms=3, seed=42)
-        if default_motor.exists():
+        # Cached Vertex vectors are not comparable with a local encoder's.
+        if default_motor.exists() and not self.bridge.config.is_local:
             try:
                 with default_motor.open("rb") as f:
                     p = pickle.load(f)
@@ -356,6 +385,7 @@ class PlaygroundSession:
 
         is_sparse = payload.get("format") == "sparse_sdr_v1"
         meta = payload.get("meta") or {}
+        _check_embedding_space(meta, self.bridge.config, p)
 
         if is_sparse:
             embedding_dim = int(meta.get("embedding_dim", 256))
@@ -539,6 +569,8 @@ class PlaygroundSession:
             "domains_count": len(domains),
             "sibling_planes": total_planes,
             "raw_mode": self.raw_mode,
+            "voice_available": self.voice_available,
+            "local_encoder": self._local_encoder_status(),
             "llm_chat_calls": self.llm_chat_calls,
             "clue_history": self.clue_history,
             "visited_roles": self.visited_roles,
@@ -557,6 +589,20 @@ class PlaygroundSession:
                 if self.kg_brain is not None
                 else []
             ),
+        }
+
+    def _local_encoder_status(self) -> dict[str, Any] | None:
+        """Encoder name, measured latency and remote-call count; ``None`` unless local."""
+        encoder = self.bridge.local_encoder
+        if encoder is None:
+            return None
+        stats = self.bridge.stats
+        texts = stats.embedded_texts
+        return {
+            "name": encoder.name,
+            "embedded_texts": texts,
+            "mean_encode_ms": round(stats.total_embed_seconds * 1000.0 / texts, 3) if texts else 0.0,
+            "remote_calls": stats.remote_calls,
         }
 
     def step_clue(self, text: str, role: str = "auto") -> dict[str, Any]:
@@ -583,7 +629,7 @@ class PlaygroundSession:
         reply = ""
         if tele["top_concept"] is None:
             reply = "My Long-Term Memory is currently empty. Teach me a concept first!"
-        elif self.raw_mode:
+        elif self.raw_mode or not self.voice_available:
             cid = tele["top_concept"]
             card = tele["top_card"]
             facts = card.get("facts") or {}
@@ -1269,10 +1315,12 @@ class PlaygroundSession:
 
     def _merge_understanding_brain(self, kg: ConnectedMontyBrain) -> None:
         """Merge the swarm-fused understanding brain into ``kg`` without any network calls."""
-        is_mock = self.bridge.config.backend == "mock"
+        # Offline backends must share the session bridge: queries are embedded by it, so stored
+        # vectors from any other encoder would be incomparable.
+        is_offline = self.bridge.config.is_offline
         offline = (
             self.bridge
-            if is_mock
+            if is_offline
             else LLMBridge(
                 LLMBridgeConfig(backend="mock", embedding_dim=self.bridge.config.embedding_dim)
             )
@@ -1280,8 +1328,8 @@ class PlaygroundSession:
         understanding, summary = build_swarm_fused_understanding_brain(offline)
         # Entity names are already canonical, so exact IDs suffice. On a live backend the merge is
         # symbolic; the cortical columns are imprinted at the next explicit sleep.
-        kg.merge_from(understanding, semantic_fusion=False, imprint_cortex=is_mock)
-        if is_mock:
+        kg.merge_from(understanding, semantic_fusion=False, imprint_cortex=is_offline)
+        if is_offline:
             kg.run_nrem_sleep()
         self.understanding_summary = summary
 
@@ -1294,7 +1342,7 @@ class PlaygroundSession:
         )
         # Load pre-built Vespera connected brain if already saved on disk
         default_kg = self.runs_root / "vertex_multihop_eval" / "vespera_connected_brain.pkl"
-        if default_kg.exists():
+        if default_kg.exists() and not self.bridge.config.is_local:
             try:
                 kg.load(default_kg)
                 return kg
@@ -1352,7 +1400,7 @@ class PlaygroundSession:
             target_clue=target_clue.strip(),
         )
         broca_text = ""
-        if use_broca and not self.raw_mode:
+        if use_broca and not self.raw_mode and self.voice_available:
             self.llm_chat_calls += 1
             broca_text = verbalize_proof_with_broca(
                 self.bridge,
@@ -1433,6 +1481,7 @@ class PlaygroundSession:
         topic: str,
         max_turns: int = 8,
     ) -> dict[str, Any]:
+        self._require_teacher_llm()
         kg = self._ensure_kg_brain()
         explorer = CuriosityExplorer(
             self.bridge,
@@ -1504,6 +1553,7 @@ class PlaygroundSession:
         focus_topic: str = "",
         tutor_models: list[str] | None = None,
     ) -> dict[str, Any]:
+        self._require_teacher_llm()
         kg = self._ensure_kg_brain()
         if self.forager is None or not self.forager.status.running:
             self.forager = ContinuousCuriosityForager(
@@ -1705,8 +1755,9 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                         self._send_json(session.load_brain(payload["path"]))
                         return
                     if parsed.path == "/api/mode":
-                        session.raw_mode = bool(payload.get("raw_mode", True))
-                        self._send_json(session.get_state())
+                        self._send_json(
+                            session.set_raw_mode(bool(payload.get("raw_mode", True)))
+                        )
                         return
                     if parsed.path == "/api/episode/reset":
                         self._send_json(session.reset_episode())
@@ -1872,7 +1923,13 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                         return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
-            except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                FileNotFoundError,
+                LocalGenerationUnavailableError,
+            ) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:  # noqa: BLE001
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)

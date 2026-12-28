@@ -264,7 +264,7 @@ class SleepConsolidator:
                 continue
             scenarios = REM_DREAM_SCENARIOS.get(law_id, [])
             for slot_role, dream_true_base, dream_false_base in scenarios:
-                if bridge.config.backend == "mock":
+                if bridge.config.is_offline:
                     dream_true, dream_false = dream_true_base, dream_false_base
                 else:
                     dream_true = bridge.generate_text(

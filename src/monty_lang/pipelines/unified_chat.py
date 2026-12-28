@@ -98,6 +98,9 @@ class ChatTurnResult:
     active_concept: str | None
     confidence_note: str
     brain_trace: dict[str, Any] = field(default_factory=dict)
+    # Texts this turn had to embed (0 = exact match or cached) and mean wall time for each.
+    embedded_texts: int = 0
+    embed_ms_per_text: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -529,7 +532,7 @@ class UnifiedMontyChat:
         )
         if (
             raw_mode
-            or self.bridge.config.backend == "mock"
+            or self.bridge.config.is_offline
             or heur["intent"] in {"solve_math", "sleep", "multihop", "teach", "check_claim"}
             or has_exact_concept
         ):
@@ -579,7 +582,7 @@ class UnifiedMontyChat:
         raw_mode: bool,
     ) -> tuple[str, int]:
         """Strictly grounded Broca verbalization: speaks ONLY from Monty's thought packet."""
-        if raw_mode or self.bridge.config.backend == "mock":
+        if raw_mode or self.bridge.config.is_offline:
             return raw_reply, 0
         reply = self.bridge.generate_text(
             prompt=(
@@ -612,6 +615,8 @@ class UnifiedMontyChat:
             raise ValueError("Message cannot be empty.")
 
         self.turn_count += 1
+        stats = self.bridge.stats
+        self._embed_mark = (stats.embedded_texts, stats.total_embed_seconds)
         has_priority = self._heuristic_intent(clean) in _PRIORITY_INTENTS
         self._resolution = self._resolve_discourse(clean, verbatim=has_priority)
         if not has_priority:
@@ -788,7 +793,7 @@ class UnifiedMontyChat:
                         f"Monty {proof.hops}-hop proof (0 LLM thinking): {proof.target_concept} "
                         f"{proof.net_direction.upper()} ({proof.net_polarity:+d}). Path: {chain_str}."
                     )
-                    if not raw_mode and self.bridge.config.backend != "mock":
+                    if not raw_mode and not self.bridge.config.is_offline:
                         reply = verbalize_proof_with_broca(self.bridge, clean, proof)
                         llm_calls += 1
                     else:
@@ -962,12 +967,14 @@ class UnifiedMontyChat:
         # (either auto-learn 10 steps or report honest_unknown!).
         out_of_memory = (
             topic_missing_from_top
+            # Word-SDR cosines are noise-centered: chance matches stay below ~0.15 at d=256.
+            or (self.bridge.config.is_local and best_sim < 0.20)
             or (
-                self.bridge.config.backend != "mock"
+                not self.bridge.config.is_offline
                 and (best_sim < 0.48 or (best_sim < 0.54 and top_ev < 4.5))
             )
             or (
-                self.bridge.config.backend == "mock"
+                self.bridge.config.is_offline
                 and best_sim < 0.12
                 and top_ev < 1.2
             )
@@ -1070,7 +1077,12 @@ class UnifiedMontyChat:
         auto_learn_unknowns: bool = False,
         auto_learn_turns: int = 10,
     ) -> ChatTurnResult:
-        if auto_learn_unknowns and self.explore_fn is not None:
+        # Local backends have no teacher LLM to learn from, so unknowns stay honest.
+        if (
+            auto_learn_unknowns
+            and self.explore_fn is not None
+            and not self.bridge.config.is_local
+        ):
             topic = _extract_topic_from_question(user_text)
             rep = self.explore_fn(topic=topic, max_turns=auto_learn_turns)
             new_c = rep.get("new_concepts_learned") or []
@@ -1132,7 +1144,7 @@ class UnifiedMontyChat:
             # Count explorer's LLM turns honestly when using a live backend
             exp_calls = (
                 turns_exec
-                if self.bridge.config.backend != "mock"
+                if not self.bridge.config.is_offline
                 else 0
             )
             return self._record_turn(
@@ -1198,6 +1210,9 @@ class UnifiedMontyChat:
             "reference_resolutions": [r.to_dict() for r in self._resolution.resolutions],
             "working_memory": self.working_memory.snapshot(),
         }
+        stats = self.bridge.stats
+        embedded = stats.embedded_texts - self._embed_mark[0]
+        embed_ms = (stats.total_embed_seconds - self._embed_mark[1]) * 1000.0
         res = ChatTurnResult(
             turn=self.turn_count,
             user_text=user_text,
@@ -1208,6 +1223,8 @@ class UnifiedMontyChat:
             active_concept=self.active_concept,
             confidence_note=confidence_note,
             brain_trace=brain_trace,
+            embedded_texts=embedded,
+            embed_ms_per_text=round(embed_ms / embedded, 3) if embedded else 0.0,
         )
         self.history.append(res)
         return res

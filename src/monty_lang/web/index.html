@@ -340,6 +340,7 @@
     <span class="pill">Novel: <b id="statNovel">0</b></span>
     <span class="pill">LMs: <b id="statLms">3</b></span>
     <span class="pill">Planes: <b id="statPlanes">0</b></span>
+    <span class="pill zero-llm" id="offlinePill" style="display:none;"></span>
     <span class="pill zero-llm" id="statLlmPill">LLM Chat: <b id="statLlmCalls">0</b></span>
     <a href="/architecture" target="_blank" style="text-decoration:none;padding:5px 10px;border-radius:8px;border:1px solid var(--accent);color:var(--accent);font-size:12px;font-weight:600;background:rgba(56,189,248,0.10);">Architecture Guide ↗</a>
   </div>
@@ -966,6 +967,16 @@ function renderState(st) {
   const pill = document.getElementById('statLlmPill');
   pill.className = 'pill ' + (st.llm_chat_calls === 0 ? 'zero-llm' : 'llm-used');
   document.getElementById('monMeta').textContent = `${st.backend} | d=${st.embedding_dim} | sub=${st.subspace_dim}`;
+  const off = st.local_encoder;
+  const offPill = document.getElementById('offlinePill');
+  offPill.style.display = off ? '' : 'none';
+  if (off) {
+    offPill.textContent = `100% offline local encoder · ${off.remote_calls} cloud calls · ${off.mean_encode_ms.toFixed(2)} ms/text`;
+    offPill.title = `${off.name}: ${off.embedded_texts} texts embedded in-process`;
+  }
+  const btnBroca = document.getElementById('btnBroca');
+  btnBroca.disabled = !st.voice_available;
+  btnBroca.title = st.voice_available ? '' : 'The local backend is embedding-only: there is no LLM voice.';
 
   // Mode toggle
   document.getElementById('btnRaw').className = st.raw_mode ? 'active-raw' : '';
@@ -1738,6 +1749,7 @@ function renderChatHistory(history) {
               <span class="badge" style="background:rgba(255,255,255,0.06);border:1px solid ${col};color:${col};margin-left:0;">${esc(h.organ.replace(/_/g, ' ').toUpperCase())}</span>
               <span class="muted">${esc(h.confidence_note)}</span>
               <span class="muted">· ${esc(modeTag)}</span>
+              ${STATE?.local_encoder ? `<span class="muted">· ${h.embedded_texts ? `local encode ${h.embed_ms_per_text.toFixed(2)} ms × ${h.embedded_texts}` : 'no new encoding needed'}</span>` : ''}
             </div>
             ${renderReferenceTrace(h.brain_trace)}
             <div>${esc(h.reply)}</div>
@@ -1807,7 +1819,7 @@ async function sendUnifiedChat() {
       </div>
       <div style="display:flex;justify-content:flex-start;">
         <div style="background:var(--panel-2);border:1px dashed var(--accent);padding:9px 12px;border-radius:2px 12px 12px 12px;font-size:12.5px;color:var(--accent);font-family:var(--mono);">
-          ${autoLearn ? 'Monty checking LTM (if unknown, running 10-step curious learning loop ~25-40s)...' : (STATE && !STATE.raw_mode ? 'Monty cortical voting -> Broca verbalizing...' : 'Monty cortical columns voting (0 LLM calls)...')}
+          ${autoLearn && STATE?.voice_available !== false ? 'Monty checking LTM (if unknown, running 10-step curious learning loop ~25-40s)...' : (STATE && !STATE.raw_mode ? 'Monty cortical voting -> Broca verbalizing...' : 'Monty cortical columns voting (0 LLM calls)...')}
         </div>
       </div>
     </div>`;
@@ -2076,7 +2088,8 @@ async function runUnderstandingProof() {
     if (res.state) renderState(res.state);
     const pct = v => `${Math.round((v || 0) * 100)}%`;
     if (meta) {
-      meta.textContent = `Completed in ${p.elapsed_seconds}s · Backend: ${p.backend} (${p.embedding_model}) · LLM Chat Calls: ${p.llm_chat_calls_at_test_time} · REM Schemas Mined: ${p.schemas_mined_count}`;
+      meta.textContent = `Completed in ${p.elapsed_seconds}s · Backend: ${p.backend} (${p.embedding_model}) · LLM Chat Calls: ${p.llm_chat_calls_at_test_time} · REM Schemas Mined: ${p.schemas_mined_count}`
+        + (res.state?.local_encoder ? ` · Cloud Calls: ${p.remote_calls} · Local encoding: ${p.embedded_texts ? `${p.embed_ms_per_text.toFixed(2)} ms/text` : 'all cached'}` : '');
     }
     const ab = p.ablation_summary || {};
     sumEl.innerHTML = `

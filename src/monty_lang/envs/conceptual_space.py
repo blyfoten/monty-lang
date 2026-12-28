@@ -163,7 +163,7 @@ class ConceptualSpaceEnvironment:
         self.bridge = bridge
         self.concepts = concepts or BUILTIN_CONCEPTS
         self.use_llm_paraphrasing = (
-            use_llm_paraphrasing and bridge.config.backend != "mock"
+            use_llm_paraphrasing and not bridge.config.is_offline
         )
         self.location_noise_std = location_noise_std
         self.rng = np.random.default_rng(seed)

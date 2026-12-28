@@ -177,7 +177,7 @@ class BrocaWernickeSystem:
 
     def parse_utterance(self, user_text: str) -> WernickeParse:
         """Wernicke frontend: parse free-form English into Monty-ready facet claims."""
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.is_offline:
             return _mock_parse_utterance(user_text)
 
         known = ", ".join(self.known_concepts) or "(none yet)"
@@ -246,7 +246,7 @@ class BrocaWernickeSystem:
         fallback: str,
     ) -> str:
         """Broca backend: verbalize strictly from Monty's internal state (zero chat history!)."""
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.is_offline:
             return fallback
         text = self.bridge.generate_text(
             prompt=instruction,

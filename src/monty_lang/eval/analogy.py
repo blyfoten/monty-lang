@@ -183,7 +183,7 @@ def extract_structural_abstraction(
     fallback_hint: str,
 ) -> str:
     """Use the LLM (Wernicke structural parser) to strip domain nouns into abstract roles."""
-    if bridge.config.backend == "mock":
+    if bridge.config.is_offline:
         return fallback_hint
     out = bridge.generate_text(
         prompt=(

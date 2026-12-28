@@ -62,6 +62,22 @@ uv run monty-lang scale-50k --backend vertex
 uv run monty-lang chat --backend vertex --lm-backend relational
 ```
 
+## 100% offline local brain (no cloud, no LLM)
+
+```bash
+uv run monty-lang check-bridge --backend local
+uv run monty-lang understanding-proof --backend local
+uv run monty-lang playground --backend local
+```
+
+- `local` (alias `local_sdr`) embeds text in-process with the NumPy Word-SDR Semantic Folding encoder.
+- `local_onnx` runs your own ONNX embedding model. It needs `onnxruntime` and `tokenizers` installed,
+  plus `MONTY_LOCAL_ONNX_MODEL=/path/model.onnx` (and `MONTY_LOCAL_ONNX_TOKENIZER` if `tokenizer.json`
+  isn't beside it). If anything is missing it stops with an error; set `MONTY_LOCAL_ONNX_FALLBACK=1`
+  to fall back to the Word-SDR encoder with a warning instead.
+- Local backends only embed. Broca voice and curiosity learning need an LLM, so they are unavailable.
+- Brains saved with another backend use a different embedding space and are refused; rebuild them.
+
 ## Deploying on GCP
 
 ### Option 1 — CPU VM + Vertex AI (no GPU quota needed)

@@ -5,6 +5,7 @@ Supports:
   - ``gemini``: Gemini Developer API via ``google-genai``
   - ``openai_compat``: Local vLLM / SGLang / Ollama OpenAI-compatible HTTP server
   - ``mock``: Deterministic offline semantic mock for fast tests and ablations
+  - ``local`` / ``local_onnx``: In-process encoders; embedding-only, zero network access
 """
 
 from __future__ import annotations
@@ -22,9 +23,19 @@ import numpy.typing as npt
 from pydantic import BaseModel
 
 from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.llm_bridge.local_encoder import (
+    LocalEncoder,
+    LocalEncoderUnavailableError,
+    LocalONNXEncoder,
+    WordSDRSemanticFoldingEncoder,
+)
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+
+
+class LocalGenerationUnavailableError(RuntimeError):
+    """Raised when text generation is requested from an embedding-only local backend."""
 
 
 @dataclass
@@ -36,6 +47,8 @@ class BridgeStats:
     embedded_texts: int = 0
     total_chat_seconds: float = 0.0
     total_embed_seconds: float = 0.0
+    # Remote requests issued (vertex / gemini / openai_compat); always 0 on offline backends.
+    remote_calls: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -63,12 +76,52 @@ class LLMBridge:
         self._genai_client: Any = None
         self._openai_client: Any = None
         self._embed_openai_client: Any = None
+        self._local_encoder: LocalEncoder | None = None
         self._embed_cache: dict[str, npt.NDArray[np.float64]] = {}
 
         if self.config.backend in ("vertex", "gemini"):
             self._init_genai()
         elif self.config.backend == "openai_compat":
             self._init_openai_compat()
+        elif self.config.is_local:
+            self._init_local_encoder()
+
+    @property
+    def is_offline(self) -> bool:
+        """True when this bridge can never reach the network or an LLM."""
+        return self.config.is_offline
+
+    @property
+    def local_encoder(self) -> LocalEncoder | None:
+        """The in-process encoder on ``local`` / ``local_onnx`` backends, else ``None``."""
+        return self._local_encoder
+
+    def _init_local_encoder(self) -> None:
+        """Load the in-process encoder up front so problems surface here, not mid-chat."""
+        if self.config.backend == "local_onnx":
+            onnx = LocalONNXEncoder(
+                self.config.local_onnx_model,
+                self.config.local_onnx_tokenizer,
+                seed=self.config.seed,
+            )
+            try:
+                onnx.ensure_ready()
+            except LocalEncoderUnavailableError as exc:
+                if not self.config.local_onnx_fallback:
+                    raise
+                logger.warning(
+                    "local_onnx unavailable (%s); falling back to the Word-SDR encoder.", exc
+                )
+                # Become a plain ``local`` bridge so reports and saved brains name the real space.
+                self.config = LLMBridgeConfig.model_validate(
+                    {**self.config.model_dump(), "backend": "local"}
+                )
+            else:
+                self._local_encoder = onnx
+        if self._local_encoder is None:
+            self._local_encoder = WordSDRSemanticFoldingEncoder(seed=self.config.seed)
+        # Build the projection matrix now; otherwise the first query pays for it.
+        self._local_encoder.encode(["warm up"], self.config.embedding_dim)
 
     def _init_genai(self) -> None:
         from google import genai
@@ -97,7 +150,17 @@ class LLMBridge:
         system_instruction: str | None = None,
         temperature: float | None = None,
     ) -> str:
-        """Generate a short text response from the configured LLM backend."""
+        """Generate a short text response from the configured LLM backend.
+
+        Raises :class:`LocalGenerationUnavailableError` on local backends, which have no
+        generator: inventing mock text there could be mistaken for a real answer.
+        """
+        if self.config.is_local:
+            raise LocalGenerationUnavailableError(
+                f"The '{self.config.backend}' backend is embedding-only and has no LLM. "
+                "Use RAW MONTY (0 LLM) mode, or pick vertex, gemini, or openai_compat "
+                "for text generation."
+            )
         t0 = time.perf_counter()
         temp = self.config.temperature if temperature is None else temperature
 
@@ -115,6 +178,7 @@ class LLMBridge:
             raise ValueError(f"Unsupported backend: {self.config.backend}")
 
         self.stats.chat_calls += 1
+        self.stats.remote_calls += int(not self.config.is_offline)
         self.stats.total_chat_seconds += time.perf_counter() - t0
         return out.strip()
 
@@ -172,10 +236,13 @@ class LLMBridge:
                 vecs = self._genai_embed(missing_texts, target_dim)
             elif self.config.backend == "openai_compat":
                 vecs = self._openai_embed(missing_texts, target_dim)
+            elif self._local_encoder is not None:
+                vecs = self._local_encoder.encode(missing_texts, target_dim)
             else:
                 raise ValueError(f"Unsupported backend: {self.config.backend}")
 
             self.stats.embed_calls += 1
+            self.stats.remote_calls += int(not self.config.is_offline)
             self.stats.embedded_texts += len(missing_texts)
             self.stats.total_embed_seconds += time.perf_counter() - t0
 

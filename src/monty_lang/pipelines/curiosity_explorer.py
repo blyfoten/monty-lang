@@ -34,7 +34,7 @@ from monty_lang.learning.knowledge_graph_lm import (
 )
 from monty_lang.learning.relational_lm import RelationalMontyAgent
 from monty_lang.learning.sparse_sdr_lm import SparseSDRMontyAgent
-from monty_lang.llm_bridge.client import LLMBridge
+from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 
 CuriosityDrive = Literal[
     "frontier_gap",
@@ -253,7 +253,7 @@ class CuriosityExplorer:
         """Anti-drift guardrail: measure semantic similarity to the user's goal topic."""
         if self._topic_vec is None:
             return 1.0
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.is_offline:
             # In offline mock mode, reject explicit off-topic distractors cleanly
             low = f"{concept_name} {desc}".lower()
             if any(w in low for w in ("astrology", "horoscope", "celebrity", "gossip")):
@@ -297,7 +297,7 @@ class CuriosityExplorer:
         focus_concept: str,
     ) -> tuple[str, list[dict[str, Any]], list[str]]:
         """Extract clean definition, candidate causal edges, and new frontier terms."""
-        if self.bridge.config.backend == "mock":
+        if self.bridge.config.backend == "mock" or self.tutor_bridge.config.is_offline:
             # Parse mock answer deterministically for causal verbs + snake_case frontier terms
             ids = list(dict.fromkeys(re.findall(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", answer_text.lower())))
             edges: list[dict[str, Any]] = []
@@ -492,6 +492,12 @@ class CuriosityExplorer:
         topic = goal_topic.strip()
         if not topic:
             raise ValueError("Goal topic cannot be empty.")
+        if self.tutor_bridge.config.is_local:
+            # Never substitute scripted mock answers here: they would be stored as real facts.
+            raise LocalGenerationUnavailableError(
+                "Curiosity exploration needs a teacher LLM, but the "
+                f"'{self.tutor_bridge.config.backend}' backend is embedding-only."
+            )
         ctx_hint = context_hint.strip()
         anchor_text = f"{topic} ({ctx_hint})" if ctx_hint else topic
         budget = max(1, min(int(max_turns), 30))

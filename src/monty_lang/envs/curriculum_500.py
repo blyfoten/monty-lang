@@ -316,7 +316,7 @@ def _generate_domain_batch(
     existing_names: set[str],
 ) -> list[dict[str, Any]]:
     """Generate ``count`` distinct structured 4-role concepts for one domain."""
-    if bridge.config.backend == "mock":
+    if bridge.config.is_offline:
         items: list[dict[str, Any]] = []
         for idx in range(count):
             cid = f"{family}_concept_{idx:03d}"
