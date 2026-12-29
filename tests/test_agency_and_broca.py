@@ -343,3 +343,41 @@ def test_reading_tutor_alignment_and_col5_lemmatizer(tmp_path: Path) -> None:
     reloaded = CorticalGrammarModel.load(saved)
     assert reloaded.lemmatize("discovered", "VERB") == "discover"
     assert reloaded.lemma_column is not None
+
+
+def test_round2_relative_pronouns_numbers_and_broca_tutor_enrichment(tmp_path: Path) -> None:
+    """Verify thousands-separated numbers, relative-pronoun resolution, and Broca tutor enrichment."""
+    from monty_lang.learning.cortical_reader import (
+        CorticalReadingSession,
+        tokenize_sentence,
+    )
+    from monty_lang.learning.reading_tutor import TutorFact
+
+    assert "1,750,000" in tokenize_sentence("It has a population of around 1,750,000 people.")
+
+    # Broca tutor enrichment learns irregular encyclopedia verbs cleanly
+    conllu = tmp_path / "mini_b.conllu"
+    conllu.write_text(_MINI_CONLLU, encoding="utf-8")
+    sents = load_conllu(conllu)
+    tf = TutorFact(
+        sent_idx=0,
+        frame_type="EVENT",
+        subject="J. K. Rowling",
+        action_lemma="write",
+        object="Harry Potter",
+        predicate_span="wrote",
+        simple_english="J. K. Rowling wrote Harry Potter.",
+    )
+    broca = CorticalBrocaModel()
+    broca.train_from_conllu(sents * 6, tutor_facts=[tf], epochs=6)
+    assert broca.inflect_verb("write", "PastFin") == "wrote"
+
+    # If trained Round-2 Wernicke model is present locally, verify relative pronoun & clause inheritance 0-LLM
+    w_path = CorticalGrammarModel.discover_default()
+    if w_path is not None:
+        w = CorticalGrammarModel.load(w_path)
+        sess = CorticalReadingSession(w)
+        evs = sess.read_passage(
+            "Tony Blair is a British politician who served as Prime Minister of the United Kingdom."
+        )
+        assert any(ev.action_stem == "serve" and "blair" in ev.agent.lower() for ev in evs)

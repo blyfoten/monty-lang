@@ -366,12 +366,13 @@ class CorticalBrocaModel:
         self,
         sentences: Sequence[UDSentence],
         *,
+        tutor_facts: Sequence[Any] | None = None,
         epochs: int = 8,
         max_plans: int = 28,
         max_scripts: int = 32,
         seed: int = 42,
     ) -> dict[str, Any]:
-        """Train Columns B1 (Linearization), B2 (Morphology), and B3 (Auxiliaries) from UD."""
+        """Train Columns B1 (Linearization), B2 (Morphology), B3 (Auxiliaries), and B4 (Determiner)."""
         t0 = time.perf_counter()
 
         raw_plans: list[tuple[list[str], str]] = []
@@ -448,6 +449,40 @@ class CorticalBrocaModel:
                     aux_w = funcs["AUX"]
                     if aux_w in {"did", "does", "do", "was", "were", "is", "are", "has", "have", "had", "will", "can"}:
                         raw_aux.append((_aux_features(d_act, voice, pol, aux_tense, p_vf), aux_w))
+
+        # Optional offline Tutor enrichment (train split only): encyclopedia verb forms & entity determiners
+        tutor_morph_added = 0
+        if tutor_facts:
+            for tf in tutor_facts:
+                lem = str(getattr(tf, "action_lemma", "")).strip().lower()
+                p_span = str(getattr(tf, "predicate_span", "")).strip().lower()
+                simple = str(getattr(tf, "simple_english", "")).strip()
+                if lem.isalpha() and p_span.isalpha() and lem != p_span:
+                    # Infer target verb form directly from UD-consistent surface cues
+                    if p_span.endswith("s") and not p_span.endswith("ss"):
+                        vf_t = "Pres3Sg"
+                    elif any(f" was {p_span}" in f" {simple.lower()}" or f" were {p_span}" in f" {simple.lower()}" for _ in (0,)):
+                        vf_t = "PastPart"
+                    else:
+                        vf_t = "PastFin"
+                    sc_t = _compute_edit_script(lem, p_span)
+                    if sc_t != "IRREG":
+                        raw_morph.append((_morph_features(lem, vf_t), sc_t))
+                    irreg_counter[f"{lem}|{vf_t}"][p_span] += 2
+                    tutor_morph_added += 1
+                if simple:
+                    low_s = f" {simple.lower()} "
+                    for role_lbl, ent_str in (
+                        ("AGENT", str(getattr(tf, "subject", "")).strip()),
+                        ("PATIENT", str(getattr(tf, "object", "")).strip()),
+                    ):
+                        if not ent_str or len(ent_str.split()) > 3:
+                            continue
+                        low_e = ent_str.lower()
+                        if f" the {low_e} " in low_s:
+                            raw_det.append((_det_features(ent_str, role_lbl), "the"))
+                        elif f" {low_e} " in low_s:
+                            raw_det.append((_det_features(ent_str, role_lbl), "NONE"))
 
         # Keep top-K observed gold plans & edit scripts (zero hardcoded lists!)
         top_plans = {p for p, _ in Counter(lbl for _, lbl in raw_plans).most_common(max_plans)}

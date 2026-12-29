@@ -246,8 +246,8 @@ def tokenize_sentence(text: str) -> list[str]:
                 c = text[i]
                 if c.isalnum() or c in "'’" and i + 1 < n and text[i + 1].isalpha():
                     i += 1
-                elif c == "." and i + 1 < n and text[i + 1].isdigit() and text[start:i].isdigit():
-                    # Decimal number like 3.14
+                elif c in ".," and i + 1 < n and text[i + 1].isdigit() and text[start:i].replace(",", "").replace(".", "").isdigit():
+                    # Decimal or thousands-separated number like 3.14 or 1,750,000
                     i += 1
                 elif c == "." and (i - start) <= 3 and text[start:i].isalpha() and text[start].isupper():
                     # Honorific / initial like Dr. or M.
@@ -1036,6 +1036,9 @@ def _apply_lemma_script(form: str, script: str) -> str:
 
 def _lemma_features(form: str, upos: str) -> list[str]:
     w = form.lower()
+    # Detect doubled consonant before -ing/-ed (e.g. starring -> star, stopped -> stop)
+    dbl_ing = int(len(w) >= 6 and w.endswith("ing") and w[-4] == w[-5])
+    dbl_ed = int(len(w) >= 5 and w.endswith("ed") and w[-3] == w[-4])
     return [
         f"u={upos}",
         f"w={w}",
@@ -1043,7 +1046,9 @@ def _lemma_features(form: str, upos: str) -> list[str]:
         f"s2={w[-2:]}|{upos}",
         f"s3={w[-3:]}|{upos}",
         f"s4={w[-4:]}|{upos}",
+        f"s5={w[-5:]}|{upos}",
         f"p2={w[:2]}|{upos}",
+        f"dbl={dbl_ing}|{dbl_ed}|{upos}",
         f"len={min(len(w), 12)}|{upos}",
     ]
 
@@ -1327,11 +1332,11 @@ class CorticalGrammarModel:
             balance_power=0.30,
             seed=seed + 4,
         )
-        # Keep observed (form, upos) -> lemma pairs seen >= 2 times (handles irregulars like wrote->write!)
+        # Keep observed (form, upos) -> lemma pairs from UD + tutor (handles all irregulars & rare verbs)
         self.lemma_map = {
             k: cnt.most_common(1)[0][0]
             for k, cnt in lemma_counts.items()
-            if sum(cnt.values()) >= 2
+            if sum(cnt.values()) >= 1
         }
 
         elapsed = time.perf_counter() - t0
@@ -2151,29 +2156,61 @@ class CorticalReadingSession:
             self.stm.step_sentence()
 
             _, _, clauses = self.grammar.parse_sentence(sent_text)
-            for cl in clauses:
+            is_question = sent_text.strip().endswith("?")
+            sent_subject = ""
+            prev_nominal = ""
+            _rel_pron = {"who", "whom", "which", "that"}
+            for cl_idx, cl in enumerate(clauses):
                 resolutions: list[PronounResolution] = []
 
                 agent = cl.agent_span
                 patient = cl.patient_span
 
-                # Resolve AGENT pronoun from decaying cortical STM
+                # 1. Resolve relative pronouns ("who"/"which"/"that") in declarative clauses
+                # back to the current sentence's subject / preceding nominal antecedent.
+                if not is_question and agent and agent.lower() in _rel_pron:
+                    rel_ant = sent_subject or prev_nominal
+                    if rel_ant:
+                        resolutions.append(PronounResolution(s_idx, "AGENT", agent, rel_ant, 1.0))
+                        agent = rel_ant
+
+                # 2. Resolve personal AGENT pronoun from decaying cortical STM
                 if agent and agent.lower() in _RESOLVABLE_PRON:
                     res = self.stm.resolve_pronoun(agent, role="AGENT", sentence_idx=s_idx)
                     if res is not None:
                         resolutions.append(PronounResolution(s_idx, "AGENT", agent, res[0], res[1]))
                         agent = res[0]
-                elif agent:
+                elif agent and agent.lower() not in _rel_pron:
                     self.stm.observe(agent, upos=cl.agent_upos or "NOUN", role="AGENT", sentence_idx=s_idx)
+                elif not agent and not is_question and cl.voice != "PRED_PASSIVE":
+                    # 3. Inherit sentence subject across coordinated / participial clauses
+                    # ("He is famous..., and is known for inventing typography")
+                    if cl_idx > 0 and sent_subject:
+                        agent = sent_subject
+                    elif cl_idx == 0 and self.stm.entities:
+                        top_ent = max(self.stm.entities.values(), key=lambda e: e.salience)
+                        if top_ent.salience >= 1.2:
+                            agent = top_ent.canonical
 
-                # Resolve PATIENT pronoun from decaying cortical STM (excluding the clause's own agent)
+                if agent and agent.lower() not in _RESOLVABLE_PRON and agent.lower() not in _rel_pron:
+                    if not sent_subject:
+                        sent_subject = agent
+                    prev_nominal = agent
+
+                # Resolve relative or personal PATIENT pronoun
+                if not is_question and patient and patient.lower() in _rel_pron:
+                    rel_ant = sent_subject if (sent_subject and sent_subject.lower() != agent.lower()) else prev_nominal
+                    if rel_ant and rel_ant.lower() != agent.lower():
+                        resolutions.append(PronounResolution(s_idx, "PATIENT", patient, rel_ant, 1.0))
+                        patient = rel_ant
                 if patient and patient.lower() in _RESOLVABLE_PRON:
                     res = self.stm.resolve_pronoun(patient, role="PATIENT", sentence_idx=s_idx, exclude=agent)
                     if res is not None:
                         resolutions.append(PronounResolution(s_idx, "PATIENT", patient, res[0], res[1]))
                         patient = res[0]
-                elif patient:
+                elif patient and patient.lower() not in _rel_pron:
                     self.stm.observe(patient, upos=cl.patient_upos or "NOUN", role="PATIENT", sentence_idx=s_idx)
+                    prev_nominal = patient
 
                 # Resolve oblique pronouns & observe oblique entities
                 resolved_obliques: list[tuple[str, str]] = []

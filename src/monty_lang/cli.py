@@ -2077,10 +2077,15 @@ def train_broca(
     ] = Path("runs/encoders/cortical_broca_ud_ewt.npz"),
     epochs: Annotated[int, typer.Option(min=1, max=30, help="Training epochs per Broca SDR column.")] = 8,
     max_train: Annotated[int | None, typer.Option(help="Optional cap on training sentences.")] = None,
+    tutor_dataset: Annotated[
+        Path | None,
+        typer.Option(help="Optional offline tutor JSONL (split=='train' only) to enrich encyclopedia verbs & determiners."),
+    ] = None,
 ) -> None:
-    """Train Monty's 0-LLM Learned Cortical Broca Generator on UD_English-EWT."""
+    """Train Monty's 0-LLM Learned Cortical Broca Generator on UD_English-EWT (+ optional tutor)."""
     from monty_lang.learning.cortical_broca import CorticalBrocaModel
     from monty_lang.learning.cortical_reader import load_conllu
+    from monty_lang.learning.reading_tutor import load_tutor_dataset
 
     train_path = ud_dir / "en_ewt-ud-train.conllu"
     dev_path = ud_dir / "en_ewt-ud-dev.conllu"
@@ -2090,8 +2095,13 @@ def train_broca(
 
     console.rule("[bold cyan]Training Monty 0-LLM Learned Cortical Broca Generator (UD_English-EWT)")
     train_sents = load_conllu(train_path, max_sentences=max_train)
+    tutor_facts = None
+    if tutor_dataset is not None and tutor_dataset.exists():
+        t_train = [ex for ex in load_tutor_dataset(tutor_dataset) if ex.split == "train"]
+        tutor_facts = [f for ex in t_train for f in ex.facts]
+        console.print(f"Loaded [bold]{len(tutor_facts)}[/bold] tutor train facts from {tutor_dataset}")
     broca = CorticalBrocaModel()
-    stats = broca.train_from_conllu(train_sents, epochs=epochs)
+    stats = broca.train_from_conllu(train_sents, tutor_facts=tutor_facts, epochs=epochs)
     console.print(
         f"Trained 3 Broca SDR columns in [bold green]{stats['elapsed_seconds']}s[/bold green] "
         f"({stats['num_plans']} slot plans, {stats['num_morph_scripts']} morph scripts, "
