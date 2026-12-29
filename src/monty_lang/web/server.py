@@ -44,6 +44,10 @@ from monty_lang.learning.cognitive_roles import (
     lead_fact_from_card,
 )
 from monty_lang.learning.cortical_brain import CorticalBrain, canonical_role
+from monty_lang.learning.cortical_reader import (
+    CorticalGrammarModel,
+    CorticalReadingSession,
+)
 from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
 from monty_lang.learning.sleep import SleepConsolidator
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
@@ -200,6 +204,7 @@ class PlaygroundSession:
         initial_brain: str | Path | None = None,
         runs_root: str | Path = Path("runs"),
         auto_load_understanding: bool = True,
+        reader_model_path: str | Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.base_cfg = bridge_cfg
@@ -220,6 +225,9 @@ class PlaygroundSession:
         self.understanding_summary: SwarmFusionSummary | None = None
         self.unified_chat: UnifiedMontyChat | None = None
         self.forager: ContinuousCuriosityForager | None = None
+        self.reader_model_path: Path | None = Path(reader_model_path) if reader_model_path else None
+        self.cortical_grammar: CorticalGrammarModel | None = None
+        self.reading_session: CorticalReadingSession | None = None
 
         # Active STM clue episode state
         self.visited_roles: list[str] = []
@@ -720,6 +728,60 @@ class PlaygroundSession:
                 for m in mentions
             ],
         }
+
+    def _ensure_cortical_grammar(self) -> CorticalGrammarModel:
+        if self.cortical_grammar is not None:
+            return self.cortical_grammar
+        cand = self.reader_model_path or CorticalGrammarModel.discover_default()
+        if cand is None or not cand.exists():
+            raise FileNotFoundError(
+                "No trained CorticalGrammarModel (.npz) found. "
+                "Run `monty-lang train-reader` to train on UD_English-EWT."
+            )
+        self.reader_model_path = cand
+        self.cortical_grammar = CorticalGrammarModel.load(cand)
+        return self.cortical_grammar
+
+    def reader_read_passage(self, *, text: str, reset: bool = True) -> dict[str, Any]:
+        """Read multi-paragraph text into Stage 3 SDR EventFrames (0 LLM calls)."""
+        clean = text.strip()
+        if not clean:
+            raise ValueError("Passage text cannot be empty.")
+        grammar = self._ensure_cortical_grammar()
+        if reset or self.reading_session is None:
+            self.reading_session = CorticalReadingSession(grammar)
+        new_events = self.reading_session.read_passage(clean)
+        stm_snapshot = [
+            {
+                "entity": ent.canonical,
+                "upos": ent.upos,
+                "salience": round(ent.salience, 3),
+                "last_role": ent.last_role,
+                "gender_hint": ent.gender_hint,
+            }
+            for ent in sorted(
+                self.reading_session.stm.entities.values(),
+                key=lambda e: -e.salience,
+            )[:12]
+        ]
+        return {
+            "llm_calls": 0,
+            "model_path": str(self.reader_model_path or ""),
+            "new_events_count": len(new_events),
+            "total_events_count": len(self.reading_session.events),
+            "events": [ev.to_dict() for ev in self.reading_session.events],
+            "stm_entities": stm_snapshot,
+        }
+
+    def reader_ask_question(self, *, question: str) -> dict[str, Any]:
+        """Answer a comprehension question strictly from Stage 3 EventFrames (0 LLM)."""
+        q = question.strip()
+        if not q:
+            raise ValueError("Question cannot be empty.")
+        if self.reading_session is None or not self.reading_session.events:
+            raise ValueError("Read a passage first before asking a comprehension question.")
+        ans = self.reading_session.answer_question(q)
+        return {"llm_calls": 0, **ans.to_dict()}
 
     def solve_equation(self, *, equation: str, target: str = "") -> dict[str, Any]:
         """Run Monty's Zero-LLM SymPy Motor Solver live on any user equation!"""
@@ -1460,6 +1522,21 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                             session.kg_read_paragraph(
                                 text=str(payload.get("text", "")),
                                 doc_id=str(payload.get("doc_id", "user_doc")),
+                            )
+                        )
+                        return
+                    if parsed.path == "/api/reader/read":
+                        self._send_json(
+                            session.reader_read_passage(
+                                text=str(payload.get("text", "")),
+                                reset=bool(payload.get("reset", True)),
+                            )
+                        )
+                        return
+                    if parsed.path == "/api/reader/ask":
+                        self._send_json(
+                            session.reader_ask_question(
+                                question=str(payload.get("question", "")),
                             )
                         )
                         return

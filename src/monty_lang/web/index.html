@@ -667,6 +667,44 @@
 
     <!-- TAB 6: Autonomous Raw-Text Reading & Zero-LLM Multi-Hop Reasoning -->
     <div id="tabRead" class="tab-pane">
+      <div class="card" style="border:1px solid rgba(56,189,248,0.4);">
+        <h3>
+          <span>Learned Cortical Grammar Reader (0-LLM Multi-Paragraph → Stage 3 EventFrames)</span>
+          <span class="badge badge-fam" style="color:var(--green);border:1px solid var(--green);">UD_English-EWT · 65k SDR · 0 LLM</span>
+        </h3>
+        <div class="muted" style="margin-bottom:8px;">
+          Paste any multi-paragraph English text. Four learned sparse-SDR cortical columns (trained on Universal Dependencies <code>UD_English-EWT</code>, zero regex grammar trees) extract clauses, unify active &amp; passive voice, track negation polarity, resolve cross-sentence pronouns in decaying Cortical STM, and bind every event into a 65,536-bit Stage 3 permutation SDR.
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <span class="muted">Presets:</span>
+          <button class="sm green" onclick="fillReaderPreset('curie')">Marie Curie (Passive + Pronouns + Negation)</button>
+          <button class="sm" onclick="fillReaderPreset('glacier')">Glacier Station (Animate + Inanimate STM)</button>
+          <button class="sm purple" onclick="fillReaderPreset('sequence')">Drill Sequence (Temporal Order)</button>
+        </div>
+        <textarea id="readerPassage" rows="4" style="width:100%;" placeholder="Paste multi-paragraph English prose here...">Marie Curie moved to Paris in 1891. There she studied physics at the Sorbonne. She discovered radium in 1898.
+
+Later, polonium was isolated by her in the laboratory. She did not patent the radium isolation process.</textarea>
+        <div class="row" style="margin-top:8px;justify-content:space-between;">
+          <span class="muted" id="readerStatus">Ready — click Read Into Stage 3 EventFrames to parse with 0 LLM calls.</span>
+          <button id="btnReaderRead" class="primary" onclick="runCorticalRead()">Read Into Stage 3 EventFrames (0 LLM)</button>
+        </div>
+        <div id="readerEventsBox" style="margin-top:10px;"></div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div class="row" style="margin-bottom:6px;" id="readerQuickQuestions">
+            <span class="muted">Ask Monty (0 LLM):</span>
+            <button class="sm" onclick="askReaderPreset('Who discovered radium?')">Who discovered radium?</button>
+            <button class="sm" onclick="askReaderPreset('Who isolated polonium?')">Who isolated polonium?</button>
+            <button class="sm red" onclick="askReaderPreset('Did Marie Curie patent the radium isolation process?')">Did she patent radium?</button>
+            <button class="sm" onclick="askReaderPreset('When did Marie Curie discover radium?')">When?</button>
+          </div>
+          <div class="row">
+            <input id="readerQuestion" class="grow" placeholder="Ask any comprehension question over the read passage (0 LLM)..." onkeydown="if(event.key==='Enter') runCorticalAsk()" />
+            <button id="btnReaderAsk" class="green" onclick="runCorticalAsk()">Ask (0 LLM)</button>
+          </div>
+          <div id="readerAnswerBox" style="margin-top:8px;"></div>
+        </div>
+      </div>
+
       <div class="card">
         <h3>
           <span>Multi-Hop Causal Reasoning Inside Monty (0 LLM Chat Calls)</span>
@@ -2293,6 +2331,114 @@ async function fireXrayProbe() {
     if (stepRes.state) renderState(stepRes.state);
     await refreshCorticalXray();
   } catch (err) { showToast('X-Ray probe error: ' + err.message); }
+}
+
+const _READER_PRESETS = {
+  curie: {
+    text: 'Marie Curie moved to Paris in 1891. There she studied physics at the Sorbonne. She discovered radium in 1898.\n\nLater, polonium was isolated by her in the laboratory. She did not patent the radium isolation process.',
+    questions: [
+      'Who discovered radium?',
+      'Who isolated polonium?',
+      'Did Marie Curie patent the radium isolation process?',
+      'When did Marie Curie discover radium?',
+    ],
+  },
+  glacier: {
+    text: 'Dr. Elena Rostova inspected the pressure manifold in Sector 4. It leaked cold brine across the floor.\n\nShe sealed the cracked gasket before noon. However, the backup valve did not open during the surge.',
+    questions: [
+      'What leaked cold brine?',
+      'Who sealed the cracked gasket?',
+      'Did the backup valve open during the surge?',
+    ],
+  },
+  sequence: {
+    text: 'First, the outer seal cracked under extreme frost. Next, pressurized brine flooded the lower chamber. Then the drill motor stalled automatically. Finally, the telemetry beacon transmitted an alert.',
+    questions: [
+      'What happened after the outer seal cracked?',
+      'What happened after pressurized brine flooded the lower chamber?',
+      'What happened before the telemetry beacon transmitted an alert?',
+    ],
+  },
+};
+
+function fillReaderPreset(key) {
+  const p = _READER_PRESETS[key];
+  if (!p) return;
+  document.getElementById('readerPassage').value = p.text;
+  const qRow = document.getElementById('readerQuickQuestions');
+  if (qRow) {
+    qRow.innerHTML = '<span class="muted">Ask Monty (0 LLM):</span> ' +
+      p.questions.map(q => `<button class="sm" onclick="askReaderPreset(${JSON.stringify(q).replace(/"/g, '&quot;')})">${esc(q)}</button>`).join(' ');
+  }
+  runCorticalRead();
+}
+
+function askReaderPreset(q) {
+  document.getElementById('readerQuestion').value = q;
+  runCorticalAsk();
+}
+
+async function runCorticalRead() {
+  const text = (document.getElementById('readerPassage')?.value || '').trim();
+  if (!text) return showToast('Enter a passage to read.');
+  const btn = document.getElementById('btnReaderRead');
+  const status = document.getElementById('readerStatus');
+  btn.disabled = true;
+  btn.textContent = 'Reading (0 LLM)...';
+  try {
+    const res = await api('/api/reader/read', 'POST', { text, reset: true });
+    status.innerHTML = `Bound <b>${res.total_events_count}</b> Stage 3 65k-SDR EventFrames · <b>0 LLM calls</b> · STM tracks <b>${(res.stm_entities || []).length}</b> entities.`;
+    const rows = (res.events || []).map(ev => {
+      const voiceBadge = ev.voice === 'passive'
+        ? '<span class="badge" style="border:1px solid var(--purple);color:#d8b4fe;">PASSIVE</span>'
+        : '<span class="badge badge-fam">ACTIVE</span>';
+      const polBadge = ev.polarity < 0
+        ? '<span class="badge" style="border:1px solid var(--red);color:var(--red);">NEGATED</span>'
+        : '<span class="badge" style="border:1px solid var(--green);color:var(--green);">AFFIRMED</span>';
+      const pronHtml = (ev.pronoun_resolutions || []).map(r =>
+        `<span class="badge" style="border:1px solid var(--accent);color:var(--accent);">${esc(r.pronoun)}→${esc(r.resolved_to)}</span>`
+      ).join(' ');
+      return `<tr>
+        <td><b>#${ev.event_id}</b></td>
+        <td>${voiceBadge} ${polBadge}</td>
+        <td><b>${esc(ev.agent || '—')}</b></td>
+        <td><code>${esc(ev.action || '—')}</code></td>
+        <td>${esc(ev.patient || '—')}</td>
+        <td class="muted">${esc((ev.obliques || []).join('; ') || '—')}</td>
+        <td>${pronHtml || '<span class="muted">—</span>'}</td>
+        <td style="font-family:var(--mono);font-size:11px;color:${ev.sdr_roundtrip_verified ? 'var(--green)' : 'var(--amber)'};">${ev.sdr_active_bits}b ✓</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('readerEventsBox').innerHTML = `
+      <div style="overflow-x:auto;">
+        <table style="width:100%;font-size:12px;">
+          <thead><tr><th>ID</th><th>Voice / Polarity</th><th>AGENT</th><th>ACTION</th><th>PATIENT</th><th>OBLIQUE</th><th>STM Pronouns</th><th>65k SDR</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+    document.getElementById('readerAnswerBox').innerHTML = '';
+  } catch (err) {
+    document.getElementById('readerEventsBox').innerHTML = `<div class="verdict TACTILE_WALL_REJECTED">${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Read Into Stage 3 EventFrames (0 LLM)';
+  }
+}
+
+async function runCorticalAsk() {
+  const question = (document.getElementById('readerQuestion')?.value || '').trim();
+  if (!question) return showToast('Type a comprehension question.');
+  try {
+    const res = await api('/api/reader/ask', 'POST', { question });
+    const cls = res.polarity < 0 ? 'verdict TACTILE_WALL_REJECTED' : 'verdict CONFIRMED';
+    document.getElementById('readerAnswerBox').innerHTML = `
+      <div class="${cls}">
+        <div><b>Answer (0 LLM · ${esc(res.query_type)}):</b> ${esc(res.answer)}</div>
+        <div class="muted" style="font-family:var(--mono);font-size:11px;margin-top:4px;">${esc(res.reasoning_trace)}</div>
+      </div>`;
+  } catch (err) {
+    document.getElementById('readerAnswerBox').innerHTML = `<div class="verdict TACTILE_WALL_REJECTED">${esc(err.message)}</div>`;
+  }
 }
 </script>
 </body>

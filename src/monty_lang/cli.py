@@ -1800,5 +1800,147 @@ def scale_store(
     console.print_json(json.dumps(result))
 
 
+@app.command("train-reader")
+def train_reader(
+    ud_dir: Annotated[
+        Path,
+        typer.Option(help="Directory containing UD_English-EWT CoNLL-U files (en_ewt-ud-train.conllu, dev, test)."),
+    ] = Path("runs/corpora/ud_en_ewt"),
+    output: Annotated[
+        Path,
+        typer.Option(help="Output .npz path for the trained 4-column CorticalGrammarModel."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    epochs: Annotated[int, typer.Option(min=1, max=30, help="Training epochs per cortical SDR column.")] = 8,
+    max_train: Annotated[int | None, typer.Option(help="Optional cap on training sentences (for quick tests).")] = None,
+) -> None:
+    """Train Monty's 4-column Sparse-SDR Cortical Grammar Reader on UD_English-EWT (0 LLM)."""
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel, load_conllu
+
+    train_path = ud_dir / "en_ewt-ud-train.conllu"
+    dev_path = ud_dir / "en_ewt-ud-dev.conllu"
+    if not train_path.exists():
+        console.print(f"[red]Missing UD train split:[/red] {train_path}")
+        raise typer.Exit(1)
+
+    console.rule("[bold cyan]Training Monty Learned Cortical Grammar Reader (0 LLM, 65,536-bit SDR Columns)")
+    train_sents = load_conllu(train_path, max_sentences=max_train)
+    console.print(f"Loaded [bold]{len(train_sents)}[/bold] training sentences from {train_path}")
+
+    model = CorticalGrammarModel()
+    train_stats = model.train_from_conllu(train_sents, epochs=epochs)
+    console.print(f"Trained 4 SDR columns in [bold green]{train_stats['elapsed_seconds']:.2f}s[/bold green]")
+
+    if dev_path.exists():
+        dev_sents = load_conllu(dev_path)
+        dev_metrics = model.evaluate_conllu(dev_sents)
+        model.metadata["dev_metrics"] = dev_metrics
+        tbl = Table(title=f"Held-Out UD_English-EWT Dev ({dev_metrics['sentences']} sentences, {dev_metrics['tokens']} tokens)")
+        tbl.add_column("Cortical Column")
+        tbl.add_column("Precision", justify="right")
+        tbl.add_column("Recall", justify="right")
+        tbl.add_column("F1 / Acc", justify="right")
+        tbl.add_row("Col 1: UPOS Tagging", "-", "-", f"[bold]{dev_metrics['upos_accuracy']*100:.2f}%[/bold]")
+        pm = dev_metrics["predicate_micro"]
+        tbl.add_row("Col 2: Clause Predicate (Micro)", f"{pm['precision']*100:.1f}%", f"{pm['recall']*100:.1f}%", f"{pm['f1']*100:.1f}%")
+        pv = dev_metrics["predicate_by_voice"]["PRED_PASSIVE"]
+        tbl.add_row("  └─ Passive Voice", f"{pv['precision']*100:.1f}%", f"{pv['recall']*100:.1f}%", f"{pv['f1']*100:.1f}%")
+        rm = dev_metrics["role_micro"]
+        tbl.add_row("Col 3: Semantic Roles (Micro)", f"{rm['precision']*100:.1f}%", f"{rm['recall']*100:.1f}%", f"{rm['f1']*100:.1f}%")
+        for role_lbl in ("AGENT", "PATIENT", "OBLIQUE", "NEGATION", "CLAUSE_LINK"):
+            rr = dev_metrics["role_by_label"][role_lbl]
+            tbl.add_row(f"  └─ {role_lbl}", f"{rr['precision']*100:.1f}%", f"{rr['recall']*100:.1f}%", f"{rr['f1']*100:.1f}%")
+        sp = dev_metrics["span_attachment"]
+        tbl.add_row("Col 4: NP Span Attachment", f"{sp['precision']*100:.1f}%", f"{sp['recall']*100:.1f}%", f"{sp['f1']*100:.1f}%")
+        console.print(tbl)
+
+    saved = model.save(output)
+    size_mb = saved.stat().st_size / (1024 * 1024)
+    console.print(f"[green]Saved CorticalGrammarModel to {saved} ({size_mb:.2f} MB)[/green]")
+
+
+@app.command("reading-proof")
+def reading_proof(
+    model: Annotated[
+        Path,
+        typer.Option(help="Path to trained CorticalGrammarModel .npz."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    ud_test: Annotated[
+        Path | None,
+        typer.Option(help="Optional held-out UD_English-EWT test split (en_ewt-ud-test.conllu)."),
+    ] = Path("runs/corpora/ud_en_ewt/en_ewt-ud-test.conllu"),
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the proof report."),
+    ] = Path("runs/reading_proof_report.json"),
+) -> None:
+    """Run the falsifiable 0-LLM Reading Comprehension Proof (Held-Out UD Test + Multi-Paragraph QA)."""
+    from monty_lang.eval.reading_proof import run_reading_comprehension_proof
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel
+
+    if not model.exists():
+        console.print(f"[red]Trained reader model not found:[/red] {model}. Run `monty-lang train-reader` first.")
+        raise typer.Exit(1)
+
+    grammar = CorticalGrammarModel.load(model)
+    report = run_reading_comprehension_proof(
+        grammar,
+        model_path=str(model),
+        ud_test_path=ud_test if (ud_test is not None and ud_test.exists()) else None,
+    )
+
+    console.rule("[bold cyan]Falsifiable 0-LLM Reading Comprehension Proof (Stage 3 SDR EventFrames + Decaying STM)")
+    if report.ud_test_metrics:
+        um = report.ud_test_metrics
+        t_ud = Table(title=f"Part A: Held-Out UD_English-EWT Test ({um['sentences']} unseen sentences, {um['tokens']} tokens)")
+        t_ud.add_column("Cortical Column")
+        t_ud.add_column("Precision", justify="right")
+        t_ud.add_column("Recall", justify="right")
+        t_ud.add_column("F1 / Acc", justify="right")
+        t_ud.add_row("Col 1: UPOS Tagging", "-", "-", f"[bold]{um['upos_accuracy']*100:.2f}%[/bold]")
+        pm = um["predicate_micro"]
+        t_ud.add_row("Col 2: Clause Predicate", f"{pm['precision']*100:.1f}%", f"{pm['recall']*100:.1f}%", f"{pm['f1']*100:.1f}%")
+        pv = um["predicate_by_voice"]["PRED_PASSIVE"]
+        t_ud.add_row("  └─ Passive Voice", f"{pv['precision']*100:.1f}%", f"{pv['recall']*100:.1f}%", f"{pv['f1']*100:.1f}%")
+        rm = um["role_micro"]
+        t_ud.add_row("Col 3: Semantic Roles (Micro)", f"{rm['precision']*100:.1f}%", f"{rm['recall']*100:.1f}%", f"{rm['f1']*100:.1f}%")
+        for role_lbl in ("AGENT", "PATIENT", "OBLIQUE", "NEGATION", "CLAUSE_LINK"):
+            rr = um["role_by_label"][role_lbl]
+            t_ud.add_row(f"  └─ {role_lbl}", f"{rr['precision']*100:.1f}%", f"{rr['recall']*100:.1f}%", f"{rr['f1']*100:.1f}%")
+        sp = um["span_attachment"]
+        t_ud.add_row("Col 4: NP Span Attachment", f"{sp['precision']*100:.1f}%", f"{sp['recall']*100:.1f}%", f"{sp['f1']*100:.1f}%")
+        console.print(t_ud)
+
+    sw = report.sdr_role_swap_proof
+    console.print(
+        f"\n[bold]Stage 3 65k-SDR Active/Passive Role-Swap Proof:[/bold] "
+        f"{'[green]PASS[/green]' if sw.get('passed') else '[red]FAIL[/red]'} "
+        f"(Active↔Passive overlap={sw.get('event_sdr_overlap_active_vs_passive')}, "
+        f"Active↔Swapped overlap={sw.get('event_sdr_overlap_active_vs_swapped')}, "
+        f"AGENT=wolf containment: active={sw.get('containment_agent_wolf_active')}, "
+        f"passive={sw.get('containment_agent_wolf_passive')}, swapped={sw.get('containment_agent_wolf_swapped')})"
+    )
+
+    t_qa = Table(title="Part B: 0-LLM Multi-Paragraph Reading Comprehension (Monty Stage 3 vs Flat Vector Baseline)")
+    t_qa.add_column("Probe Group")
+    t_qa.add_column("Flat Vector Baseline", justify="right")
+    t_qa.add_column("Monty Cortical Reader", justify="right")
+    for grp, sc in report.group_scores.items():
+        t_qa.add_row(
+            grp,
+            f"{int(sc['flat_passed'])}/{int(sc['total'])} ({sc['flat_acc']*100:.1f}%)",
+            f"[bold green]{int(sc['monty_passed'])}/{int(sc['total'])} ({sc['monty_acc']*100:.1f}%)[/bold green]",
+        )
+    t_qa.add_row(
+        "[bold]TOTAL[/bold]",
+        f"[bold]{report.flat_total_passed}/{report.total_cases} ({report.flat_total_passed/max(1,report.total_cases)*100:.1f}%)[/bold]",
+        f"[bold green]{report.monty_total_passed}/{report.total_cases} ({report.monty_total_passed/max(1,report.total_cases)*100:.1f}%)[/bold green]",
+    )
+    console.print(t_qa)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    console.print(f"[dim]Full reading proof report saved to {output}[/dim]")
+
+
 if __name__ == "__main__":
     app()
