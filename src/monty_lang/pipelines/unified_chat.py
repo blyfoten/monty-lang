@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from monty_lang.envs.sympy_verifier import PERTURBATION_DOWN_ROLE, PERTURBATION_UP_ROLE
@@ -31,6 +33,10 @@ from monty_lang.learning.cortical_intent import (
     WorkingMemory,
     intent_column,
     tokenize,
+)
+from monty_lang.learning.cortical_reader import (
+    CorticalGrammarModel,
+    OrthographicSDRIndex,
 )
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
@@ -79,6 +85,26 @@ _LAW_SIMILARITY = {True: 0.45, False: 0.52}  # by ``is_offline``; below this a c
 _NAMED_LAW = 0.35  # added if the claim uses a word of the law's name, such as "lever"
 _SURE_QUESTION = 0.6
 _SHOWN_LINKS = 8
+_MAX_MENTION_WORDS = 5
+# Universal Dependencies open-class lexical categories (excluding closed-class DET/ADP/AUX/PRON/CCONJ/SCONJ/PART/OTHER)
+_OPEN_CLASS_UPOS = frozenset({"NOUN", "PROPN", "ADJ", "ADV", "VERB", "NUM"})
+_NOMINAL_INNER_UPOS = frozenset({"NOUN", "PROPN", "ADJ", "ADV", "VERB", "NUM", "ADP", "CCONJ"})
+_CONTENT_QUERY_UPOS = frozenset({"NOUN", "PROPN", "ADJ", "VERB"})
+
+
+@lru_cache(maxsize=2)
+def _load_cached_grammar(path_str: str) -> CorticalGrammarModel:
+    return CorticalGrammarModel.load(path_str)
+
+
+def _discover_grammar() -> CorticalGrammarModel | None:
+    cand: Path | None = CorticalGrammarModel.discover_default()
+    if cand is None:
+        return None
+    try:
+        return _load_cached_grammar(str(cand.resolve()))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def extract_equation(text: str) -> tuple[str, str] | None:
@@ -117,6 +143,8 @@ class UnifiedMontyChat:
         solve_fn: Callable[..., dict[str, Any]],
         sleep_fn: Callable[[], dict[str, Any]],
         explore_fn: Callable[..., dict[str, Any]] | None = None,
+        grammar: CorticalGrammarModel | None = None,
+        use_default_grammar: bool = True,
     ) -> None:
         assert brain.bridge is not None
         self.brain = brain
@@ -124,9 +152,113 @@ class UnifiedMontyChat:
         self.solve_fn = solve_fn
         self.sleep_fn = sleep_fn
         self.explore_fn = explore_fn
+        self.grammar: CorticalGrammarModel | None = (
+            grammar if grammar is not None else (_discover_grammar() if use_default_grammar else None)
+        )
+        self._ortho_index: OrthographicSDRIndex | None = None
+        self._ortho_count: int = -1
         self.working_memory = WorkingMemory()
         self.facts_taught_since_sleep: int = 0
         self.reset_conversation()
+
+    def _get_ortho_index(self) -> OrthographicSDRIndex:
+        """Lazily build the 16k-bit sparse char-3gram SDR column over stored concept labels."""
+        cur_count = self.brain.store.count("concepts")
+        if self._ortho_index is None or self._ortho_count != cur_count:
+            self._ortho_index = OrthographicSDRIndex(list(self.brain.store.iter_labels()))
+            self._ortho_count = cur_count
+        return self._ortho_index
+
+    def _strip_possessive(self, word: str) -> str:
+        return word[:-2] if word.endswith("'s") and len(word) > 3 else word
+
+    def _cortical_upos(self, raw_text: str, tokens: list[Token]) -> list[str] | None:
+        """Run Level-1 learned UD UPOS column on original-cased token slices."""
+        if self.grammar is None or not tokens:
+            return None
+        orig_forms = [raw_text[t.start : t.end] for t in tokens]
+        return self.grammar.predict_upos(orig_forms)
+
+    def _cortical_mentions(self, raw_text: str, tokens: list[Token]) -> list[Mention]:
+        """3-Level cortical mention grounding: Level-1 UPOS gate -> exact LTM -> Level-2 char-SDR.
+
+        With ``self.grammar`` loaded, only spans that start/end on learned nominal tokens
+        (``NOUN``/``PROPN``/``ADJ``/``NUM``) or explicit snake_case identifiers query LTM.
+        Function words (``who``/``PRON``, ``Hello``/``OTHER``, ``the``/``DET``, ``in``/``ADP``,
+        ``do``/``AUX``) are never hijacked by homonymous Wikipedia articles.
+        """
+        upos = self._cortical_upos(raw_text, tokens)
+        if upos is None:
+            return self.brain.mentions(tokens)
+
+        found: list[Mention] = []
+        n = len(tokens)
+        i = 0
+        intent_vocab = intent_column().vocabulary
+        has_typed_store = bool(self.brain.store.typed_relations())
+
+        while i < n:
+            matched: Mention | None = None
+            max_j = min(n, i + _MAX_MENTION_WORDS)
+            for j in range(max_j, i, -1):
+                span_toks = tokens[i:j]
+                words = [self._strip_possessive(t.text) for t in span_toks]
+                if not all(w and w[0].isalnum() for w in words):
+                    continue
+                is_ident = len(words) == 1 and "_" in words[0]
+                span_upos = upos[i:j]
+                if not is_ident:
+                    if len(words) == 1:
+                        # Single-word entity must be learned NOUN or PROPN
+                        if span_upos[0] not in {"NOUN", "PROPN"}:
+                            continue
+                    else:
+                        # Multi-word stored concept: edges must be open-class lexical words
+                        # (rejects closed-class function edges like DET/ADP/AUX/PRON/OTHER)
+                        if span_upos[0] not in _OPEN_CLASS_UPOS or span_upos[-1] not in _OPEN_CLASS_UPOS:
+                            continue
+                        if not all(u in _NOMINAL_INNER_UPOS for u in span_upos):
+                            continue
+
+                cid = self.brain.lookup(words)
+                if cid is not None and (
+                    len(words) > 1
+                    or is_ident
+                    or self.brain.is_causal(cid)
+                    or (has_typed_store and bool(self.brain.store.typed_relations_of(cid, direction="out")))
+                ):
+                    matched = Mention(i, j - 1, cid, " ".join(words))
+                    break
+
+            if matched is not None:
+                found.append(matched)
+                i = matched.last + 1
+                continue
+
+            # Level-2 orthographic sparse char-3gram SDR fallback on contiguous PROPN/NOUN spans
+            # that missed exact lookup (e.g. "JK rowlings" -> "j_k_rowling", "Albert Einsteins").
+            if upos[i] in {"PROPN", "NOUN"} and tokens[i].text and tokens[i].text[0].isalnum():
+                end = i + 1
+                while (
+                    end < n
+                    and (end - i) < _MAX_MENTION_WORDS
+                    and upos[end] in {"PROPN", "NOUN"}
+                    and tokens[end].text
+                    and tokens[end].text[0].isalnum()
+                ):
+                    end += 1
+                cand_words = [self._strip_possessive(t.text) for t in tokens[i:end]]
+                # Only fire fuzzy orthographic grounding on proper-noun / multi-word or out-of-intent nominals
+                has_propn = any(u == "PROPN" for u in upos[i:end])
+                if has_propn or (len(cand_words) >= 2 and not all(w[:5] in intent_vocab for w in cand_words)):
+                    phrase = " ".join(cand_words)
+                    ortho_hit = self._get_ortho_index().match(phrase, min_score=0.78, min_margin=0.06)
+                    if ortho_hit is not None:
+                        found.append(Mention(i, end - 1, ortho_hit[0], phrase))
+                        i = end
+                        continue
+            i += 1
+        return found
 
     def reset_conversation(self) -> None:
         self.working_memory.reset()
@@ -220,7 +352,7 @@ class UnifiedMontyChat:
         stats, stm = self.bridge.stats, self.working_memory
         self._embed_mark = (stats.embedded_texts, stats.total_embed_seconds)
         stm.decay()
-        percept = intent_column().read(clean, self.brain.mentions, stm)
+        percept = intent_column().read(clean, lambda toks: self._cortical_mentions(clean, toks), stm)
         if percept.action in ("opposite", "reverse"):
             percept = follow_up(self.brain, percept, stm)
         self._percept = percept
@@ -233,6 +365,13 @@ class UnifiedMontyChat:
         solved = self._solve(clean, *equation, raw_mode) if equation else None
         if solved is not None:
             return solved
+
+        # Check calibrated direct typed synapses (e.g. sweden.capital -> stockholm) before
+        # generic multi-concept graph traversal, except on explicit causal/comparison actions.
+        if percept.action not in ("predict", "verify", "analogy", "compare"):
+            typed_direct = self._try_typed_fact_lookup(clean, percept, raw_mode)
+            if typed_direct is not None:
+                return typed_direct
 
         answer = reason(self.brain, percept, stm)
         if answer is not None:
@@ -392,6 +531,15 @@ class UnifiedMontyChat:
         recalled = next((s.concept for s in slots if s.recalled), None)
         if recalled or percept.action == "clue":
             return recalled
+        if (
+            percept.action == "recall"
+            and percept.topic is not None
+            and percept.topic.concept is not None
+            and not percept.causes
+            and percept.effect is None
+            and percept.confidence >= _SURE_QUESTION
+        ):
+            return percept.topic.concept
         named = self.brain.named_concept(text)
         if named is not None:
             return named
@@ -487,12 +635,7 @@ class UnifiedMontyChat:
         if not store.typed_relations():
             return None
         tokens = tokenize(text)
-        # Strip English possessive suffix ('s) when scanning for concept mentions ("Marie Curie's")
-        clean_tokens = [
-            Token(t.text[:-2], t.start, t.end - 2) if t.text.endswith("'s") and len(t.text) > 3 else t
-            for t in tokens
-        ]
-        mentions = self.brain.mentions(clean_tokens)
+        mentions = self._cortical_mentions(text, tokens)
         candidates: list[str] = []
         for m in mentions:
             if m.concept and m.concept not in candidates:
@@ -505,15 +648,21 @@ class UnifiedMontyChat:
         if not candidates:
             return None
 
-        stop = {
-            "what", "who", "where", "when", "which", "whose", "whom", "how", "why",
-            "is", "was", "were", "are", "be", "been", "the", "a", "an", "of", "in",
-            "on", "at", "to", "for", "from", "by", "with", "about", "did", "does",
-            "do", "has", "have", "had", "can", "could", "tell", "me", "show", "give",
-            "list", "name", "explain", "its", "their", "his", "her", "this", "that",
-            "and", "or",
-        }
-        all_words = [t.text for t in clean_tokens if t.text and t.text[0].isalnum()]
+        # Use Level-1 learned UPOS column to extract content words when available (zero stopword list).
+        upos = self._cortical_upos(text, tokens)
+        if upos is not None:
+            all_words = [
+                self._strip_possessive(t.text)
+                for t, u in zip(tokens, upos)
+                if t.text and t.text[0].isalnum() and u in _CONTENT_QUERY_UPOS
+            ]
+        else:
+            intent_vocab = intent_column().vocabulary
+            all_words = [
+                self._strip_possessive(t.text)
+                for t in tokens
+                if t.text and t.text[0].isalnum() and t.text[:5] not in intent_vocab
+            ]
         rel_meta = {
             info["label"]: info for info in store.typed_relations().values()
         }
@@ -524,12 +673,14 @@ class UnifiedMontyChat:
             if not out_rels:
                 continue
             cid_parts = {p for p in cid.split("_") if p}
-            q_words = [w for w in all_words if w not in stop and w not in cid_parts and len(w) >= 3]
+            q_words = [w for w in all_words if w not in cid_parts and len(w) >= 3]
             if not q_words:
                 continue
             q_stems = {w[:5] for w in q_words}
             for rel_label, _cnt in out_rels:
-                r_parts = [p for p in rel_label.split("_") if len(p) >= 2 and p not in stop]
+                if rel_label.startswith("induced:"):
+                    continue
+                r_parts = [p for p in rel_label.split("_") if len(p) >= 2]
                 r_stems = {p[:5] for p in r_parts}
                 # Also check Wikipedia-learned surface constructions stored natively on this relation!
                 info = rel_meta.get(rel_label) or {}
@@ -541,7 +692,7 @@ class UnifiedMontyChat:
                     w[:5]
                     for phrase in learned_phrases[:12]
                     for w in phrase.lower().split()
-                    if len(w) >= 3 and w not in stop
+                    if len(w) >= 3
                 }
                 label_hits = len(q_stems & r_stems)
                 constr_hits = len(q_stems & c_stems) if not label_hits else 0
@@ -556,15 +707,16 @@ class UnifiedMontyChat:
                     best = (score, cid, rel_label)
 
         # Unsupervised fallback via fitted Word-SDR / embedding similarity if no exact stem overlap
-        if best is None and not self.bridge.config.is_offline or (
-            best is None and self.bridge.config.is_local
-        ):
+        if best is None and (not self.bridge.config.is_offline or self.bridge.config.is_local):
             for cid in candidates[:2]:
-                out_rels = store.typed_relations_of(cid, direction="out")[:14]
+                out_rels = [
+                    (r, cnt) for r, cnt in store.typed_relations_of(cid, direction="out")
+                    if not r.startswith("induced:")
+                ][:14]
                 if not out_rels:
                     continue
                 cid_parts = {p for p in cid.split("_") if p}
-                q_words = [w for w in all_words if w not in stop and w not in cid_parts and len(w) >= 3]
+                q_words = [w for w in all_words if w not in cid_parts and len(w) >= 3]
                 if not q_words:
                     continue
                 rel_labels = [r for r, _ in out_rels]
@@ -573,7 +725,7 @@ class UnifiedMontyChat:
                 sims = vecs[1:] @ qv
                 top_i = int(sims.argmax())
                 top_sim = float(sims[top_i])
-                thresh = 0.38 if self.bridge.config.is_local else 0.68
+                thresh = 0.42 if self.bridge.config.is_local else 0.68
                 if top_sim >= thresh and (best is None or top_sim > best[0]):
                     best = (top_sim, cid, rel_labels[top_i])
 
@@ -612,7 +764,10 @@ class UnifiedMontyChat:
                         "page_id": None,
                     }
                 )
-        return cid, rel_label, targets
+        calibrated = [t for t in targets if not t["low_confidence"]]
+        if not calibrated:
+            return None
+        return cid, rel_label, calibrated
 
     def _try_typed_fact_lookup(
         self, text: str, percept: Percept, raw_mode: bool
@@ -656,19 +811,32 @@ class UnifiedMontyChat:
             stm.last = Percept("recall", topic=Slot(cid, cid))
             facts, family = self._facts(cid), self._family(cid)
             typed_facts = self._typed_facts_of(cid, max_rels=6, max_targets=3)
+            calibrated_facts = [
+                {
+                    "relation": tf["relation"],
+                    "targets": [x for x in tf["targets"] if not x.get("low_confidence")],
+                }
+                for tf in typed_facts
+            ]
+            calibrated_facts = [tf for tf in calibrated_facts if tf["targets"]]
             parts: list[str] = []
-            if typed_facts:
+            if calibrated_facts:
                 typed_str = " · ".join(
                     f"{tf['relation'].replace('_', ' ')}: "
                     + ", ".join(f"{x['concept'].replace('_', ' ')} ({x['confidence']:.2f})" for x in tf["targets"])
-                    for tf in typed_facts[:5]
+                    for tf in calibrated_facts[:5]
                 )
                 parts.append(typed_str)
             # Show explicit definitions/facts ahead of generic unsigned hyperlinks
             for r, t in list(facts.items())[:5]:
-                if typed_facts and r in ("driven by", "drives"):
+                if (calibrated_facts or typed_facts) and r in ("driven by", "drives"):
                     continue
                 parts.append(f"{r}: {t}")
+            if not parts and typed_facts:
+                parts.append(
+                    f"stored in LTM, but only low-confidence co-occurrence links exist "
+                    f"({len(typed_facts)} uncalibrated relation(s) in trace; no calibrated definition or facts yet)"
+                )
             reply = f"[{cid} | {family}] " + (" | ".join(parts) if parts else "(stored in LTM)")
             trace = {"concept_id": cid, "family": family, "facts": facts, "typed_facts": typed_facts}
             return self._answer(text, reply, "ltm_lookup", raw_mode, f"Exact LTM Match ({cid})", trace)

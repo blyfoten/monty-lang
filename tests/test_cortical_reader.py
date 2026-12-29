@@ -12,17 +12,21 @@ from monty_lang.eval.reading_proof import (
     run_reading_comprehension_proof,
     verify_sdr_role_swap,
 )
+from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.cortical_reader import (
     ROLE_ID_AGENT,
     ROLE_ID_PATIENT,
     CorticalGrammarModel,
     CorticalReadingSession,
+    OrthographicSDRIndex,
     encode_phrase_sdr,
     load_conllu,
     split_paragraphs_and_sentences,
     tokenize_sentence,
 )
+from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.pipelines.unified_chat import UnifiedMontyChat
 from monty_lang.web.server import PlaygroundSession, start_playground_server
 
 # Self-contained mini UD CoNLL-U corpus covering active, passive, negation, obliques,
@@ -207,6 +211,13 @@ _MINI_CONLLU = """# sent_id = mini-1
 4	the	the	DET	DT	_	5	det	_	_
 5	man	man	NOUN	NN	_	3	obj	_	_
 6	.	.	PUNCT	.	_	3	punct	_	_
+
+# sent_id = mini-17
+# text = who is JK Rowling
+1	who	who	PRON	WP	_	4	nsubj	_	_
+2	is	be	AUX	VBZ	_	4	cop	_	_
+3	JK	JK	PROPN	NNP	_	4	flat	_	_
+4	Rowling	Rowling	PROPN	NNP	_	0	root	_	_
 """
 
 
@@ -388,3 +399,43 @@ def test_playground_reader_http_endpoints(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         session.close()
+
+
+def test_orthographic_sdr_and_cortical_hierarchy_in_chat(tmp_path: Path) -> None:
+    idx = OrthographicSDRIndex(["j_k_rowling", "albert_einstein", "sweden", "world_health_organization"])
+    hit = idx.match("JK rowlings")
+    assert hit is not None and hit[0] == "j_k_rowling"
+    assert idx.match("Albert Einsteins")[0] == "albert_einstein"  # type: ignore[index]
+    assert idx.match("completely_fake_blorb") is None
+
+    # Verify Level-1 UPOS cortical gating stops "who" from matching acronym "WHO"
+    # and firing false one_shot_teach on "who is JK rowlings" (zero word blocklists!).
+    model, _ = _train_mini_model(tmp_path)
+    bridge = LLMBridge(LLMBridgeConfig(backend="mock"))
+    brain = CorticalBrain(bridge, subspace_dim=64, seed=42)
+    try:
+        brain.store.upsert(
+            "world_health_organization",
+            description="Global public health agency (WHO).",
+            family="org",
+            facts={"define": "Global public health agency (WHO)."},
+        )
+        brain.store.add_alias("who", "world_health_organization")
+        brain.store.upsert(
+            "j_k_rowling",
+            description="British author of Harry Potter.",
+            family="person",
+            facts={"define": "British author of Harry Potter."},
+        )
+        # Give WHO a causal edge so raw brain.mentions() WOULD falsely hijack "who"
+        from monty_lang.storage import EdgeRecord
+
+        brain.store.put_edge(EdgeRecord("world_health_organization", "j_k_rowling", relation="monitors", polarity=1))
+
+        chat = UnifiedMontyChat(brain, solve_fn=lambda **_: {}, sleep_fn=dict, grammar=model)
+        turn = chat.handle_message("who is JK rowlings", raw_mode=True)
+        assert turn.organ == "ltm_lookup"
+        assert turn.active_concept == "j_k_rowling"
+        assert "Harry Potter" in turn.reply
+    finally:
+        brain.close()
