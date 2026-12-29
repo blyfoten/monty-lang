@@ -297,3 +297,49 @@ def test_wikilinks_never_hijack_factual_queries_and_typo_rescues_honestly(tmp_pa
         assert r4.brain_trace["agency"]["action"] == "ABSTAIN"
     finally:
         brain.close()
+
+
+def test_reading_tutor_alignment_and_col5_lemmatizer(tmp_path: Path) -> None:
+    """Span alignment, Column 5 UD-learned lemmatizer, and save/load parity work 0-LLM."""
+    from monty_lang.learning.reading_tutor import (
+        TutorFact,
+        TutorParagraphExample,
+        align_tutor_examples_to_supervision,
+    )
+
+    conllu = tmp_path / "mini.conllu"
+    conllu.write_text(_MINI_CONLLU, encoding="utf-8")
+    sents = load_conllu(conllu)
+
+    tutor_ex = TutorParagraphExample(
+        title="Eiffel Tower",
+        split="train",
+        difficulty_score=4.2,
+        sentences=["The Eiffel Tower, built in 1889, is 330 metres tall."],
+        facts=[
+            TutorFact(
+                sent_idx=0,
+                frame_type="ATTRIBUTE",
+                subject="Eiffel Tower",
+                action_lemma="tall",
+                object="330 metres",
+                subject_span="Eiffel Tower",
+                predicate_span="tall",
+                object_span="330 metres",
+            )
+        ],
+    )
+    aligned = align_tutor_examples_to_supervision([tutor_ex])
+    assert len(aligned) == 1
+    assert aligned[0]["predicates"][0]["action_lemma"] == "tall"
+
+    model = CorticalGrammarModel(sdr_bits=4096, bits_per_feat=2)
+    stats = model.train_from_conllu(sents * 6, tutor_aligned=aligned, epochs=6, batch_size=64)
+    assert stats["tutor_sentences"] == 1
+    assert model.lemmatize("discovered", "VERB") == "discover"
+    assert model.lemmatize("invented", "VERB") == "invent"
+
+    saved = model.save(tmp_path / "upgraded_reader.npz")
+    reloaded = CorticalGrammarModel.load(saved)
+    assert reloaded.lemmatize("discovered", "VERB") == "discover"
+    assert reloaded.lemma_column is not None

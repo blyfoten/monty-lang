@@ -1812,9 +1812,18 @@ def train_reader(
     ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
     epochs: Annotated[int, typer.Option(min=1, max=30, help="Training epochs per cortical SDR column.")] = 8,
     max_train: Annotated[int | None, typer.Option(help="Optional cap on training sentences (for quick tests).")] = None,
+    tutor_dataset: Annotated[
+        Path | None,
+        typer.Option(help="Optional offline Gemini tutor JSONL (only split=='train' is used; test split is held out)."),
+    ] = None,
+    tutor_weight: Annotated[float, typer.Option(help="Sample weight for tutor-aligned Wikipedia clauses.")] = 2.4,
 ) -> None:
-    """Train Monty's 4-column Sparse-SDR Cortical Grammar Reader on UD_English-EWT (0 LLM)."""
+    """Train Monty's Sparse-SDR Cortical Grammar Reader on UD_English-EWT (+ optional offline tutor)."""
     from monty_lang.learning.cortical_reader import CorticalGrammarModel, load_conllu
+    from monty_lang.learning.reading_tutor import (
+        align_tutor_examples_to_supervision,
+        load_tutor_dataset,
+    )
 
     train_path = ud_dir / "en_ewt-ud-train.conllu"
     dev_path = ud_dir / "en_ewt-ud-dev.conllu"
@@ -1824,11 +1833,29 @@ def train_reader(
 
     console.rule("[bold cyan]Training Monty Learned Cortical Grammar Reader (0 LLM, 65,536-bit SDR Columns)")
     train_sents = load_conllu(train_path, max_sentences=max_train)
-    console.print(f"Loaded [bold]{len(train_sents)}[/bold] training sentences from {train_path}")
+    console.print(f"Loaded [bold]{len(train_sents)}[/bold] UD training sentences from {train_path}")
+
+    tutor_aligned = None
+    if tutor_dataset is not None and tutor_dataset.exists():
+        t_all = load_tutor_dataset(tutor_dataset)
+        t_train = [ex for ex in t_all if ex.split == "train"]
+        tutor_aligned = align_tutor_examples_to_supervision(t_train)
+        console.print(
+            f"Loaded [bold]{len(t_train)}[/bold] tutor train paragraphs → "
+            f"[bold]{len(tutor_aligned)}[/bold] span-aligned Wikipedia sentences (test split strictly excluded)"
+        )
 
     model = CorticalGrammarModel()
-    train_stats = model.train_from_conllu(train_sents, epochs=epochs)
-    console.print(f"Trained 4 SDR columns in [bold green]{train_stats['elapsed_seconds']:.2f}s[/bold green]")
+    train_stats = model.train_from_conllu(
+        train_sents,
+        tutor_aligned=tutor_aligned,
+        tutor_weight=tutor_weight,
+        epochs=epochs,
+    )
+    console.print(
+        f"Trained 5 SDR columns in [bold green]{train_stats['elapsed_seconds']:.2f}s[/bold green] "
+        f"({train_stats.get('num_lemma_entries', 0)} observed lemmas, {train_stats.get('tutor_sentences', 0)} tutor sentences)"
+    )
 
     if dev_path.exists():
         dev_sents = load_conllu(dev_path)
@@ -2156,6 +2183,133 @@ def broca_proof(
         f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
     )
 
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+@app.command("collect-tutor")
+def collect_tutor(
+    wikipedia: Annotated[
+        Path,
+        typer.Option(help="Path to Simple Wikipedia XML dump (.xml.bz2)."),
+    ] = Path("runs/corpora/simplewiki-latest-pages-articles.xml.bz2"),
+    output: Annotated[
+        Path,
+        typer.Option(help="Resumable JSONL output path for tutor annotations."),
+    ] = Path("runs/corpora/tutor_dataset_31fl.jsonl"),
+    wernicke_model: Annotated[
+        Path,
+        typer.Option(help="Current 0-LLM Wernicke model used for active-uncertainty sampling."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    tutor_model: Annotated[
+        str,
+        typer.Option(help="Cheapest Gemini tutor model (default: gemini-3.1-flash-lite)."),
+    ] = "gemini-3.1-flash-lite",
+    max_paragraphs: Annotated[int, typer.Option(min=10, help="Budget cap on total annotated paragraphs.")] = 400,
+    batch_size: Annotated[int, typer.Option(min=1, max=10, help="Paragraphs per batched API call.")] = 5,
+    workers: Annotated[int, typer.Option(min=1, max=8, help="Concurrent API workers.")] = 4,
+) -> None:
+    """Collect a resumable active-learning Wikipedia tutor dataset via Gemini 3.1 Flash-Lite."""
+    from monty_lang.learning.reading_tutor import collect_tutor_dataset
+
+    console.rule(f"[bold cyan]Active-Learning Reading Tutor Collection ({tutor_model})")
+    res = collect_tutor_dataset(
+        wikipedia,
+        output,
+        wernicke_model_path=wernicke_model if wernicke_model.exists() else None,
+        tutor_model=tutor_model,
+        max_paragraphs=max_paragraphs,
+        batch_size=batch_size,
+        workers=workers,
+        log=lambda m: console.print(m),
+    )
+    console.print_json(json.dumps(res))
+
+
+@app.command("tutor-proof")
+def tutor_proof(
+    baseline_model: Annotated[
+        Path,
+        typer.Option(help="Path to baseline (pre-tutor UD-only) CorticalGrammarModel .npz."),
+    ] = Path("runs/encoders/cortical_reader_ud_baseline.npz"),
+    upgraded_model: Annotated[
+        Path,
+        typer.Option(help="Path to upgraded (tutor-distilled Level-2) CorticalGrammarModel .npz."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    tutor_dataset: Annotated[
+        Path,
+        typer.Option(help="Tutor JSONL dataset (only split=='test' is evaluated)."),
+    ] = Path("runs/corpora/tutor_dataset_31fl.jsonl"),
+    ud_test: Annotated[
+        Path | None,
+        typer.Option(help="Optional held-out UD_English-EWT test split."),
+    ] = Path("runs/corpora/ud_en_ewt/en_ewt-ud-test.conllu"),
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the Before vs. After 0-LLM tutor proof."),
+    ] = Path("runs/tutor_proof_report.json"),
+) -> None:
+    """Run the falsifiable Before vs. After 0-LLM Reading-Tutor Distillation Proof."""
+    from monty_lang.eval.tutor_proof import run_tutor_proof
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel
+    from monty_lang.learning.reading_tutor import load_tutor_dataset
+
+    if not baseline_model.exists() or not upgraded_model.exists() or not tutor_dataset.exists():
+        console.print("[red]Missing baseline model, upgraded model, or tutor dataset JSONL.[/red]")
+        raise typer.Exit(1)
+
+    base = CorticalGrammarModel.load(baseline_model)
+    up = CorticalGrammarModel.load(upgraded_model)
+    test_exs = [ex for ex in load_tutor_dataset(tutor_dataset) if ex.split == "test"]
+    rep = run_tutor_proof(
+        base,
+        up,
+        test_exs,
+        baseline_model_path=str(baseline_model),
+        upgraded_model_path=str(upgraded_model),
+        tutor_dataset_path=str(tutor_dataset),
+        ud_test_path=ud_test if (ud_test and ud_test.exists()) else None,
+    )
+
+    console.rule("[bold cyan]Falsifiable Proof: 0-LLM Reading Improvement After Gemini 3.1 Flash-Lite Tutoring")
+    hb, hu, wg = rep.heldout_wiki_baseline, rep.heldout_wiki_upgraded, rep.wiki_gains
+    t = Table(title=f"Part A: Strictly Held-Out Complex Wikipedia ({hu['articles']} unseen articles, {hu['gold_facts']} facts, 0 LLM)")
+    t.add_column("Metric")
+    t.add_column("Baseline (UD Only)", justify="right")
+    t.add_column("After Tutor + L2 + Col5", justify="right")
+    t.add_column("Delta", justify="right")
+    for k, label in (
+        ("predicate_recall", "Predicate / Attribute Recall"),
+        ("lemma_exact_rate", "Exact Action Lemmatization"),
+        ("subject_recall", "Subject Role Recall"),
+        ("object_recall", "Object / Value Recall"),
+        ("full_frame_recall", "Full Frame (P + S + O) Recall"),
+    ):
+        d = wg[k] * 100
+        style = "bold green" if d > 0 else "yellow"
+        t.add_row(label, f"{hb[k]*100:.1f}%", f"[{style}]{hu[k]*100:.1f}%[/{style}]", f"[{style}]{d:+.1f} pts[/{style}]")
+    console.print(t)
+
+    if rep.ud_test_metrics:
+        um = rep.ud_test_metrics
+        lm = um.get("lemmatizer", {})
+        console.print(
+            f"[bold]Part B — Held-Out UD Test ({um['sentences']} sents):[/bold] "
+            f"UPOS={um['upos_accuracy']*100:.2f}%, Pred F1={um['predicate_micro']['f1']*100:.1f}%, "
+            f"Role F1={um['role_micro']['f1']*100:.1f}%, "
+            f"[bold green]Col-5 Verb Lemma Acc={lm.get('verb_lemma_accuracy', 0)*100:.2f}%[/bold green] "
+            f"(All={lm.get('all_lemma_accuracy', 0)*100:.2f}%)"
+        )
+
+    console.print("\n[bold]Part C — Targeted Real-World Hard-Prose Probes (0 LLM):[/bold]")
+    for p in rep.real_world_probes:
+        badge = "[green]PASS[/green]" if p["passed"] else "[red]FAIL[/red]"
+        console.print(f"  {badge} {p['name']}: {p['extracted']}")
+
+    console.print(
+        f"\n[bold]OVERALL TUTOR DISTILLATION PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
 

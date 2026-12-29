@@ -40,7 +40,7 @@ import json
 import math
 import time
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -767,6 +767,54 @@ def extract_role_features(
     right_is_nom = int(up1 in {"NOUN", "PROPN"})
     left_is_nom = int(um1 in {"NOUN", "PROPN"})
 
+    # Level-2 Clause-Chunk Compression: collapse parenthetical/appositive comma or paren spans
+    # and contiguous nominal/prep chunks between i and p_idx so long-range Wikipedia clauses
+    # (e.g. "The Eiffel Tower, built by Gustave Eiffel in 1889, is 330 metres tall.") become local!
+    comma_between = sum(1 for k in range(lo, hi) if forms[k] == ",")
+    paren_depth = 0
+    in_appositive = 0
+    l2_chunks = 0
+    prev_chunk_kind = ""
+    closed_appositive = int(comma_between >= 2 and comma_between % 2 == 0)
+    k = lo
+    while k < hi:
+        fk = forms[k]
+        uk = upos[k]
+        if fk in {"(", "["}:
+            paren_depth += 1
+            k += 1
+            continue
+        if fk in {")", "]"}:
+            paren_depth = max(0, paren_depth - 1)
+            k += 1
+            continue
+        if paren_depth > 0:
+            k += 1
+            continue
+        if closed_appositive and fk == ",":
+            in_appositive = 1 - in_appositive
+            if in_appositive == 0:
+                l2_chunks += 1
+                prev_chunk_kind = "APPOS"
+            k += 1
+            continue
+        if in_appositive:
+            k += 1
+            continue
+        if uk in {"DET", "ADJ", "NOUN", "PROPN", "NUM"}:
+            ck = "NP"
+        elif uk in {"ADP"}:
+            ck = "PP"
+        elif uk in {"VERB", "AUX", "ADV", "PART"}:
+            ck = "VP"
+        else:
+            ck = uk
+        if ck != prev_chunk_kind:
+            l2_chunks += 1
+            prev_chunk_kind = ck
+        k += 1
+    l2_cd = min(l2_chunks, 4)
+
     pb = min(punct_between, 2)
     vb = min(verb_between, 2)
     prb = min(pred_between, 2)
@@ -803,6 +851,9 @@ def extract_role_features(
         f"npb={npb}|{side}|{voice}",
         f"v_side_clean={voice}|{side}|{u0}|pb{pb}|prb{prb}|hp{has_prep}",
         f"v_side_np={voice}|{side}|{u0}|np{npb}|rn{right_is_nom}|hp{has_prep}",
+        f"l2_cd={l2_cd}|{side}|{u0}",
+        f"l2_app={closed_appositive}|{side}|{u0}|l2={l2_cd}",
+        f"v_side_u0_l2={voice}|{side}|{u0}|l2={l2_cd}|app={closed_appositive}|hp={has_prep}",
         f"sconj_b={int(sconj_between > 0)}|{side}",
         f"cconj_b={int(cconj_between > 0)}|{side}",
         f"adp_b={int(adp_between > 0)}|{side}|{u0}",
@@ -953,8 +1004,52 @@ class ClauseAnalysis:
     copular_aux: str = ""
 
 
+def _compute_lemma_script(form: str, lemma: str) -> str:
+    """Compact suffix edit-script ``DROP<k>+<add>`` mapping surface ``form`` -> ``lemma``."""
+    f = form.lower()
+    lem = lemma.lower()
+    if f == lem:
+        return "DROP0+"
+    lcp = 0
+    lim = min(len(f), len(lem))
+    while lcp < lim and f[lcp] == lem[lcp]:
+        lcp += 1
+    drop = len(f) - lcp
+    add = lem[lcp:]
+    if drop <= 4 and len(add) <= 3:
+        return f"DROP{drop}+{add}"
+    return "IRREG"
+
+
+def _apply_lemma_script(form: str, script: str) -> str:
+    f = form.lower()
+    if not script.startswith("DROP") or "+" not in script:
+        return f
+    head, add = script.split("+", 1)
+    try:
+        drop = int(head[4:])
+    except ValueError:
+        return f
+    base = f[:-drop] if 0 < drop < len(f) else f
+    return base + add
+
+
+def _lemma_features(form: str, upos: str) -> list[str]:
+    w = form.lower()
+    return [
+        f"u={upos}",
+        f"w={w}",
+        f"s1={w[-1:]}|{upos}",
+        f"s2={w[-2:]}|{upos}",
+        f"s3={w[-3:]}|{upos}",
+        f"s4={w[-4:]}|{upos}",
+        f"p2={w[:2]}|{upos}",
+        f"len={min(len(w), 12)}|{upos}",
+    ]
+
+
 class CorticalGrammarModel:
-    """Four-column sparse-SDR cortical grammar reader trained on UD CoNLL-U."""
+    """Multi-column sparse-SDR cortical grammar reader trained on UD CoNLL-U + offline tutor."""
 
     def __init__(
         self,
@@ -965,6 +1060,8 @@ class CorticalGrammarModel:
         pred_column: CorticalSDRColumn | None = None,
         role_column: CorticalSDRColumn | None = None,
         span_column: CorticalSDRColumn | None = None,
+        lemma_column: CorticalSDRColumn | None = None,
+        lemma_map: dict[str, str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.sdr_bits = int(sdr_bits)
@@ -973,18 +1070,40 @@ class CorticalGrammarModel:
         self.pred_column = pred_column or CorticalSDRColumn(PRED_LABELS, sdr_bits=sdr_bits, bits_per_feat=bits_per_feat)
         self.role_column = role_column or CorticalSDRColumn(ROLE_LABELS, sdr_bits=sdr_bits, bits_per_feat=bits_per_feat)
         self.span_column = span_column or CorticalSDRColumn(SPAN_LABELS, sdr_bits=sdr_bits, bits_per_feat=bits_per_feat)
+        self.lemma_column = lemma_column
+        # Maps "form_lower|UPOS" -> base lemma learned directly from UD train & tutor examples
+        self.lemma_map: dict[str, str] = dict(lemma_map or {})
         self.metadata: dict[str, Any] = dict(metadata or {})
+
+    def lemmatize(self, form: str, upos: str = "VERB") -> str:
+        """Return base English lemma via Column 5 (UD-learned sparse SDR + observed irregulars)."""
+        w = form.lower().strip(".,;:!?\"'()[]{}")
+        if not w:
+            return w
+        key = f"{w}|{upos}"
+        if key in self.lemma_map:
+            return self.lemma_map[key]
+        if f"{w}|ANY" in self.lemma_map:
+            return self.lemma_map[f"{w}|ANY"]
+        if self.lemma_column is not None:
+            script, _ = self.lemma_column.predict(_lemma_features(w, upos))
+            out = _apply_lemma_script(w, script)
+            if out:
+                return out
+        return _simple_stem(w)
 
     def train_from_conllu(
         self,
         sentences: Sequence[UDSentence],
         *,
+        tutor_aligned: Sequence[dict[str, Any]] | None = None,
+        tutor_weight: float = 2.4,
         epochs: int = 8,
         batch_size: int = 1024,
-        role_window: int = 14,
+        role_window: int = 20,
         seed: int = 42,
     ) -> dict[str, Any]:
-        """Train all four cortical SDR columns from gold UD CoNLL-U sentences."""
+        """Train cortical SDR columns from gold UD CoNLL-U sentences + optional offline tutor examples."""
         t0 = time.perf_counter()
 
         # 1. Column 1: UPOS
@@ -1006,7 +1125,7 @@ class CorticalGrammarModel:
             seed=seed,
         )
 
-        # 2. Column 2: Predicate & Voice
+        # 2. Column 2: Predicate & Voice (UD + Tutor-annotated Wikipedia clauses & copular attributes)
         pred_feats: list[list[str]] = []
         pred_gold: list[str] = []
         pred_weights: list[float] = []
@@ -1018,6 +1137,25 @@ class CorticalGrammarModel:
                 pred_feats.append(extract_pred_features(forms, upos, i))
                 pred_gold.append(lbl)
                 pred_weights.append(1.6 if lbl == "PRED_PASSIVE" else 1.0)
+
+        # Precompute predicted UPOS once for aligned tutor Wikipedia sentences
+        tutor_parsed: list[tuple[list[str], list[str], list[str], list[dict[str, Any]]]] = []
+        if tutor_aligned:
+            for rec in tutor_aligned:
+                t_forms = list(rec["forms"])
+                t_upos = self.predict_upos(t_forms)
+                t_preds = ["NONE"] * len(t_forms)
+                for pr in rec["predicates"]:
+                    pi = int(pr["pred_idx"])
+                    if 0 <= pi < len(t_forms):
+                        t_preds[pi] = str(pr.get("voice", "PRED_ACTIVE"))
+                tutor_parsed.append((t_forms, t_upos, t_preds, list(rec["predicates"])))
+                for i, lbl in enumerate(t_preds):
+                    if lbl != "NONE" or t_upos[i] in {"VERB", "ADJ", "NOUN"}:
+                        pred_feats.append(extract_pred_features(t_forms, t_upos, i))
+                        pred_gold.append(lbl)
+                        pred_weights.append(tutor_weight if lbl != "NONE" else 0.7)
+
         pred_stats = self.pred_column.fit(
             pred_feats,
             pred_gold,
@@ -1030,7 +1168,7 @@ class CorticalGrammarModel:
             seed=seed + 1,
         )
 
-        # 3. Column 3: Predicate-Relative Semantic Roles
+        # 3. Column 3: Predicate-Relative Semantic Roles (with Level-2 chunk compression + tutor examples)
         role_feats: list[list[str]] = []
         role_gold: list[str] = []
         role_weights: list[float] = []
@@ -1050,7 +1188,6 @@ class CorticalGrammarModel:
                     if i == p_idx:
                         continue
                     r_lbl = g_roles.get(i, "NONE")
-                    # Skip punctuation tokens unless they somehow carry a role
                     if upos[i] == "PUNCT" and r_lbl == "NONE":
                         continue
                     role_feats.append(extract_role_features(forms, upos, g_preds, p_idx, i))
@@ -1061,6 +1198,37 @@ class CorticalGrammarModel:
                     elif r_lbl == "NEGATION":
                         w = 2.0
                     role_weights.append(w)
+
+        for t_forms, t_upos, t_preds, prec_list in tutor_parsed:
+            n_tok = len(t_forms)
+            for pr in prec_list:
+                p_idx = int(pr["pred_idx"])
+                if not (0 <= p_idx < n_tok):
+                    continue
+                g_roles_t: dict[int, str] = {}
+                s_rng = pr.get("subject_range")
+                o_rng = pr.get("object_range")
+                ob_rng = pr.get("oblique_range")
+                if s_rng is not None:
+                    g_roles_t[int(s_rng[1])] = "AGENT"
+                if o_rng is not None:
+                    o_head = int(o_rng[1])
+                    if o_head != p_idx and o_head not in g_roles_t:
+                        g_roles_t[o_head] = "PATIENT"
+                if ob_rng is not None:
+                    ob_head = int(ob_rng[1])
+                    if ob_head != p_idx and ob_head not in g_roles_t:
+                        g_roles_t[ob_head] = "OBLIQUE"
+                lo = max(0, p_idx - role_window)
+                hi = min(n_tok, p_idx + role_window + 1)
+                for i in range(lo, hi):
+                    if i == p_idx or t_upos[i] == "PUNCT":
+                        continue
+                    r_lbl = g_roles_t.get(i, "NONE")
+                    role_feats.append(extract_role_features(t_forms, t_upos, t_preds, p_idx, i))
+                    role_gold.append(r_lbl)
+                    role_weights.append(tutor_weight if r_lbl != "NONE" else 0.75)
+
         role_stats = self.role_column.fit(
             role_feats,
             role_gold,
@@ -1073,7 +1241,7 @@ class CorticalGrammarModel:
             seed=seed + 2,
         )
 
-        # 4. Column 4: Learned Nominal-Phrase Span Attachment
+        # 4. Column 4: Learned Nominal-Phrase Span Attachment (UD + Tutor multi-word Wikipedia spans)
         span_feats: list[list[str]] = []
         span_gold: list[str] = []
         for sent in sentences:
@@ -1092,6 +1260,23 @@ class CorticalGrammarModel:
                     attached = _is_local_np_descendant(by_id, sent.tokens[j], h_tok.id)
                     span_feats.append(extract_span_features(forms, upos, h, j))
                     span_gold.append("ATTACH_HEAD" if attached else "NO_ATTACH")
+
+        for t_forms, t_upos, _, prec_list in tutor_parsed:
+            n_tok = len(t_forms)
+            for pr in prec_list:
+                for rng in (pr.get("subject_range"), pr.get("object_range"), pr.get("oblique_range")):
+                    if rng is None:
+                        continue
+                    lo_r, hi_r = int(rng[0]), int(rng[1])
+                    if not (0 <= lo_r <= hi_r < n_tok):
+                        continue
+                    h = hi_r
+                    for j in range(max(0, h - 3), min(n_tok, h + 3)):
+                        if j == h or t_upos[j] in {"PUNCT", "VERB", "AUX", "SCONJ", "CCONJ"}:
+                            continue
+                        span_feats.append(extract_span_features(t_forms, t_upos, h, j))
+                        span_gold.append("ATTACH_HEAD" if lo_r <= j <= hi_r else "NO_ATTACH")
+
         span_stats = self.span_column.fit(
             span_feats,
             span_gold,
@@ -1103,17 +1288,66 @@ class CorticalGrammarModel:
             seed=seed + 3,
         )
 
+        # 5. Column 5: UD-Learned Sparse-SDR Lemmatizer (zero hand-written irregular lists!)
+        raw_lemma: list[tuple[list[str], str]] = []
+        lemma_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for sent in sentences:
+            for t in sent.tokens:
+                if t.upos not in {"VERB", "AUX", "NOUN", "ADJ"}:
+                    continue
+                if not (t.form.isalpha() and t.lemma.isalpha()):
+                    continue
+                fl, ll = t.form.lower(), t.lemma.lower()
+                lemma_counts[f"{fl}|{t.upos}"][ll] += 1
+                lemma_counts[f"{fl}|ANY"][ll] += 1
+                sc = _compute_lemma_script(fl, ll)
+                if sc != "IRREG":
+                    raw_lemma.append((_lemma_features(fl, t.upos), sc))
+
+        for t_forms, t_upos, _, prec_list in tutor_parsed:
+            for pr in prec_list:
+                pi = int(pr["pred_idx"])
+                al = str(pr.get("action_lemma", "")).strip().lower()
+                if 0 <= pi < len(t_forms) and al.isalpha() and t_forms[pi].isalpha():
+                    fl = t_forms[pi].lower()
+                    lemma_counts[f"{fl}|{t_upos[pi]}"][al] += 2
+                    lemma_counts[f"{fl}|ANY"][al] += 2
+
+        top_lscripts = {s for s, _ in Counter(lbl for _, lbl in raw_lemma).most_common(40)} or {"DROP0+"}
+        self.lemma_column = CorticalSDRColumn(
+            sorted(top_lscripts), sdr_bits=min(self.sdr_bits, 16_384), bits_per_feat=2
+        )
+        lemma_stats = self.lemma_column.fit(
+            [f for f, s in raw_lemma if s in top_lscripts],
+            [s for _, s in raw_lemma if s in top_lscripts],
+            epochs=max(5, epochs - 2),
+            batch_size=batch_size,
+            lr=0.06,
+            l2=2.0e-4,
+            balance_power=0.30,
+            seed=seed + 4,
+        )
+        # Keep observed (form, upos) -> lemma pairs seen >= 2 times (handles irregulars like wrote->write!)
+        self.lemma_map = {
+            k: cnt.most_common(1)[0][0]
+            for k, cnt in lemma_counts.items()
+            if sum(cnt.values()) >= 2
+        }
+
         elapsed = time.perf_counter() - t0
         self.metadata = {
             "train_sentences": len(sentences),
+            "tutor_sentences": len(tutor_parsed),
             "sdr_bits": self.sdr_bits,
             "bits_per_feat": self.bits_per_feat,
             "epochs": epochs,
             "elapsed_seconds": round(elapsed, 2),
+            "num_lemma_entries": len(self.lemma_map),
             "pos_stats": pos_stats,
             "pred_stats": pred_stats,
             "role_stats": role_stats,
             "span_stats": span_stats,
+            "lemma_stats": lemma_stats,
         }
         return self.metadata
 
@@ -1154,8 +1388,8 @@ class CorticalGrammarModel:
             span_toks = span_toks[1:]
         return _detokenize(span_toks)
 
-    def parse_sentence(self, text: str, *, role_window: int = 14) -> tuple[list[str], list[str], list[ClauseAnalysis]]:
-        """Run all 4 learned cortical columns on a sentence and return extracted clauses."""
+    def parse_sentence(self, text: str, *, role_window: int = 20) -> tuple[list[str], list[str], list[ClauseAnalysis]]:
+        """Run all learned cortical columns on a sentence and return extracted clauses."""
         forms = tokenize_sentence(text)
         if not forms:
             return [], [], []
@@ -1165,7 +1399,7 @@ class CorticalGrammarModel:
         self,
         forms: Sequence[str],
         *,
-        role_window: int = 14,
+        role_window: int = 20,
     ) -> tuple[list[str], list[str], list[ClauseAnalysis]]:
         """Run all 4 learned cortical columns on pre-tokenized words."""
         forms_list = list(forms)
@@ -1285,7 +1519,13 @@ class CorticalGrammarModel:
             agent_span = self.expand_span(forms_list, upos, best_agent[0]) if best_agent is not None else ""
             patient_span = self.expand_span(forms_list, upos, best_patient[0]) if best_patient is not None else ""
             if is_copular and not patient_span:
-                patient_span = self.expand_span(forms_list, upos, p_idx)
+                # For quantitative copular ADJ predicates ("is 330 metres tall"), grab left measure phrase
+                if upos[p_idx] == "ADJ" and p_idx >= 2 and upos[p_idx - 1] in {"NOUN", "NUM"}:
+                    m_span = self.expand_span(forms_list, upos, p_idx - 1)
+                    if m_span and any(ch.isdigit() for ch in m_span):
+                        patient_span = m_span
+                if not patient_span:
+                    patient_span = self.expand_span(forms_list, upos, p_idx)
 
             # Deduplicate obliques (skip any token already inside agent/patient span)
             used_heads = {
@@ -1303,11 +1543,12 @@ class CorticalGrammarModel:
                     obliques.append((prep, ospan))
 
             pred_form = forms_list[p_idx]
+            pred_lemma = self.lemmatize(pred_form, upos[p_idx])
             clauses.append(
                 ClauseAnalysis(
                     predicate_idx=p_idx,
                     predicate=pred_form,
-                    predicate_stem=_simple_stem(pred_form),
+                    predicate_stem=pred_lemma,
                     voice=voice,
                     voice_confidence=round(v_conf, 4),
                     agent_idx=best_agent[0] if best_agent is not None else None,
@@ -1449,22 +1690,28 @@ class CorticalGrammarModel:
     def save(self, path: str | Path) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            p,
-            pos_w=self.pos_column.permanences,
-            pos_b=self.pos_column.bias,
-            pred_w=self.pred_column.permanences,
-            pred_b=self.pred_column.bias,
-            role_w=self.role_column.permanences,
-            role_b=self.role_column.bias,
-            span_w=self.span_column.permanences,
-            span_b=self.span_column.bias,
-            meta=np.array([json.dumps({
-                "sdr_bits": self.sdr_bits,
-                "bits_per_feat": self.bits_per_feat,
-                "metadata": self.metadata,
-            })]),
-        )
+        arrays: dict[str, Any] = {
+            "pos_w": self.pos_column.permanences,
+            "pos_b": self.pos_column.bias,
+            "pred_w": self.pred_column.permanences,
+            "pred_b": self.pred_column.bias,
+            "role_w": self.role_column.permanences,
+            "role_b": self.role_column.bias,
+            "span_w": self.span_column.permanences,
+            "span_b": self.span_column.bias,
+        }
+        meta_obj: dict[str, Any] = {
+            "sdr_bits": self.sdr_bits,
+            "bits_per_feat": self.bits_per_feat,
+            "lemma_map": self.lemma_map,
+            "metadata": self.metadata,
+        }
+        if self.lemma_column is not None:
+            arrays["lemma_w"] = self.lemma_column.permanences
+            arrays["lemma_b"] = self.lemma_column.bias
+            meta_obj["lemma_labels"] = list(self.lemma_column.labels)
+        arrays["meta"] = np.array([json.dumps(meta_obj)])
+        np.savez_compressed(p, **arrays)
         return p
 
     @classmethod
@@ -1474,6 +1721,17 @@ class CorticalGrammarModel:
             cfg = json.loads(str(data["meta"][0]))
             sdr_bits = int(cfg["sdr_bits"])
             bits_per_feat = int(cfg["bits_per_feat"])
+            lemma_col = (
+                CorticalSDRColumn(
+                    cfg["lemma_labels"],
+                    sdr_bits=int(data["lemma_w"].shape[0]),
+                    bits_per_feat=bits_per_feat,
+                    permanences=data["lemma_w"],
+                    bias=data["lemma_b"],
+                )
+                if "lemma_w" in data and "lemma_labels" in cfg
+                else None
+            )
             return cls(
                 sdr_bits=sdr_bits,
                 bits_per_feat=bits_per_feat,
@@ -1505,6 +1763,8 @@ class CorticalGrammarModel:
                     permanences=data["span_w"],
                     bias=data["span_b"],
                 ),
+                lemma_column=lemma_col,
+                lemma_map=cfg.get("lemma_map", {}),
                 metadata=cfg.get("metadata", {}),
             )
 
@@ -1706,11 +1966,21 @@ class ReadingSTM:
                 score *= 1.05
 
             if want_neut:
-                # Neuter "it" strongly prefers non-PROPN NOUN entities (objects/devices/substances)
+                # Possessive-prefixed attributes ("its atomic number", "his father") are sub-attributes,
+                # never preferred over the discourse topic entity ("Radium") as the antecedent of "it".
+                first_w = ent.canonical.split()[0].lower() if ent.canonical.split() else ""
+                if first_w in {"its", "his", "her", "their", "my", "our"}:
+                    score *= 0.30
+                # Neuter "it" prefers singular nouns & neuter discourse topics (e.g. capitalized "Radium", "Paris")
                 if ent.upos == "NOUN" and not ent.is_plural:
-                    score *= 1.85
+                    score *= 1.60
                 elif ent.upos == "PROPN":
-                    score *= 0.45
+                    # Only penalize PROPN when it looks like a multi-word person/animate name
+                    n_cap = sum(1 for w in ent.canonical.split() if w and w[0].isupper())
+                    if ent.gender_hint in {"fem", "masc"} or (n_cap >= 2 and ent.salience < 1.3):
+                        score *= 0.45
+                    else:
+                        score *= 1.15
                 if ent.gender_hint in {"fem", "masc"}:
                     score *= 0.15
                 elif ent.gender_hint == "neut":
