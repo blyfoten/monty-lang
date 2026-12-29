@@ -1616,20 +1616,21 @@ class UnifiedMontyChat:
         brain, stm = self.brain, self.working_memory
 
         # 1. Qualified reverse graph sets, relation-targeted typed synapses, and Stage 3 EventFrames (0 LLM!)
-        for factual_res in (
-            self._try_graph_set_lookup(text, percept, raw_mode),
-            self._try_typed_fact_lookup(text, percept, raw_mode),
-            self._try_event_frame_lookup(text, percept, raw_mode),
-        ):
-            if factual_res is not None:
-                dec = self.agency.select_action(
-                    TurnEvidenceSignals(clear_memory_score=0.96, can_sleep=False),
-                    allowed_actions=("ANSWER", "ABSTAIN"),
-                )
-                self._last_decision = dec
-                self.agency.persist_to_cortical_store(self.brain.store)
-                factual_res.brain_trace["agency"] = dec.to_dict()
-                return factual_res
+        # Short-circuit lazily with `or` so only the winning organ appends to chat history.
+        factual_res = (
+            self._try_graph_set_lookup(text, percept, raw_mode)
+            or self._try_typed_fact_lookup(text, percept, raw_mode)
+            or self._try_event_frame_lookup(text, percept, raw_mode)
+        )
+        if factual_res is not None:
+            dec = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=0.96, can_sleep=False),
+                allowed_actions=("ANSWER", "ABSTAIN"),
+            )
+            self._last_decision = dec
+            self.agency.persist_to_cortical_store(self.brain.store)
+            factual_res.brain_trace["agency"] = dec.to_dict()
+            return factual_res
 
         cid = self._asked_concept(text, percept)
         if cid is not None:
