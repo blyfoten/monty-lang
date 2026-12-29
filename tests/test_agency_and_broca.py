@@ -232,3 +232,68 @@ def test_phase2_full_broca_proof_when_models_present() -> None:
     assert report.closed_loop_metrics["verified_rate"] >= 0.90
     assert report.closed_loop_metrics["repair_gain"] >= 0.0
     assert report.fail_visibly_proof["passed"] is True
+
+
+def test_wikilinks_never_hijack_factual_queries_and_typo_rescues_honestly(tmp_path: Path) -> None:
+    """Regression test: wikilinks are not causal physics, typed relations ground via LTM, typos rescue cleanly."""
+    from monty_lang.storage import EdgeRecord
+
+    brain_dir = tmp_path / "wiki_routing_brain"
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
+    enc = EncoderMetadata.from_bridge_config(cfg)
+    bridge = LLMBridge(cfg)
+    store = CorticalStore.create(brain_dir, encoder=enc)
+    brain = CorticalBrain(bridge, store=store, subspace_dim=64, seed=42)
+    try:
+        store.upsert("eiffel_tower", description="The Eiffel Tower is a wrought-iron landmark in Paris.", family="wikipedia")
+        store.upsert("paris", description="Paris is the capital city of France and the largest city in France.", family="wikipedia")
+        store.upsert("france", description="France is a country in Western Europe.", family="wikipedia")
+        store.upsert("location", description="In geography, location is the place used to identify a point on Earth.", family="wikipedia")
+        store.upsert("city", description="A city is a place where many people live close together.", family="wikipedia")
+        store.upsert("spain", description="Spain is a country in Europe.", family="wikipedia")
+        store.upsert("spanish_language", description="Spanish is a Romance language.", family="wikipedia")
+        store.upsert("language", description="Language is how humans communicate.", family="wikipedia")
+        store.upsert("computer_science", description="Study of computation.", family="wikipedia")
+        store.upsert("nicolas_sarkozy", description="Former president of France.", family="wikipedia")
+
+        # Add untyped Wikipedia hyperlinks (must NEVER fire root_cause_diagnosis or multihop_reason!)
+        store.put_edge(EdgeRecord("nicolas_sarkozy", "paris", relation="wikilink", polarity=1))
+        store.put_edge(EdgeRecord("paris", "eiffel_tower", relation="wikilink", polarity=1))
+        store.put_edge(EdgeRecord("language", "computer_science", relation="wikilink", polarity=1))
+
+        # Add typed factual synapses
+        store.add_typed_synapses(
+            [
+                ("eiffel_tower", "location", "france", 0.99, 1),
+                ("eiffel_tower", "location", "paris", 0.98, 1),
+                ("spain", "languages", "spanish_language", 0.99, 1),
+            ]
+        )
+        # Add an 'install' EventFrame on eiffel_tower to prove 'tall' never substring-matches 'install'
+        ef = build_prose_event_frame_store(
+            [
+                ("eiffel_tower", "install", "installed", "1887", "temporary installation", "", "for World Fair", 1, ""),
+            ]
+        )
+        store.set_event_frames(ef)
+
+        chat = UnifiedMontyChat(brain, solve_fn=lambda **_: {}, sleep_fn=dict)
+
+        r1 = chat.handle_message("Where can I find the Eiffel tower?", raw_mode=True)
+        assert r1.organ == "typed_fact_lookup"
+        assert "paris" in r1.reply.lower()
+
+        r2 = chat.handle_message("In what city can I find the eiffel tower?", raw_mode=True)
+        assert r2.organ == "typed_fact_lookup"
+        assert r2.brain_trace["typed_facts"][0]["targets"][0]["concept"] == "paris"
+
+        r3 = chat.handle_message("What language do they speak in Spain?", raw_mode=True)
+        assert r3.organ == "typed_fact_lookup"
+        assert "spanish language" in r3.reply.lower()
+
+        r4 = chat.handle_message("How tall is the eiffel ptower?", raw_mode=True)
+        assert r4.organ == "honest_unknown"
+        assert r4.active_concept == "eiffel_tower"
+        assert r4.brain_trace["agency"]["action"] == "ABSTAIN"
+    finally:
+        brain.close()

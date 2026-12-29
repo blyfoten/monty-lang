@@ -6,6 +6,7 @@ phrases the result, and leaves the concepts it used active in the working memory
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -16,6 +17,29 @@ from monty_lang.learning.synaptic_reasoning import direction_word
 
 _MAX_HOPS = 5
 _MAX_CLAIM_HOPS = 4
+_NON_CAUSAL_RELATIONS = frozenset({"wikilink", "category"})
+
+
+def _has_causal_edge(brain: CorticalBrain, cid: str, direction: str = "any") -> bool:
+    """True only when ``cid`` participates in genuine signed causal synapses (never wikilinks)."""
+    if direction in ("in", "any") and any(
+        e.relation not in _NON_CAUSAL_RELATIONS for e in brain.edges_to(cid)
+    ):
+        return True
+    return direction in ("out", "any") and any(
+        e.relation not in _NON_CAUSAL_RELATIONS for e in brain.edges_from(cid)
+    )
+
+
+def _path_is_causal(brain: CorticalBrain, path: list[str]) -> bool:
+    """True when every hop along ``path`` is a genuine causal edge (not a Wikipedia hyperlink)."""
+    if len(path) < 2:
+        return False
+    for src, dst in itertools.pairwise(path):
+        edge = brain.store.get_edge(src, dst)
+        if edge is None or edge.relation in _NON_CAUSAL_RELATIONS:
+            return False
+    return True
 
 
 @dataclass
@@ -44,10 +68,16 @@ def _path(chain: list[dict[str, Any]]) -> str:
 def _diagnose(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answer | None:
     assert percept.effect is not None
     target = str(percept.effect.concept)
+    if not _has_causal_edge(brain, target, "any"):
+        return None
     observed = percept.polarity or stm.push.get(target) or -1
     percept.polarity = observed
     found = brain.diagnose_root_causes(target, observed_direction=observed, max_hops=_MAX_HOPS)
-    roots, causes = found["root_levers"], found["causes"]
+    roots = [r for r in found["root_levers"] if _path_is_causal(brain, r.get("path", []))]
+    causes = [c for c in found["causes"] if _path_is_causal(brain, c.get("path", []))]
+    if not causes and found["causes"] and not _has_causal_edge(brain, target, "out"):
+        return None
+    found = {**found, "root_levers": roots, "causes": causes}
     label = "decreased (-1)" if observed < 0 else "increased (+1)"
     if not causes:
         reply = (
@@ -94,6 +124,8 @@ def _compare(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answ
     names = [cause for cause, _ in pushes]
     if len(set(names)) < 2:
         return None
+    if not any(_has_causal_edge(brain, c, "out") for c in names):
+        return None
     for cause, push in pushes:
         stm.excite(cause, cause=1.0, push=push)
     stm.focus = None
@@ -137,6 +169,8 @@ def _compare(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answ
 
 def _analogy(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answer | None:
     a, b, c = (str(s.concept) for s in percept.analogy)
+    if not any(_has_causal_edge(brain, cid, "any") for cid in (a, b, c)):
+        return None
     found = brain.solve_structural_analogy(a, b, c, max_hops=_MAX_CLAIM_HOPS)
     answer = found["answer"]
     if answer:
@@ -159,9 +193,14 @@ def _analogy(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answ
 def _verify(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answer | None:
     assert percept.effect is not None
     source, target = str(percept.causes[0].concept), str(percept.effect.concept)
+    if not (_has_causal_edge(brain, source, "any") or _has_causal_edge(brain, target, "any")):
+        return None
     claimed = percept.polarity or 1
     found = brain.verify_causal_claim(source, claimed, target, max_hops=_MAX_CLAIM_HOPS)
-    verdict, hops, path = found["verdict"], found["hops"], _path(found.get("edge_chain") or [])
+    chain = found.get("edge_chain") or []
+    if chain and any(e.get("relation") in _NON_CAUSAL_RELATIONS for e in chain):
+        return None
+    verdict, hops, path = found["verdict"], found["hops"], _path(chain)
     head = f"Claim verification: {verdict} (0 LLM, {hops} hop(s)). "
     if verdict == "SUPPORTED":
         reply = f"{head}Verified: '{source}' {_word(claimed)} '{target}'. Path: {path}."
@@ -190,10 +229,14 @@ def _predict(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answ
     if len(percept.causes) > 1:
         return _compare(brain, percept, stm)
     cause, push = str(percept.causes[0].concept), percept.causes[0].push
+    if not _has_causal_edge(brain, cause, "out"):
+        return None
     if percept.effect is None:
         return _spread(brain, cause, push, stm)
     target = str(percept.effect.concept)
     proof = brain.reason_multihop(start_clue=cause, target_clue=target)
+    if proof.found and any(e.get("relation") in _NON_CAUSAL_RELATIONS for e in proof.edge_chain):
+        return None
     stm.excite(cause, cause=0.8, push=push)
     stm.excite(target, effect=1.0)
     stm.focus = target
@@ -215,10 +258,13 @@ def _predict(brain: CorticalBrain, percept: Percept, stm: WorkingMemory) -> Answ
 
 
 def _spread(brain: CorticalBrain, cause: str, push: int, stm: WorkingMemory) -> Answer | None:
+    if not _has_causal_edge(brain, cause, "out"):
+        return None
     found = brain.predict_downstream(cause, max_hops=4)
-    effects = found["effects"]
+    effects = [e for e in found["effects"] if _path_is_causal(brain, e.get("path", []))]
     if not effects:
         return None
+    found = {**found, "effects": effects}
     for e in effects:
         e["net_polarity"] *= push
         e["net_direction"] = direction_word(e["net_polarity"])

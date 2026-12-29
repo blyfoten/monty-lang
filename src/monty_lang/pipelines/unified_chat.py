@@ -276,28 +276,31 @@ class UnifiedMontyChat:
                 i = matched.last + 1
                 continue
 
-            # Level-2 orthographic sparse char-3gram SDR fallback on contiguous PROPN/NOUN spans
-            # that missed exact lookup (e.g. "JK rowlings" -> "j_k_rowling", "Albert Einsteins").
-            if upos[i] in {"PROPN", "NOUN"} and tokens[i].text and tokens[i].text[0].isalnum():
+            # Level-2 orthographic sparse char-3gram SDR fallback on contiguous nominal spans
+            # that missed exact lookup (e.g. "JK rowlings" -> "j_k_rowling", "eiffel ptower" -> "eiffel_tower").
+            if upos[i] in {"PROPN", "NOUN", "ADJ"} and tokens[i].text and tokens[i].text[0].isalnum():
                 end = i + 1
                 while (
                     end < n
                     and (end - i) < _MAX_MENTION_WORDS
-                    and upos[end] in {"PROPN", "NOUN"}
+                    and upos[end] in {"PROPN", "NOUN", "ADJ"}
                     and tokens[end].text
                     and tokens[end].text[0].isalnum()
                 ):
                     end += 1
-                cand_words = [self._strip_possessive(t.text) for t in tokens[i:end]]
-                # Only fire fuzzy orthographic grounding on proper-noun / multi-word or out-of-intent nominals
-                has_propn = any(u == "PROPN" for u in upos[i:end])
-                if has_propn or (len(cand_words) >= 2 and not all(w[:5] in intent_vocab for w in cand_words)):
-                    phrase = " ".join(cand_words)
-                    ortho_hit = self._get_ortho_index().match(phrase, min_score=0.78, min_margin=0.06)
-                    if ortho_hit is not None:
-                        found.append(Mention(i, end - 1, ortho_hit[0], phrase))
-                        i = end
-                        continue
+                span_u = upos[i:end]
+                # Require at least one nominal token, and >= 2 words when starting on ADJ (e.g. "eiffel ptower")
+                has_nom = any(u in {"PROPN", "NOUN"} for u in span_u)
+                if has_nom and (span_u[0] != "ADJ" or (end - i) >= 2):
+                    cand_words = [self._strip_possessive(t.text) for t in tokens[i:end]]
+                    has_propn = any(u == "PROPN" for u in span_u)
+                    if has_propn or (len(cand_words) >= 2 and not all(w[:5] in intent_vocab for w in cand_words)):
+                        phrase = " ".join(cand_words)
+                        ortho_hit = self._get_ortho_index().match(phrase, min_score=0.78, min_margin=0.06)
+                        if ortho_hit is not None:
+                            found.append(Mention(i, end - 1, ortho_hit[0], phrase))
+                            i = end
+                            continue
             i += 1
         return found
 
@@ -468,7 +471,9 @@ class UnifiedMontyChat:
         verify_event_candidate: ChatTurnResult | None = None
 
         if not explicit_sleep:
-            if percept.action not in ("predict", "verify", "analogy", "compare"):
+            # Always let calibrated factual organs (Graph Sets, Typed Synapses, Stage 3 EventFrames)
+            # compete on recall/diagnose/predict/clue turns so low-confidence intent guesses never mask facts.
+            if percept.action not in ("verify", "analogy", "compare"):
                 direct_candidate = (
                     self._try_graph_set_lookup(clean, percept, raw_mode)
                     or self._try_typed_fact_lookup(clean, percept, raw_mode)
@@ -950,7 +955,14 @@ class UnifiedMontyChat:
                 f_label
                 and (
                     f_label in all_frame_query_stems
-                    or any(f_label in s or s in f_label for s in all_frame_query_stems if len(s) >= 4)
+                    or (
+                        len(f_label) >= 4
+                        and any(
+                            f_label.startswith(s) or s.startswith(f_label)
+                            for s in all_frame_query_stems
+                            if len(s) >= 4
+                        )
+                    )
                 )
             )
             bound_ents = {e for ents in inst.role_fillers.values() for e in ents}
@@ -1368,20 +1380,29 @@ class UnifiedMontyChat:
         }
 
         best: tuple[float, str, str] | None = None
+        first_tok = tokens[0].text.lower() if tokens else ""
+        q_nouns: list[str] = (
+            [
+                self._strip_possessive(t.text)
+                for t, u in zip(tokens, upos)
+                if t.text and t.text[0].isalnum() and u == "NOUN" and len(t.text) >= 3
+            ]
+            if upos is not None
+            else []
+        )
+
         for cid in candidates:
             out_rels = store.typed_relations_of(cid, direction="out")
             if not out_rels:
                 continue
             cid_parts = {p for p in cid.split("_") if p}
             q_words = [w for w in all_words if w not in cid_parts and len(w) >= 3]
-            if not q_words:
-                continue
-            q_stems = {w[:5] for w in q_words}
+            q_stems = {_simple_stem(w) for w in q_words} | {w[:5] for w in q_words}
             for rel_label, _cnt in out_rels:
                 if rel_label.startswith("induced:"):
                     continue
                 r_parts = [p for p in rel_label.split("_") if len(p) >= 2]
-                r_stems = {p[:5] for p in r_parts}
+                r_stems = {_simple_stem(p) for p in r_parts} | {p[:5] for p in r_parts}
                 # Also check Wikipedia-learned surface constructions stored natively on this relation!
                 info = rel_meta.get(rel_label) or {}
                 learned_phrases = [
@@ -1389,24 +1410,110 @@ class UnifiedMontyChat:
                     *(info.get("inverse_constructions") or ()),
                 ]
                 c_stems = {
-                    w[:5]
+                    _simple_stem(w)
                     for phrase in learned_phrases[:12]
                     for w in phrase.lower().split()
                     if len(w) >= 3
                 }
                 label_hits = len(q_stems & r_stems)
+                if label_hits == 0:
+                    label_hits = sum(
+                        1
+                        for rs in r_stems
+                        if len(rs) >= 3 and any(qs.startswith(rs) or rs.startswith(qs) for qs in q_stems if len(qs) >= 3)
+                    )
                 constr_hits = len(q_stems & c_stems) if not label_hits else 0
                 if label_hits == 0 and constr_hits == 0:
                     continue
                 if label_hits > 0:
-                    score = (label_hits / max(len(r_stems), 1)) + 0.35 * label_hits
+                    score = (label_hits / max(len(r_parts), 1)) + 0.35 * label_hits
                 else:
                     score = 0.65 * constr_hits
                 score += 0.25 if len(cid_parts) >= 2 else 0.0
                 if best is None or score > best[0]:
                     best = (score, cid, rel_label)
 
-        # Unsupervised fallback via fitted Word-SDR / embedding similarity if no exact stem overlap
+        # Tier 2: Self-Memory Grounding (zero hardcoded synonyms!) — use Monty's OWN LTM definitions
+        # of the relation concepts & target concepts + UD interrogative class ("where" / "when").
+        if best is None:
+            for cid in candidates[:2]:
+                out_rels = [
+                    (r, cnt)
+                    for r, cnt in store.typed_relations_of(cid, direction="out")
+                    if not r.startswith("induced:")
+                ][:14]
+                if not out_rels:
+                    continue
+                cid_parts = {p for p in cid.split("_") if p}
+                noun_targets = [w for w in q_nouns if w not in cid_parts]
+                # Preload LTM definitions of asked nouns (e.g. "city" -> "... place where many people live")
+                noun_def_stems: set[str] = set()
+                for nw in noun_targets:
+                    n_rec = store.get(nw)
+                    if n_rec and n_rec.description:
+                        noun_def_stems.update(
+                            _simple_stem(tok.strip(".,;:!?\"'()"))
+                            for tok in n_rec.description.lower().split()[:24]
+                            if len(tok) >= 4
+                        )
+                # Collect any ADJ/NUM qualifiers (e.g. "second", "largest") so Tier 2 doesn't
+                # answer a superlative/ordinal query with an unqualified target (e.g. capital).
+                q_quals = (
+                    [
+                        _simple_stem(t.text)
+                        for t, u in zip(tokens, upos)
+                        if t.text and t.text[0].isalnum() and u in {"ADJ", "NUM"} and len(t.text) >= 3 and t.text not in cid_parts
+                    ]
+                    if upos is not None
+                    else []
+                )
+                # UD locative/temporal interrogative cues (same UD classes as CorticalBroca ASK_OBLIQUE)
+                interrog_cues: set[str] = set()
+                if first_tok == "where":
+                    interrog_cues = {_simple_stem(w) for w in ("location", "place", "geography", "country", "city", "region", "address", "headquarters")}
+                elif first_tok == "when":
+                    interrog_cues = {_simple_stem(w) for w in ("date", "year", "time", "period", "established", "born", "founded")}
+
+                for rel_label, _cnt in out_rels:
+                    r_rec = store.get(rel_label)
+                    r_desc = (r_rec.description or "").lower() if r_rec else ""
+                    r_def_stems = {
+                        _simple_stem(tok.strip(".,;:!?\"'()"))
+                        for tok in f"{rel_label.replace('_', ' ')} {r_desc}".split()[:36]
+                        if len(tok) >= 4
+                    }
+                    score = 0.0
+                    # A. Asked noun (e.g. "city") matches target concepts' own stored LTM definitions
+                    if noun_targets:
+                        top_hits = store.step_typed(cid, rel_label, top_k=3)
+                        tgt_noun_hits = 0
+                        for dst, _, _ in top_hits:
+                            d_rec = store.get(dst)
+                            d_desc = (d_rec.description or "").lower()[:180] if d_rec else ""
+                            d_stems = {
+                                _simple_stem(tok.strip(".,;:!?\"'()"))
+                                for tok in d_desc.split()
+                                if len(tok) >= 3
+                            }
+                            if any(_simple_stem(nw) in d_stems for nw in noun_targets):
+                                if q_quals and not all(q in d_stems for q in q_quals):
+                                    continue
+                                tgt_noun_hits += 1
+                        if tgt_noun_hits > 0:
+                            # Tie-break strongly toward relations whose own LTM definition aligns with the noun's LTM definition
+                            def_overlap = len(r_def_stems & noun_def_stems)
+                            score = max(score, 0.72 + 0.12 * tgt_noun_hits + 0.15 * min(def_overlap, 3))
+                    # B. UD locative/temporal interrogative ("Where...?" / "When...?") matches relation's LTM definition
+                    if interrog_cues:
+                        ic_overlap = len(r_def_stems & interrog_cues)
+                        if ic_overlap > 0:
+                            score = max(score, 0.75 + 0.10 * min(ic_overlap, 3))
+                    if score > 0.0:
+                        score += 0.25 if len(cid_parts) >= 2 else 0.0
+                        if best is None or score > best[0]:
+                            best = (score, cid, rel_label)
+
+        # Tier 3: Unsupervised fallback via fitted Word-SDR / embedding similarity
         if best is None and (not self.bridge.config.is_offline or self.bridge.config.is_local):
             for cid in candidates[:2]:
                 out_rels = [
@@ -1436,8 +1543,14 @@ class UnifiedMontyChat:
         if not hits:
             return None
         targets: list[dict[str, Any]] = []
+        cid_parts = {p for p in cid.split("_") if p}
+        asked_nouns = [_simple_stem(w) for w in q_nouns if w not in cid_parts]
         for dst, score, _sup in hits:
             ev = store.evidence_of(cid, rel_label, dst, limit=1)
+            d_rec = store.get(dst)
+            d_desc = (d_rec.description or "").lower()[:180] if d_rec else ""
+            d_stems = {_simple_stem(tok.strip(".,;:!?\"'()")) for tok in d_desc.split() if len(tok) >= 3}
+            type_match = bool(asked_nouns) and any(nw in d_stems for nw in asked_nouns)
             if ev is not None:
                 summary, mentions_ev = ev
                 m0 = mentions_ev[0] if mentions_ev else None
@@ -1448,7 +1561,7 @@ class UnifiedMontyChat:
                         "independent_pages": int(summary.independent_pages),
                         "channels": list(summary.channels),
                         "low_confidence": bool(summary.low_confidence),
-                        "snippet": m0.snippet if m0 else "",
+                        "type_match": type_match,
                         "page_id": int(m0.page_id) if m0 else None,
                     }
                 )
@@ -1460,13 +1573,15 @@ class UnifiedMontyChat:
                         "independent_pages": 1,
                         "channels": [],
                         "low_confidence": False,
-                        "snippet": "",
+                        "type_match": type_match,
                         "page_id": None,
                     }
                 )
         calibrated = [t for t in targets if not t["low_confidence"]]
         if not calibrated:
             return None
+        # If the user asked for a specific type (e.g. "In what city...?"), surface matching targets first
+        calibrated.sort(key=lambda t: (not bool(t.get("type_match")), -float(t["confidence"])))
         return cid, rel_label, calibrated
 
     def _try_typed_fact_lookup(
@@ -1479,12 +1594,13 @@ class UnifiedMontyChat:
         self._socratic_roles = set()
         self._attend(cid)
         self.working_memory.last = Percept("recall", topic=Slot(cid, cid))
+
         vals = ", ".join(
             f"{t['concept'].replace('_', ' ')} (conf={t['confidence']:.2f})" for t in targets[:5]
         )
-        snip = next((t["snippet"] for t in targets if t.get("snippet")), "")
-        snip_txt = f' — Evidence: "{snip}"' if snip else ""
-        reply = f"[{cid} · {rel_label.replace('_', ' ')}] {vals}{snip_txt}"
+        page_id = next((t["page_id"] for t in targets if t.get("page_id") is not None), None)
+        prov_txt = f" (ref: wiki:page:{page_id})" if page_id is not None else ""
+        reply = f"[{cid} · {rel_label.replace('_', ' ')}] {vals}{prov_txt}"
         trace = {
             "concept_id": cid,
             "family": self._family(cid),
@@ -1499,17 +1615,21 @@ class UnifiedMontyChat:
     ) -> ChatTurnResult:
         brain, stm = self.brain, self.working_memory
 
-        # 1. Relation-targeted query against native mmap typed synapses, Stage 3 EventFrames,
-        # and reverse graph sets (0 LLM!)
-        typed_res = self._try_typed_fact_lookup(text, percept, raw_mode)
-        if typed_res is not None:
-            return typed_res
-        event_res = self._try_event_frame_lookup(text, percept, raw_mode)
-        if event_res is not None:
-            return event_res
-        set_res = self._try_graph_set_lookup(text, percept, raw_mode)
-        if set_res is not None:
-            return set_res
+        # 1. Qualified reverse graph sets, relation-targeted typed synapses, and Stage 3 EventFrames (0 LLM!)
+        for factual_res in (
+            self._try_graph_set_lookup(text, percept, raw_mode),
+            self._try_typed_fact_lookup(text, percept, raw_mode),
+            self._try_event_frame_lookup(text, percept, raw_mode),
+        ):
+            if factual_res is not None:
+                dec = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=0.96, can_sleep=False),
+                    allowed_actions=("ANSWER", "ABSTAIN"),
+                )
+                self._last_decision = dec
+                self.agency.persist_to_cortical_store(self.brain.store)
+                factual_res.brain_trace["agency"] = dec.to_dict()
+                return factual_res
 
         cid = self._asked_concept(text, percept)
         if cid is not None:
@@ -1558,26 +1678,32 @@ class UnifiedMontyChat:
             return self._answer(text, reply, "ltm_lookup", raw_mode, f"Exact LTM Match ({cid})", trace)
 
         # Honest Missing-Attribute Gate: if a question already named a specific known concept
-        # (e.g. "Who is the president of Mars?") and asked for an unstored attribute/event,
-        # admit the gap honestly instead of falling into whole-brain clue-guessing.
+        # (e.g. "Who is the president of Mars?", "How tall is the eiffel ptower?") and asked for an
+        # unstored attribute/event, admit the gap honestly instead of falling into clue-guessing.
         if text.endswith("?") and percept.action != "clue":
             toks_q = tokenize(text)
             q_mentions = self._cortical_mentions(text, toks_q)
             q_upos = self._cortical_upos(text, toks_q)
             if q_mentions and q_upos is not None:
-                propn_anchors = [
-                    m.concept
+                grounded_anchors = [
+                    m
                     for m in q_mentions
                     if m.concept
-                    and any(q_upos[k] == "PROPN" for k in range(m.first, min(m.last + 1, len(q_upos))))
+                    and (
+                        "_" in m.concept
+                        or any(q_upos[k] == "PROPN" for k in range(m.first, min(m.last + 1, len(q_upos))))
+                    )
                 ]
-                if propn_anchors:
-                    anchor_cid = propn_anchors[-1]
+                if grounded_anchors:
+                    anchor_m = grounded_anchors[-1]
+                    anchor_cid = anchor_m.concept
+                    assert anchor_cid is not None
                     anc_parts = {_simple_stem(p) for p in anchor_cid.split("_") if len(p) >= 3}
                     asked_attrs = [
                         t.text
-                        for t, u in zip(toks_q, q_upos)
-                        if u in {"NOUN", "VERB"}
+                        for idx_t, (t, u) in enumerate(zip(toks_q, q_upos))
+                        if not (anchor_m.first <= idx_t <= anchor_m.last)
+                        and u in {"NOUN", "VERB", "ADJ"}
                         and t.text
                         and t.text[0].isalnum()
                         and len(t.text) >= 3
