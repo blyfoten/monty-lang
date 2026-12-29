@@ -35,8 +35,13 @@ from monty_lang.learning.cortical_intent import (
     tokenize,
 )
 from monty_lang.learning.cortical_reader import (
+    ROLE_ID_AGENT,
+    ROLE_ID_OBLIQUE,
+    ROLE_ID_PATIENT,
+    ROLE_ID_POLARITY,
     CorticalGrammarModel,
     OrthographicSDRIndex,
+    _simple_stem,
 )
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
@@ -44,6 +49,7 @@ from monty_lang.pipelines.causal_skills import follow_up, reason
 CognitiveOrgan = Literal[
     "ltm_lookup",
     "typed_fact_lookup",
+    "event_frame_lookup",
     "socratic_clarify",
     "one_shot_teach",
     "contradiction_blocked",
@@ -196,6 +202,7 @@ class UnifiedMontyChat:
         i = 0
         intent_vocab = intent_column().vocabulary
         has_typed_store = bool(self.brain.store.typed_relations())
+        ef_store = self.brain.store.event_frames
 
         while i < n:
             matched: Mention | None = None
@@ -226,6 +233,7 @@ class UnifiedMontyChat:
                     or is_ident
                     or self.brain.is_causal(cid)
                     or (has_typed_store and bool(self.brain.store.typed_relations_of(cid, direction="out")))
+                    or (ef_store is not None and bool(ef_store.instances_by_entity(cid)))
                 ):
                     matched = Mention(i, j - 1, cid, " ".join(words))
                     break
@@ -366,12 +374,15 @@ class UnifiedMontyChat:
         if solved is not None:
             return solved
 
-        # Check calibrated direct typed synapses (e.g. sweden.capital -> stockholm) before
-        # generic multi-concept graph traversal, except on explicit causal/comparison actions.
+        # Check calibrated direct typed synapses & Stage 3 EventFrames before generic
+        # multi-concept graph traversal, except on explicit causal/comparison actions.
         if percept.action not in ("predict", "verify", "analogy", "compare"):
             typed_direct = self._try_typed_fact_lookup(clean, percept, raw_mode)
             if typed_direct is not None:
                 return typed_direct
+            event_direct = self._try_event_frame_lookup(clean, percept, raw_mode)
+            if event_direct is not None:
+                return event_direct
 
         answer = reason(self.brain, percept, stm)
         if answer is not None:
@@ -582,50 +593,240 @@ class UnifiedMontyChat:
     def _typed_facts_of(
         self, cid: str, *, max_rels: int = 6, max_targets: int = 3
     ) -> list[dict[str, Any]]:
-        """Read native mmap typed relations + calibrated evidence provenance for ``cid`` (0 LLM)."""
+        """Read bidirectional (out + in) native mmap typed relations + calibrated evidence (0 LLM)."""
         store = self.brain.store
         if not store.typed_relations():
             return []
-        out_rels = store.typed_relations_of(cid, direction="out")
-        if not out_rels:
-            return []
         entries: list[dict[str, Any]] = []
-        for rel_label, _count in out_rels[:max_rels]:
-            hits = store.step_typed(cid, rel_label, top_k=max_targets)
-            if not hits:
-                continue
-            targets = []
-            for dst, score, _sup in hits:
-                ev = store.evidence_of(cid, rel_label, dst, limit=1)
-                if ev is not None:
-                    summary, mentions = ev
-                    m0 = mentions[0] if mentions else None
-                    targets.append(
-                        {
-                            "concept": dst,
-                            "confidence": round(float(summary.confidence), 3),
-                            "independent_pages": int(summary.independent_pages),
-                            "channels": list(summary.channels),
-                            "low_confidence": bool(summary.low_confidence),
-                            "snippet": m0.snippet if m0 else "",
-                            "page_id": int(m0.page_id) if m0 else None,
-                        }
-                    )
-                else:
-                    targets.append(
-                        {
-                            "concept": dst,
-                            "confidence": round(float(score), 3),
-                            "independent_pages": 1,
-                            "channels": [],
-                            "low_confidence": False,
-                            "snippet": "",
-                            "page_id": None,
-                        }
-                    )
-            if targets:
-                entries.append({"relation": rel_label, "targets": targets})
+
+        def _collect(direction: Literal["out", "in"], limit_rels: int, *, skip_induced: bool = False) -> None:
+            rels = store.typed_relations_of(cid, direction=direction)
+            added = 0
+            for rel_label, _count in rels:
+                if skip_induced and rel_label.startswith("induced:"):
+                    continue
+                if added >= limit_rels:
+                    break
+                hits = store.step_typed(cid, rel_label, direction=direction, top_k=max_targets)
+                if not hits:
+                    continue
+                targets = []
+                for other, score, _sup in hits:
+                    src_c, dst_c = (cid, other) if direction == "out" else (other, cid)
+                    ev = store.evidence_of(src_c, rel_label, dst_c, limit=1)
+                    if ev is not None:
+                        summary, mentions = ev
+                        m0 = mentions[0] if mentions else None
+                        targets.append(
+                            {
+                                "concept": other,
+                                "confidence": round(float(summary.confidence), 3),
+                                "independent_pages": int(summary.independent_pages),
+                                "channels": list(summary.channels),
+                                "low_confidence": bool(summary.low_confidence),
+                                "snippet": m0.snippet if m0 else "",
+                                "page_id": int(m0.page_id) if m0 else None,
+                            }
+                        )
+                    else:
+                        targets.append(
+                            {
+                                "concept": other,
+                                "confidence": round(float(score), 3),
+                                "independent_pages": 1,
+                                "channels": [],
+                                "low_confidence": False,
+                                "snippet": "",
+                                "page_id": None,
+                            }
+                        )
+                if direction == "in":
+                    targets = [t for t in targets if not t["low_confidence"]]
+                if targets:
+                    label_disp = rel_label if direction == "out" else f"{rel_label} (incoming)"
+                    entries.append({"relation": label_disp, "direction": direction, "targets": targets})
+                    added += 1
+
+        _collect("out", max_rels, skip_induced=False)
+        _collect("in", 3, skip_induced=True)
         return entries
+
+    def _try_event_frame_lookup(
+        self, text: str, percept: Percept, raw_mode: bool
+    ) -> ChatTurnResult | None:
+        """Query native Stage 3 mmap EventFrameStore via O(1) entity posting lists (0 LLM)."""
+        ef_store = self.brain.store.event_frames
+        if ef_store is None or ef_store.num_instances == 0:
+            return None
+
+        tokens = tokenize(text)
+        mentions = self._cortical_mentions(text, tokens)
+        candidates: list[str] = []
+        for m in mentions:
+            if m.concept and m.concept not in candidates:
+                candidates.append(m.concept)
+        for slot in (percept.topic, percept.effect, *percept.causes):
+            if slot and slot.concept and slot.concept not in candidates:
+                candidates.append(slot.concept)
+        if not candidates:
+            return None
+
+        # Parse question structure with Level-1 learned grammar (0 rules)
+        q_action_stems: set[str] = set()
+        q_content_stems: set[str] = set()
+        if self.grammar is not None:
+            orig_forms = [text[t.start : t.end] for t in tokens]
+            q_upos = self.grammar.predict_upos(orig_forms)
+            _, _, q_clauses = self.grammar.parse_tokens(orig_forms)
+            for cl in q_clauses:
+                if cl.predicate_stem:
+                    q_action_stems.add(cl.predicate_stem)
+            for t, u in zip(tokens, q_upos):
+                if not t.text or not t.text[0].isalnum():
+                    continue
+                st = _simple_stem(t.text)
+                if u == "VERB" and len(st) >= 3:
+                    q_action_stems.add(st)
+                if u in {"NOUN", "PROPN", "ADJ", "VERB"} and len(st) >= 3:
+                    q_content_stems.add(st)
+        else:
+            for t in tokens:
+                if t.text and t.text[0].isalnum() and len(t.text) >= 3:
+                    q_content_stems.add(_simple_stem(t.text))
+
+        # Remove entity-name words from action/content stems so copular definitions
+        # ("What is a joke?") go cleanly to ltm_lookup instead of treating the noun as a verb.
+        entity_stems = {_simple_stem(p) for cid in candidates for p in cid.split("_") if len(p) >= 3}
+        q_action_stems -= entity_stems
+        q_action_stems -= {"what", "who", "whom", "which", "where", "when", "why", "how"}
+        extra_stems = q_content_stems - entity_stems - {"what", "who", "whom", "which", "where", "when", "why", "how"}
+        # Simple entity-only lookup ("Who is Marie Curie?", "What is a joke?") has no extra action/modifiers
+        if not q_action_stems and not (extra_stems and (len(extra_stems) >= 2 or len(candidates) >= 2)):
+            return None
+
+        # Gather candidate EventInstance IDs in O(1) via mmap entity posting lists,
+        # prioritizing the most specific (fewest postings) entity first.
+        sorted_cands = sorted(candidates[:3], key=lambda c: len(ef_store.instances_by_entity(c)))
+        inst_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for cid in sorted_cands:
+            for iid in ef_store.instances_by_entity(cid)[:400]:
+                if iid not in seen_ids:
+                    seen_ids.add(iid)
+                    inst_ids.append(iid)
+        if not inst_ids:
+            return None
+
+        cand_set = set(candidates)
+        first_low = tokens[0].text if tokens else ""
+        # Detect whether question specifically queries AGENT (who) or TIME/PLACE (when/where)
+        ask_time_place = any(t.text in {"when", "where"} for t in tokens[:5])
+        ask_agent = any(t.text in {"who", "whom"} for t in tokens[:6])
+
+        best_score = 0.0
+        best_pack: tuple[int, str, Any, bool, int] | None = None
+        for iid in inst_ids:
+            inst = ef_store.get_instance(iid)
+            f_rec = ef_store.frame_record(inst.frame_id)
+            f_label = f_rec.label if f_rec is not None else ""
+            if not inst.evidence:
+                continue
+
+            # Compute structural match: frame/verb alignment + bound entity roles + evidence stems
+            frame_hit = bool(
+                f_label
+                and (
+                    f_label in q_action_stems
+                    or any(f_label in s or s in f_label for s in q_action_stems if len(s) >= 4)
+                )
+            )
+            ev_stems = {
+                _simple_stem(w)
+                for w in inst.evidence.split()
+                if w and any(ch.isalpha() for ch in w)
+            }
+            extra_hits = len(extra_stems & ev_stems)
+            verb_in_ev = sum(1 for v in q_action_stems if v in ev_stems)
+
+            bound_ents = {e for ents in inst.role_fillers.values() for e in ents}
+            ent_overlap = len(cand_set & bound_ents)
+            # Also count entity-stem overlap in evidence for multi-concept compositional queries
+            ev_ent_overlap = sum(
+                1 for cid in cand_set if all(_simple_stem(p) in ev_stems for p in cid.split("_") if len(p) >= 3)
+            )
+            eff_ent_overlap = max(ent_overlap, ev_ent_overlap)
+
+            # Strict precision gate: require either a verb/frame hit OR modifier + multi-concept match
+            if not frame_hit and verb_in_ev == 0 and not (extra_hits >= 2 or (extra_hits >= 1 and eff_ent_overlap >= 2)):
+                continue
+
+            score = 0.0
+            if frame_hit:
+                score += 3.5
+            elif verb_in_ev > 0:
+                score += 2.2 * verb_in_ev
+            score += 2.0 * extra_hits
+            score += 1.6 * eff_ent_overlap
+
+            # Role-readiness bonus
+            agents = inst.role_fillers.get(ROLE_ID_AGENT, ())
+            patients = inst.role_fillers.get(ROLE_ID_PATIENT, ())
+            if ask_agent and agents and not all(a in cand_set for a in agents):
+                score += 1.2
+            if ask_time_place and (inst.time or inst.place):
+                score += 1.2
+            if not ask_agent and (agents or patients):
+                score += 0.4
+
+            if score > best_score:
+                best_score = score
+                best_pack = (iid, f_label, inst, frame_hit, extra_hits)
+
+        if best_pack is None or best_score < 3.6:
+            return None
+
+        iid, f_label, inst, frame_hit, extra_hits = best_pack
+        agents = [a.replace("_", " ") for a in inst.role_fillers.get(ROLE_ID_AGENT, ()) if a]
+        patients = [p.replace("_", " ") for p in inst.role_fillers.get(ROLE_ID_PATIENT, ()) if p]
+        obliques = [o.replace("_", " ") for o in inst.role_fillers.get(ROLE_ID_OBLIQUE, ()) if o]
+        negated = "NEGATED" in inst.role_fillers.get(ROLE_ID_POLARITY, ())
+
+        # Pick most salient answer head while always citing the grounded source sentence
+        role_bits: list[str] = []
+        if ask_time_place and (inst.time or inst.place):
+            role_bits.append(inst.time or inst.place)
+        elif agents:
+            role_bits.append(f"AGENT: {agents[0]}")
+        elif patients:
+            role_bits.append(f"PATIENT: {patients[0]}")
+        if inst.time and not ask_time_place:
+            role_bits.append(inst.time)
+        if negated:
+            role_bits.append("NEGATED")
+
+        head_str = f" ({', '.join(role_bits)})" if role_bits else ""
+        reply = f'[Stage 3 Event · {f_label or "fact"}]{head_str} — "{inst.evidence}"'
+        focus_cid = candidates[0]
+        self._socratic_roles = set()
+        self._attend(focus_cid)
+        self.working_memory.last = Percept("recall", topic=Slot(focus_cid, focus_cid))
+        trace = {
+            "event_instance_id": iid,
+            "frame": f_label,
+            "agents": agents,
+            "patients": patients,
+            "obliques": obliques,
+            "time": inst.time,
+            "place": inst.place,
+            "negated": negated,
+            "evidence": inst.evidence,
+            "score": round(best_score, 3),
+            "frame_hit": frame_hit,
+            "extra_stem_hits": extra_hits,
+            "query_first": first_low,
+        }
+        note = f"Stage 3 EventFrame #{iid} ({f_label}, score={best_score:.2f})"
+        return self._answer(text, reply, "event_frame_lookup", raw_mode, note, trace)
 
     def _match_typed_relation_query(
         self, text: str, percept: Percept
@@ -799,10 +1000,13 @@ class UnifiedMontyChat:
     ) -> ChatTurnResult:
         brain, stm = self.brain, self.working_memory
 
-        # 1. Relation-targeted query against native mmap typed synapses + evidence (0 LLM!)
+        # 1. Relation-targeted query against native mmap typed synapses + Stage 3 EventFrames (0 LLM!)
         typed_res = self._try_typed_fact_lookup(text, percept, raw_mode)
         if typed_res is not None:
             return typed_res
+        event_res = self._try_event_frame_lookup(text, percept, raw_mode)
+        if event_res is not None:
+            return event_res
 
         cid = self._asked_concept(text, percept)
         if cid is not None:
@@ -820,6 +1024,9 @@ class UnifiedMontyChat:
             ]
             calibrated_facts = [tf for tf in calibrated_facts if tf["targets"]]
             parts: list[str] = []
+            # Lead definition first when available (Wikipedia lead / WordNet gloss)
+            if facts.get("define"):
+                parts.append(facts["define"])
             if calibrated_facts:
                 typed_str = " · ".join(
                     f"{tf['relation'].replace('_', ' ')}: "
@@ -827,8 +1034,10 @@ class UnifiedMontyChat:
                     for tf in calibrated_facts[:5]
                 )
                 parts.append(typed_str)
-            # Show explicit definitions/facts ahead of generic unsigned hyperlinks
+            # Show any remaining explicit facts ahead of generic unsigned hyperlinks
             for r, t in list(facts.items())[:5]:
+                if r == "define":
+                    continue
                 if (calibrated_facts or typed_facts) and r in ("driven by", "drives"):
                     continue
                 parts.append(f"{r}: {t}")

@@ -1942,5 +1942,50 @@ def reading_proof(
     console.print(f"[dim]Full reading proof report saved to {output}[/dim]")
 
 
+@app.command("ingest-prose")
+def ingest_prose(
+    store_dir: Annotated[Path, typer.Argument(help="Target CorticalStore directory to enrich in-place.")],
+    wikipedia: Annotated[
+        Path | None,
+        typer.Option(help="Path to MediaWiki XML dump (.xml.bz2/.xml.gz/.xml)."),
+    ] = Path("runs/corpora/simplewiki-latest-pages-articles.xml.bz2"),
+    wordnet: Annotated[
+        Path | None,
+        typer.Option(help="Path to Open English WordNet XML (.xml.gz)."),
+    ] = Path("runs/corpora/english-wordnet-2024.xml.gz"),
+    reader_model: Annotated[
+        Path,
+        typer.Option(help="Path to trained 4-column CorticalGrammarModel (.npz)."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    max_articles: Annotated[int, typer.Option(min=1, help="Maximum Wikipedia articles to parse.")] = 20_000,
+    max_sentences: Annotated[int, typer.Option(min=1, max=20, help="Max prose sentences per article.")] = 5,
+    workers: Annotated[int | None, typer.Option(min=1, help="Parallel CPU parser workers.")] = None,
+) -> None:
+    """Ingest WordNet definitions & Wikipedia prose into Stage 3 mmap EventFrameStore (0 LLM)."""
+    from monty_lang.pipelines.prose_ingest import ingest_prose_into_store
+
+    if not store_dir.exists():
+        console.print(f"[red]Store directory not found:[/red] {store_dir}")
+        raise typer.Exit(1)
+    if not reader_model.exists():
+        console.print(f"[red]Reader model not found:[/red] {reader_model}. Run `monty-lang train-reader` first.")
+        raise typer.Exit(1)
+
+    encoder = CorticalStore.read_encoder(store_dir)
+    console.rule("[bold cyan]Ingesting WordNet + Wikipedia Prose -> Stage 3 EventFrameStore (0 LLM)")
+    rep = ingest_prose_into_store(
+        store_dir,
+        encoder=encoder,
+        reader_model_path=reader_model,
+        wikipedia_dump=wikipedia if (wikipedia and wikipedia.exists()) else None,
+        wordnet_xml=wordnet if (wordnet and wordnet.exists()) else None,
+        max_articles=max_articles,
+        max_sentences_per_article=max_sentences,
+        workers=workers,
+        log=lambda m: console.print(f"[dim]{m}[/dim]"),
+    )
+    console.print_json(json.dumps(rep.to_dict()))
+
+
 if __name__ == "__main__":
     app()

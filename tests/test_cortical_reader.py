@@ -439,3 +439,80 @@ def test_orthographic_sdr_and_cortical_hierarchy_in_chat(tmp_path: Path) -> None
         assert "Harry Potter" in turn.reply
     finally:
         brain.close()
+
+
+def test_prose_ingest_to_stage3_event_frame_chat_recall(tmp_path: Path) -> None:
+    from monty_lang.pipelines.prose_ingest import (
+        build_prose_event_frame_store,
+        clean_wikipedia_prose,
+    )
+
+    lead, sents = clean_wikipedia_prose(
+        "{{Infobox element|name=Radium}}\n'''Radium''' is a [[chemical element]]. "
+        "It was discovered by [[Marie Curie]] in 1898.<ref>cite</ref>\n== References ==\n* foo"
+    )
+    assert "Radium is a chemical element" in lead
+    assert len(sents) == 2
+
+    model, _ = _train_mini_model(tmp_path)
+    bridge = LLMBridge(LLMBridgeConfig(backend="mock"))
+    brain = CorticalBrain(bridge, subspace_dim=64, seed=42)
+    try:
+        for cid, desc in (
+            ("radium", "Radium is a chemical element."),
+            ("marie_curie", "Marie Curie was a physicist and chemist."),
+            ("jupiter", "Jupiter is the largest planet in the Solar System."),
+            ("planet", "A planet is a celestial body orbiting a star."),
+            ("solar_system", "The Solar System is the Sun and objects orbiting it."),
+        ):
+            brain.store.upsert(cid, description=desc, family="wikipedia")
+
+        raw_events = [
+            (
+                "radium",
+                "discover",
+                "discovered",
+                "Marie Curie",
+                "radium",
+                "in 1898",
+                "",
+                1,
+                "Radium was discovered by Marie Curie in 1898.",
+            ),
+            (
+                "jupiter",
+                "planet",
+                "planet",
+                "Jupiter",
+                "largest planet",
+                "",
+                "in the Solar System",
+                1,
+                "Jupiter is the fifth planet from the Sun and the largest planet in the Solar System.",
+            ),
+        ]
+        ef = build_prose_event_frame_store(
+            raw_events,
+            concept_resolver=lambda s: {
+                "marie curie": "marie_curie",
+                "radium": "radium",
+                "jupiter": "jupiter",
+                "solar system": "solar_system",
+                "planet": "planet",
+            }.get(s.lower().strip()),
+        )
+        brain.store.set_event_frames(ef)
+        assert brain.store.event_frames is not None
+        assert brain.store.event_frames.num_instances == 2
+
+        chat = UnifiedMontyChat(brain, solve_fn=lambda **_: {}, sleep_fn=dict, grammar=model)
+        t1 = chat.handle_message("Who discovered radium?", raw_mode=True)
+        assert t1.organ == "event_frame_lookup"
+        assert "marie" in t1.reply.lower() and "1898" in t1.reply
+
+        chat.reset_conversation()
+        t2 = chat.handle_message("What is the largest planet in our solar system?", raw_mode=True)
+        assert t2.organ == "event_frame_lookup"
+        assert "jupiter" in t2.reply.lower()
+    finally:
+        brain.close()
