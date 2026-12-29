@@ -127,7 +127,7 @@ def test_cortical_store_and_brain_object_frame_integration(tmp_path: Path) -> No
         train_ex, _, _ = generate_object_corpus(train_per_family=30, test_per_family=5, seed=19)
         of_store = brain.consolidate_object_frames(train_ex, persist=True)
         assert of_store.num_frames == 10
-        assert (brain_dir / "object_frames" / "object_frame.bin").exists()
+        assert (store.object_frames.path / "object_frame.bin").exists()
 
         # Fork must copy object_frames/
         fork_dir = tmp_path / "brain_fork"

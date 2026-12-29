@@ -30,6 +30,7 @@ import numpy.typing as npt
 
 from monty_lang.storage.metadata import StorageCorruptionError, fsync_file
 from monty_lang.storage.object_frames import ObjectFrameStore
+from monty_lang.storage.sidecar import MappedTables
 
 ACTION_MODELS_MAGIC = b"MNTYAM01"
 ACTION_MODELS_VERSION = 1
@@ -69,6 +70,13 @@ ACTION_FLAG_SENSORY = 1 << 0
 ACTION_FLAG_INTERNAL = 1 << 1
 ACTION_FLAG_INTERACTIVE = 1 << 2
 ACTION_FLAG_FRAME_SCOPED = 1 << 3
+
+# Total weight, in observations, of the background distribution mixed into every action model. It is
+# one fixed amount per (frame, action), shared by the outcomes that action is known to have.
+BACKGROUND_PSEUDOCOUNT = 0.05
+
+# from_object_frames names the action that senses a canonical path after that path.
+INSPECT_PREFIX = "inspect:"
 
 OUTCOME_FLAG_OTHER = 1 << 0
 OUTCOME_FLAG_ABSENT = 1 << 1
@@ -127,7 +135,6 @@ def _mmap_table(
     dtype: np.dtype[Any],
     *,
     expected_kind: int,
-    read_only: bool,
     verify_crc: bool,
 ) -> npt.NDArray[Any]:
     if not path.exists():
@@ -156,9 +163,14 @@ def _mmap_table(
             if (crc & 0xFFFFFFFF) != expected_crc:
                 raise StorageCorruptionError(f"CRC32 mismatch in {path}")
     if count == 0:
-        return np.zeros(0, dtype=dtype)
-    mode = "r" if read_only else "r+"
-    return np.memmap(path, dtype=dtype, mode=mode, offset=HEADER_BYTES, shape=(count,))
+        return _frozen(np.zeros(0, dtype=dtype))
+    # Published files are immutable and may be hard-linked into forks: never map them writable.
+    return np.memmap(path, dtype=dtype, mode="r", offset=HEADER_BYTES, shape=(count,))
+
+
+def _frozen(arr: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    arr.flags.writeable = False
+    return arr
 
 
 class HypothesisBeam:
@@ -166,12 +178,19 @@ class HypothesisBeam:
 
     Lives strictly outside the immutable mmap snapshot. Each hypothesis is a 16-byte
     HYPOTHESIS_DTYPE record (frame, pose, log_weight, history_id).
+
+    Capacity bounds the ``active`` hypotheses, not the hypothesis space: the best scoring ones are
+    admitted, and the others wait in a reserve. The reserve keeps its share of every posterior, so
+    leaving a hypothesis out never makes the admitted ones look more certain, and whoever reloads
+    the beam with updated ``hypotheses`` lets it back in once it scores well enough.
     """
 
-    def __init__(self, capacity: int = 64) -> None:
+    def __init__(self, capacity: int = 64, *, max_per_frame: int | None = None) -> None:
         if capacity <= 0:
             raise ValueError("capacity must be positive")
         self.capacity = int(capacity)
+        self.max_per_frame = max_per_frame  # admission quota once there are too many hypotheses
+        self._reserve = np.zeros(0, dtype=HYPOTHESIS_DTYPE)
         self._bufs: tuple[npt.NDArray[Any], npt.NDArray[Any]] = (
             np.zeros(self.capacity, dtype=HYPOTHESIS_DTYPE),
             np.zeros(self.capacity, dtype=HYPOTHESIS_DTYPE),
@@ -191,8 +210,18 @@ class HypothesisBeam:
     def count(self) -> int:
         return self._count
 
+    @property
+    def residual_mass(self) -> float:
+        """Posterior probability of the hypotheses that are not active."""
+        return float(np.sum(self._posterior_of_all()[self._count :]))
+
+    def hypotheses(self) -> npt.NDArray[Any]:
+        """Every hypothesis: the active ones, then the reserve."""
+        return np.concatenate([self.active, self._reserve]) if len(self._reserve) else self.active
+
     def clear(self) -> None:
         self._count = 0
+        self._reserve = self._reserve[:0]
 
     def load(
         self,
@@ -202,19 +231,37 @@ class HypothesisBeam:
         history_ids: npt.ArrayLike | None = None,
     ) -> None:
         f_arr = np.asarray(frames, dtype=np.uint32)
-        p_arr = np.asarray(poses, dtype=np.uint32)
-        lw_arr = np.asarray(log_weights, dtype=np.float32)
-        n = min(len(f_arr), self.capacity)
-        dst = self.scratch
-        dst["frame"][:n] = f_arr[:n]
-        dst["pose"][:n] = p_arr[:n]
-        dst["log_weight"][:n] = lw_arr[:n]
-        if history_ids is None:
-            dst["history_id"][:n] = np.arange(n, dtype=np.uint32)
+        records = np.empty(len(f_arr), dtype=HYPOTHESIS_DTYPE)
+        records["frame"] = f_arr
+        records["pose"] = poses
+        records["log_weight"] = log_weights
+        records["history_id"] = np.arange(len(f_arr)) if history_ids is None else history_ids
+        self._admit(records, self.capacity, self.max_per_frame)
+
+    def _admit(self, records: npt.NDArray[Any], keep: int, max_per_frame: int | None) -> None:
+        """Make the ``keep`` best records active, at most ``max_per_frame`` each; reserve the rest."""
+        n = len(records)
+        if n > keep:
+            chosen: list[int] = []
+            per_frame: dict[int, int] = {}
+            frames = records["frame"].tolist()
+            for idx in np.argsort(-records["log_weight"], kind="stable").tolist():
+                taken = per_frame.get(frames[idx], 0)
+                if max_per_frame is not None and taken >= max_per_frame:
+                    continue
+                per_frame[frames[idx]] = taken + 1
+                chosen.append(idx)
+                if len(chosen) == keep:
+                    break
+            waiting = np.ones(n, dtype=np.bool_)
+            waiting[chosen] = False
+            self._reserve = records[waiting]
+            records = records[chosen]
+            n = len(chosen)
         else:
-            dst["history_id"][:n] = np.asarray(history_ids, dtype=np.uint32)[:n]
-        self._active_idx = 1 - self._active_idx
-        self._count = n
+            self._reserve = self._reserve[:0]
+        self.scratch[:n] = records
+        self.commit_scratch(n)
 
     def commit_scratch(self, count: int) -> None:
         if count < 0 or count > self.capacity:
@@ -222,65 +269,50 @@ class HypothesisBeam:
         self._active_idx = 1 - self._active_idx
         self._count = count
 
-    def posterior(self) -> npt.NDArray[np.float64]:
-        if self._count == 0:
-            return np.zeros(0, dtype=np.float64)
-        lw = self.active["log_weight"].astype(np.float64, copy=False)
-        m = float(np.max(lw))
-        ex = np.exp(lw - m)
+    def _posterior_of_all(self) -> npt.NDArray[np.float64]:
+        lw = self.hypotheses()["log_weight"].astype(np.float64)
+        if len(lw) == 0:
+            return lw
+        ex = np.exp(lw - np.max(lw))
         total = float(np.sum(ex))
         if total <= 0.0 or not math.isfinite(total):
-            return np.full(self._count, 1.0 / self._count, dtype=np.float64)
+            return np.full(len(lw), 1.0 / len(lw), dtype=np.float64)
         return ex / total
 
+    def posterior(self) -> npt.NDArray[np.float64]:
+        """Probabilities of the active hypotheses; they sum to ``1 - residual_mass``."""
+        return self._posterior_of_all()[: self._count]
+
     def entropy(self) -> float:
-        p = self.posterior()
-        if len(p) == 0:
-            return 0.0
-        nz = p[p > 1e-15]
-        return float(-np.sum(nz * np.log2(nz)))
+        return _entropy_bits(self._posterior_of_all())
 
     def frame_posterior(self, num_frames: int) -> npt.NDArray[np.float64]:
+        """Exact probability of every frame, whether or not it is in the active beam."""
         fp = np.zeros(num_frames, dtype=np.float64)
-        if self._count == 0:
-            return fp
-        p = self.posterior()
-        frames = self.active["frame"]
-        np.add.at(fp, frames, p)
+        np.add.at(fp, self.hypotheses()["frame"], self._posterior_of_all())
         return fp
 
     def frame_entropy(self, num_frames: int) -> float:
-        fp = self.frame_posterior(num_frames)
-        nz = fp[fp > 1e-15]
-        if len(nz) == 0:
-            return 0.0
-        return float(-np.sum(nz * np.log2(nz)))
+        return _entropy_bits(self.frame_posterior(num_frames))
 
     def prune_with_diversity(self, max_keep: int, max_per_frame: int) -> None:
-        """Prune active beam into scratch buffer while enforcing per-frame diversity."""
-        n = self._count
-        if n <= max_keep:
-            return
-        cur = self.active
-        order = np.argsort(-cur["log_weight"], kind="stable")
-        dst = self.scratch
-        frame_counts: dict[int, int] = {}
-        kept = 0
-        for idx in order:
-            fid = int(cur["frame"][idx])
-            cnt = frame_counts.get(fid, 0)
-            if cnt >= max_per_frame:
-                continue
-            dst[kept] = cur[idx]
-            frame_counts[fid] = cnt + 1
-            kept += 1
-            if kept >= max_keep:
-                break
-        self.commit_scratch(kept)
+        """Shrink the active beam while enforcing per-frame diversity."""
+        if self._count > max_keep:
+            self._admit(self.hypotheses(), max_keep, max_per_frame)
 
 
-class ActionModelStore:
-    """Native mmap Stage 5 compiled action-outcome statistics store."""
+def _entropy_bits(p: npt.NDArray[np.float64]) -> float:
+    nz = p[p > 1e-15]
+    return float(-np.sum(nz * np.log2(nz))) if len(nz) else 0.0
+
+
+class ActionModelStore(MappedTables):
+    """Native mmap Stage 5 compiled action-outcome statistics store.
+
+    Tables opened from disk and all derived inference matrices are read-only arrays.
+    """
+
+    _tables = ("models", "outcomes")
 
     def __init__(
         self,
@@ -307,19 +339,23 @@ class ActionModelStore:
         self.action_to_id = {name: i for i, name in enumerate(self.action_names)}
         self.outcome_to_id = {name: i for i, name in enumerate(self.outcome_names)}
 
-        self._mmaps: list[np.memmap[Any, Any]] = []
-        for arr in (models, outcomes):
-            if isinstance(arr, np.memmap):
-                self._mmaps.append(arr)
-
         # Precompiled dense tensors for sub-100us vectorized EIG & hypothesis updates
         self._model_lookup: dict[tuple[int, int], int] = {}
         self.prob_matrix: npt.NDArray[np.float32] = np.zeros((0, 0, 0), dtype=np.float32)
         self.log_prob_matrix: npt.NDArray[np.float32] = np.zeros((0, 0, 0), dtype=np.float32)
         self.cond_entropy_bits: npt.NDArray[np.float32] = np.zeros((0, 0), dtype=np.float32)
+        # What each action is known to be able to produce, and that vocabulary's uniform distribution
+        self.action_vocabulary: npt.NDArray[np.bool_] = np.zeros((0, 0), dtype=np.bool_)
+        self.action_background: npt.NDArray[np.float32] = np.zeros((0, 0), dtype=np.float32)
         self.action_costs: npt.NDArray[np.float32] = np.zeros(0, dtype=np.float32)
         self.action_reliabilities: npt.NDArray[np.float32] = np.zeros(0, dtype=np.float32)
         self._build_fast_indices()
+        for matrix in (
+            self.prob_matrix, self.log_prob_matrix, self.cond_entropy_bits,
+            self.action_vocabulary, self.action_background,
+            self.action_costs, self.action_reliabilities,
+        ):
+            _frozen(matrix)
 
     def _build_fast_indices(self) -> None:
         nf = len(self.frame_names)
@@ -331,13 +367,14 @@ class ActionModelStore:
             self.prob_matrix = np.zeros((nf, na, no), dtype=np.float32)
             self.log_prob_matrix = np.zeros((nf, na, no), dtype=np.float32)
             self.cond_entropy_bits = np.zeros((nf, na), dtype=np.float32)
+            self.action_vocabulary = np.zeros((na, no), dtype=np.bool_)
+            self.action_background = np.zeros((na, no), dtype=np.float32)
             self.action_costs = np.ones(na, dtype=np.float32)
             self.action_reliabilities = np.full(na, 0.95, dtype=np.float32)
             return
 
-        # Default uniform fallback for unseen (frame, action) pairs
-        eps = 1e-4
-        probs = np.full((nf, na, no), eps, dtype=np.float32)
+        vocabulary = np.zeros((na, no), dtype=np.bool_)
+        observed: list[tuple[int, int, npt.NDArray[np.float64], int]] = []
         costs = np.ones(na, dtype=np.float32)
         rels = np.full(na, 0.95, dtype=np.float32)
         cost_seen = np.zeros(na, dtype=np.bool_)
@@ -356,16 +393,33 @@ class ActionModelStore:
             start = int(rec["outcomes_first"])
             cnt = int(rec["outcomes_count"])
             if cnt > 0:
-                probs[fid, aid, :] = eps
                 sl = self.outcomes[start : start + cnt]
-                oids = sl["id"].astype(np.intp)
-                valid = (oids >= 0) & (oids < no)
-                probs[fid, aid, oids[valid]] = np.maximum(sl["probability"][valid], eps)
+                sl = sl[sl["id"] < no]
+                row = np.zeros(no, dtype=np.float64)
+                np.add.at(row, sl["id"], sl["probability"])
+                total = float(np.sum(row))
+                if total > 0.0:
+                    vocabulary[aid] |= row > 0.0
+                    support = int(np.sum(sl["count"], dtype=np.int64))
+                    observed.append((fid, aid, row / total, max(1, support)))
 
-        # Normalize rows so every (frame, action) is a proper distribution
-        row_sums = np.sum(probs, axis=2, keepdims=True)
-        row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
-        probs /= row_sums
+        other_id = self.outcome_to_id.get("__OTHER__")
+        if other_id is not None:
+            vocabulary[:, other_id] = True
+        vocabulary[~np.any(vocabulary, axis=1)] = True
+        self.action_vocabulary = vocabulary
+        self.action_background = (vocabulary / np.sum(vocabulary, axis=1, keepdims=True)).astype(np.float32)
+
+        # A (frame, action) without observations keeps the uninformative background as it is.
+        probs = np.broadcast_to(self.action_background, (nf, na, no)).copy()
+        for fid, aid, row, support in observed:
+            if other_id is not None and row[other_id] > 0.0:
+                # What was folded away is some outcome this frame does not list; which one is unknown.
+                unlisted = vocabulary[aid] & (row == 0.0)
+                unlisted[other_id] = True
+                folded, row[other_id] = row[other_id], 0.0
+                row[unlisted] = folded / np.count_nonzero(unlisted)
+            probs[fid, aid] = self.smoothed(aid, row, support)
 
         self.prob_matrix = probs
         clipped = np.clip(probs, 1e-7, 1.0)
@@ -373,6 +427,33 @@ class ActionModelStore:
         self.cond_entropy_bits = (-np.sum(probs * np.log2(clipped), axis=2)).astype(np.float32)
         self.action_costs = costs
         self.action_reliabilities = rels
+
+    def smoothed(
+        self, action_id: int, distribution: npt.NDArray[np.float64], support: int
+    ) -> npt.NDArray[np.float64]:
+        """Mix an outcome distribution seen ``support`` times with the action's background.
+
+        The background weighs BACKGROUND_PSEUDOCOUNT observations in total. Outcomes that belong to
+        other actions get none of it, so a growing brain does not dilute what is already learned.
+        """
+        prior = BACKGROUND_PSEUDOCOUNT * self.action_background[action_id].astype(np.float64)
+        return (support * distribution + prior) / (support + BACKGROUND_PSEUDOCOUNT)
+
+    def outcome_column(self, action_id: int, outcome_id: int | None) -> int | None:
+        """The ``prob_matrix`` column that predicts an outcome of an action.
+
+        An outcome this action is not known to have is predicted by ``__OTHER__``. Without that
+        entry the models say nothing about it, and the result is None.
+        """
+        if not 0 <= action_id < self.num_actions:
+            return None
+        if (
+            outcome_id is not None
+            and 0 <= outcome_id < self.num_outcomes
+            and self.action_vocabulary[action_id, outcome_id]
+        ):
+            return outcome_id
+        return self.outcome_to_id.get("__OTHER__")
 
     @classmethod
     def empty(cls) -> Self:
@@ -411,14 +492,12 @@ class ActionModelStore:
             d / "action_model.bin",
             ACTION_MODEL_DTYPE,
             expected_kind=1,
-            read_only=read_only,
             verify_crc=verify_crc,
         )
         outcomes = _mmap_table(
             d / "action_outcome.bin",
             OUTCOME_DTYPE,
             expected_kind=2,
-            read_only=read_only,
             verify_crc=verify_crc,
         )
         return cls(
@@ -433,6 +512,7 @@ class ActionModelStore:
         )
 
     def save(self, directory: str | Path) -> dict[str, int]:
+        self._require_open()
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         sizes: dict[str, int] = {}
@@ -454,14 +534,7 @@ class ActionModelStore:
         fsync_file(tmp)
         tmp.replace(meta_path)
         sizes["action_models.json"] = len(data)
-        self.directory = d
         return sizes
-
-    def close(self) -> None:
-        for mm in self._mmaps:
-            if mm._mmap is not None:
-                mm._mmap.close()
-        self._mmaps.clear()
 
     @property
     def num_frames(self) -> int:
@@ -588,7 +661,11 @@ class ActionModelStore:
         default_reliability: float = 0.95,
         max_outcomes_per_action: int = 16,
     ) -> Self:
-        """Compile an ActionModelStore directly from a Stage 4 ObjectFrameStore."""
+        """Compile an ActionModelStore directly from a Stage 4 ObjectFrameStore.
+
+        A frame without observations at a pose gets no model for that action. Not having looked is
+        not the same as having seen nothing there.
+        """
         frame_names: list[str] = []
         action_names: list[str] = []
         action_to_id: dict[str, int] = {}
@@ -616,7 +693,7 @@ class ActionModelStore:
             frec = object_frames.get_frame(fid)
             frame_names.append(frec.concept)
             for pose in object_frames.frame_poses(fid):
-                action_name = f"inspect:{pose.canonical_path}"
+                action_name = f"{INSPECT_PREFIX}{pose.canonical_path}"
                 aid = intern_action(action_name)
                 emits = object_frames.predict_emissions(pose.pose_id, use_dependencies=False)
                 if not emits:
@@ -626,12 +703,6 @@ class ActionModelStore:
                     feat_name = object_frames.features[em.feature_id] if 0 <= em.feature_id < len(object_frames.features) else f'feat_{em.feature_id}'
                     oid = intern_outcome(feat_name)
                     bucket[oid] = bucket.get(oid, 0) + max(1, int(em.count))
-
-        # For frames that do not have a given pose action, mark "none" as observed
-        for fid in range(len(frame_names)):
-            for aid in range(len(action_names)):
-                if (fid, aid) not in counts:
-                    counts[(fid, aid)] = {0: 5}
 
         cost_map = {
             aid: float((action_costs or {}).get(aname, default_cost))

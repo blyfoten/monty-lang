@@ -21,12 +21,13 @@ import json
 import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import TypeVar
 
 import numpy as np
 import numpy.typing as npt
 
 from monty_lang.storage.metadata import StorageCorruptionError, fsync_file
+from monty_lang.storage.sidecar import MappedTables
 
 ROLE_BINDING_VERSION = 1
 DEFAULT_SDR_BITS = 65_536
@@ -68,8 +69,10 @@ def _as_bits(active_bits: npt.ArrayLike, sdr_bits: int) -> npt.NDArray[np.uint16
     return arr.astype(_U16, copy=False)
 
 
-class RolePermutationTable:
+class RolePermutationTable(MappedTables):
     """Memory-mapped forward and inverse sparse permutation tables for SDR role binding."""
+
+    _tables = ("permutations", "inverse_permutations")
 
     def __init__(
         self,
@@ -109,16 +112,21 @@ class RolePermutationTable:
         seed: int = DEFAULT_SEED,
     ) -> RolePermutationTable:
         """Deterministically generate and persist mmap permutation tables in directory."""
+        cls.in_memory(sdr_bits=sdr_bits, n_roles=n_roles, seed=seed).save(directory)
+        return cls.open(directory)
+
+    def save(self, directory: str | Path) -> Path:
+        """Write both tables and their manifest into directory."""
+        self._require_open()
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
-        fwd, inv = _generate_permutations(sdr_bits, n_roles, seed)
 
         fwd_path = root / _FWD_FILE
         inv_path = root / _INV_FILE
         meta_path = root / _META_FILE
 
-        fwd_bytes = np.ascontiguousarray(fwd, dtype=_U16).tobytes()
-        inv_bytes = np.ascontiguousarray(inv, dtype=_U16).tobytes()
+        fwd_bytes = np.ascontiguousarray(self.permutations, dtype=_U16).tobytes()
+        inv_bytes = np.ascontiguousarray(self.inverse_permutations, dtype=_U16).tobytes()
 
         fwd_tmp = fwd_path.with_suffix(".tmp")
         inv_tmp = inv_path.with_suffix(".tmp")
@@ -131,9 +139,9 @@ class RolePermutationTable:
 
         meta = {
             "format_version": ROLE_BINDING_VERSION,
-            "sdr_bits": int(sdr_bits),
-            "n_roles": int(n_roles),
-            "seed": int(seed),
+            "sdr_bits": self.sdr_bits,
+            "n_roles": self.n_roles,
+            "seed": self.seed,
             "crc32_fwd": zlib.crc32(fwd_bytes) & 0xFFFFFFFF,
             "crc32_inv": zlib.crc32(inv_bytes) & 0xFFFFFFFF,
         }
@@ -143,7 +151,7 @@ class RolePermutationTable:
         fwd_tmp.replace(fwd_path)
         inv_tmp.replace(inv_path)
         meta_tmp.replace(meta_path)
-        return cls.open(root)
+        return root
 
     @classmethod
     def open(cls, directory: str | Path, *, verify_crc: bool = False) -> RolePermutationTable:
@@ -186,18 +194,6 @@ class RolePermutationTable:
             and (root / _FWD_FILE).exists()
             and (root / _INV_FILE).exists()
         )
-
-    def close(self) -> None:
-        for arr in (self.permutations, self.inverse_permutations):
-            mm = getattr(arr, "_mmap", None)
-            if mm is not None:
-                mm.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
     def _check_role(self, role_id: int) -> int:
         rid = int(role_id)

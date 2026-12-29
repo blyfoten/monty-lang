@@ -10,6 +10,10 @@ Compaction (run by NREM sleep, or automatically): rolls to a fresh log, merges t
 with the base into a new segment directory while reads and writes continue, then publishes it by
 atomically replacing ``manifest.json``. The manifest is the only source of truth, so a crash at any
 point leaves either the old state or the new one; leftovers are removed on the next open.
+
+Sidecars (role permutations, event frames, object frames, action models) are published the same way:
+each save writes a new immutable generation directory, and the manifest names the active one. See
+:mod:`monty_lang.storage.sidecar`.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Self
 
@@ -81,8 +86,18 @@ from monty_lang.storage.segment import (
     SegmentWriter,
     make_key,
 )
+from monty_lang.storage.sidecar import (
+    GenerationPin,
+    Sidecar,
+    SidecarGenerations,
+    copy_flat_files,
+)
 from monty_lang.storage.synapses import Synapse, Synapses
-from monty_lang.storage.typed_synapses import TypedSynapses
+from monty_lang.storage.typed_synapses import (
+    MAX_RELATION_ID,
+    TypedSynapses,
+    check_relation_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +123,26 @@ _SDR_CANDIDATES = 512
 _MERGE_ROWS = 8192
 _SOURCE = "\x1f"  # prefix of alias entries that hold a corpus source key
 _NAME, _EXTRA, _TACTILE = "@name", "@extra", "@tactile"
+
+
+_SIDECARS: dict[str, type[Sidecar]] = {
+    "role_binding": RolePermutationTable,
+    "event_frames": EventFrameStore,
+    "object_frames": ObjectFrameStore,
+    "action_models": ActionModelStore,
+}
+
+
+class _Attached(NamedTuple):
+    """A sidecar in use. ``saved`` is False while the object itself was never persisted."""
+
+    handle: Any
+    saved: bool
+    sources: dict[str, str]  # generations of other sidecars it was compiled from
+
+    @property
+    def unsaved(self) -> bool:
+        return not self.saved or getattr(self.handle, "has_unsaved", False)
 
 
 class SearchHit(NamedTuple):
@@ -196,11 +231,10 @@ class CorticalStore:
         self._ops: list[Op] = []
         self._blob = bytearray()
         self._log: HotLog | None = None
-        self._role_binding: RolePermutationTable | None = None
-        self._event_frames: EventFrameStore | None = None
-        self._object_frames: ObjectFrameStore | None = None
-        self._action_models: ActionModelStore | None = None
-        # Tests set this to interrupt compaction at a named step.
+        self._generations = SidecarGenerations(self.path, sync=self._sync)
+        self._attached: dict[str, _Attached] = {}  # sidecars opened or set so far
+        self._pin: GenerationPin | None = None  # what a read-only snapshot still needs on disk
+        # Tests set this to interrupt compaction or sidecar publication at a named step.
         self._fault_hook: Callable[[str], None] = lambda step: None
 
         self._lock_fd = None if read_only else _lock_file(self.path / "LOCK")
@@ -314,6 +348,8 @@ class CorticalStore:
 
     def _load(self) -> None:
         manifest = self._read_manifest(self.path)
+        # Sidecars open lazily, so a snapshot reserves its generations now.
+        pin = self._generations.pin(manifest.get("sidecars", {})) if self.read_only else None
         name = manifest["segment"]
         segment = Segment(self._segments_dir / name, self.encoder) if name else None
         first = int(manifest["first_log"])
@@ -336,8 +372,14 @@ class CorticalStore:
                 self._log = HotLog(self.path / _log_name(self._log_number), sync=self._sync)
                 if self._log.size > end:
                     self._log.truncate(end)  # a frame cut short by a crash
+            for sidecar in list(self._attached):
+                if self._sidecar_generation(sidecar) != manifest.get("sidecars", {}).get(sidecar):
+                    del self._attached[sidecar]
             self._manifest = manifest
             self._swap(*state, hot)
+            if self._pin is not None:
+                self._pin.release()
+            self._pin = pin
 
     @staticmethod
     def _replay(hot: Overlay, ops: list[Op], data: Any, number: int, offset: int) -> None:
@@ -390,6 +432,8 @@ class CorticalStore:
         for entry in self.path.glob("hot_*.log"):
             if int(entry.stem.removeprefix("hot_")) < self._manifest["first_log"]:
                 entry.unlink(missing_ok=True)
+        for name in _SIDECARS:
+            self._generations.collect(name, self._sidecar_generation(name))
 
     def _release_lock(self) -> None:
         if self._lock_fd is not None:
@@ -410,18 +454,10 @@ class CorticalStore:
                 self._delta = DeltaBuffer(1)
             if self._log is not None:
                 self._log.close()
-            if self._role_binding is not None:
-                self._role_binding.close()
-                self._role_binding = None
-            if self._event_frames is not None:
-                self._event_frames.close()
-                self._event_frames = None
-            if self._object_frames is not None:
-                self._object_frames.close()
-                self._object_frames = None
-            if self._action_models is not None:
-                self._action_models.close()
-                self._action_models = None
+            self._attached.clear()  # callers may still read handles they hold
+            if self._pin is not None:
+                self._pin.release()
+                self._pin = None
             self._release_lock()
 
     def __enter__(self) -> Self:
@@ -853,57 +889,147 @@ class CorticalStore:
         """The matrix that binds Level-2 schema columns to their slots and instances."""
         return self._hot.hierarchy
 
+    # -- sidecars ------------------------------------------------------------------------------
+
+    def _sidecar_generation(self, name: str) -> str | None:
+        """Active generation in this handle's manifest; ``None`` if absent or legacy flat files."""
+        found = self._manifest.get("sidecars", {}).get(name)
+        return None if found is None else str(found)
+
+    def _sidecar(self, name: str) -> Any:
+        """The sidecar in use, opened on first access from this handle's own snapshot."""
+        attached = self._attached.get(name)
+        if attached is None:
+            with self._write_lock:
+                attached = self._attached.get(name)
+                if attached is None:
+                    if self._closed:
+                        raise StorageError("The cortical store is closed.")
+                    attached = self._attached[name] = self._open_sidecar(name)
+        return attached.handle
+
+    def _open_sidecar(self, name: str) -> _Attached:
+        kind, active = _SIDECARS[name], self._sidecar_generation(name)
+        directory = self._generations.locate(name, active, kind)
+        if directory is not None:
+            handle = kind.open(directory)
+        elif kind is RolePermutationTable:
+            handle = RolePermutationTable.in_memory(sdr_bits=self.encoder.sdr_bits)
+            if not self.read_only:
+                self._publish_sidecar(name, handle)
+                return self._attached[name]
+        else:
+            handle = kind.empty()  # type: ignore[attr-defined]
+        handle.read_only = self.read_only
+        return _Attached(handle, True, self._manifest.get("sidecar_sources", {}).get(name, {}))
+
+    def _require_writable(self, action: str) -> None:
+        if self.read_only:
+            raise PermissionError(f"Cannot {action} on a read-only CorticalStore")
+        if self._closed:
+            raise StorageError("The cortical store is closed.")
+
+    def _set_sidecar(
+        self, name: str, handle: Any, *, persist: bool, sources: dict[str, str] | None = None
+    ) -> None:
+        self._require_writable(f"set {name}")
+        with self._write_lock:
+            if sources is None:  # attaching the current object again does not change its origin
+                current = self._attached.get(name)
+                same = current is not None and current.handle is handle
+                sources = current.sources if same and current is not None else {}
+            if persist:
+                self._publish_sidecar(name, handle, sources)
+            else:
+                current = self._attached.get(name)
+                if current is None or current.handle is not handle:
+                    self._attached[name] = _Attached(handle, False, sources)
+
+    def _save_sidecar(self, name: str) -> Path:
+        self._require_writable(f"save {name}")
+        with self._write_lock:
+            handle = self._sidecar(name)
+            return self._publish_sidecar(name, handle, self._attached[name].sources)
+
+    def _publish_sidecar(
+        self, name: str, handle: Any, sources: dict[str, str] | None = None
+    ) -> Path:
+        """Make the contents of ``handle`` the active generation and return its directory.
+
+        The current sidecar stays in use, on disk and in memory, until the new one is durable,
+        verified, open, and named by the manifest. It is then released but never unmapped.
+        """
+        self._require_writable(f"save {name}")
+        kind, sources = _SIDECARS[name], dict(sources or {})
+        with self._write_lock:
+            generation = self._generations.write(
+                name, handle.save, kind,
+                after=self._sidecar_generation(name), fault_hook=self._fault_hook,
+            )
+            directory = self.path / name / generation
+            fresh = kind.open(directory)
+            fresh.read_only = False
+            manifest = _with_sidecar(self._manifest, name, generation, sources)
+            _write_atomically(
+                self.path / MANIFEST, json.dumps(manifest, indent=2), sync=self._sync
+            )
+            self._manifest = manifest
+            retired = self._attached.get(name)
+            self._attached[name] = _Attached(fresh, True, sources)
+            if retired is not None:
+                retired.handle.read_only = True  # a late write to it would be lost silently
+            self._fault_hook("sidecar_published")
+            self._generations.collect(name, generation)
+        return directory
+
+    def flush(self) -> None:
+        """Persist sidecar state that lives only in memory, such as newly instantiated events.
+
+        Everything else is already durable when its transaction returns.
+        """
+        with self._write_lock:
+            for name, attached in list(self._attached.items()):
+                if attached.unsaved:
+                    self._publish_sidecar(name, attached.handle, attached.sources)
+
     # -- Stage 3: role binding & event frames --------------------------------------------------
 
     @property
     def role_binding(self) -> RolePermutationTable:
         """Stage 3 sparse permutation role-binding mmap tables matching this store SDR space."""
-        if self._role_binding is None:
-            rb_dir = self.path / "role_binding"
-            if RolePermutationTable.exists(rb_dir):
-                self._role_binding = RolePermutationTable.open(rb_dir)
-            elif not self.read_only:
-                self._role_binding = RolePermutationTable.create(
-                    rb_dir, sdr_bits=self.encoder.sdr_bits
-                )
-            else:
-                self._role_binding = RolePermutationTable.in_memory(
-                    sdr_bits=self.encoder.sdr_bits
-                )
-        return self._role_binding
+        return self._sidecar("role_binding")  # type: ignore[no-any-return]
+
+    def set_role_binding(self, rb_table: RolePermutationTable, *, persist: bool = True) -> None:
+        """Attach role permutation tables and optionally publish them as a new generation."""
+        if rb_table.sdr_bits != self.encoder.sdr_bits:
+            raise ValueError(
+                f"Role binding has {rb_table.sdr_bits} SDR bits; the store has "
+                f"{self.encoder.sdr_bits}."
+            )
+        self._set_sidecar("role_binding", rb_table, persist=persist)
 
     @property
     def event_frames(self) -> EventFrameStore:
         """Stage 3 native mmap event-frame, construction, alignment, and instance store."""
-        if self._event_frames is None:
-            ef_dir = self.path / "event_frames"
-            if EventFrameStore.exists(ef_dir):
-                self._event_frames = EventFrameStore.open(ef_dir, read_only=self.read_only)
-            else:
-                self._event_frames = EventFrameStore.empty()
-                self._event_frames.read_only = self.read_only
-        return self._event_frames
+        return self._sidecar("event_frames")  # type: ignore[no-any-return]
 
     def set_event_frames(self, ef_store: EventFrameStore, *, persist: bool = True) -> None:
-        """Attach a consolidated EventFrameStore and optionally persist to mmap files."""
-        if self._event_frames is not None:
-            self._event_frames.close()
-        if persist and not self.read_only:
-            ef_dir = self.path / "event_frames"
-            ef_store.save(ef_dir)
-            self._event_frames = EventFrameStore.open(ef_dir, read_only=False)
-        else:
-            self._event_frames = ef_store
+        """Replace all event frames and events, optionally publishing them as a new generation."""
+        self._set_sidecar("event_frames", ef_store, persist=persist)
+
+    def reconsolidate_event_frames(
+        self, definitions: EventFrameStore, *, persist: bool = True
+    ) -> None:
+        """Replace the learned frames and constructions but keep every event, under the same ID."""
+        self._require_writable("reconsolidate event frames")
+        with self._write_lock:
+            if self.event_frames.num_instances:
+                definitions = definitions.with_events_of(self.event_frames)
+            self.set_event_frames(definitions, persist=persist)
 
     def save_event_frames(self) -> Path:
-        """Persist hot event-frame instances to native mmap files."""
-        if self.read_only:
-            raise PermissionError("Cannot save event frames on a read-only CorticalStore")
-        ef_dir = self.path / "event_frames"
-        self.event_frames.save(ef_dir)
-        self._event_frames.close()
-        self._event_frames = EventFrameStore.open(ef_dir, read_only=False)
-        return ef_dir
+        """Publish hot event-frame instances as a new generation and return its directory."""
+        return self._save_sidecar("event_frames")
 
     def instantiate_event(
         self,
@@ -914,13 +1040,15 @@ class CorticalStore:
         time_id: str = "",
         place_id: str = "",
     ) -> int:
-        return self.event_frames.instantiate_event(
-            pattern,
-            slot_entities,
-            evidence_id=evidence_id,
-            time_id=time_id,
-            place_id=place_id,
-        )
+        """Add one event. It is durable after :meth:`flush` or :meth:`save_event_frames`."""
+        with self._write_lock:  # so that a concurrent save cannot retire the frames midway
+            return self.event_frames.instantiate_event(
+                pattern,
+                slot_entities,
+                evidence_id=evidence_id,
+                time_id=time_id,
+                place_id=place_id,
+            )
 
     def query_event_role(
         self,
@@ -948,72 +1076,48 @@ class CorticalStore:
     ) -> InstanceComparison:
         return self.event_frames.compare_event_instances(instance_a, instance_b)
 
+    # -- Stages 4 and 5: object frames & action models -----------------------------------------
 
     @property
     def object_frames(self) -> ObjectFrameStore:
         """Stage 4 native mmap object-centric reference-frame store."""
-        if self._object_frames is None:
-            of_dir = self.path / "object_frames"
-            if ObjectFrameStore.exists(of_dir):
-                self._object_frames = ObjectFrameStore.open(of_dir, read_only=self.read_only)
-            else:
-                self._object_frames = ObjectFrameStore.empty()
-                self._object_frames.read_only = self.read_only
-        return self._object_frames
+        return self._sidecar("object_frames")  # type: ignore[no-any-return]
 
     def set_object_frames(self, of_store: ObjectFrameStore, *, persist: bool = True) -> None:
-        """Attach a consolidated ObjectFrameStore and optionally persist to mmap files."""
-        if self._object_frames is not None:
-            self._object_frames.close()
-        if persist and not self.read_only:
-            of_dir = self.path / "object_frames"
-            of_store.save(of_dir)
-            self._object_frames = ObjectFrameStore.open(of_dir, read_only=False)
-        else:
-            self._object_frames = of_store
+        """Attach consolidated object frames and optionally publish them as a new generation."""
+        self._set_sidecar("object_frames", of_store, persist=persist)
 
     def save_object_frames(self) -> Path:
-        """Persist object-centric reference frames to native mmap files."""
-        if self.read_only:
-            raise PermissionError("Cannot save object frames on a read-only CorticalStore")
-        of_dir = self.path / "object_frames"
-        self.object_frames.save(of_dir)
-        self._object_frames.close()
-        self._object_frames = ObjectFrameStore.open(of_dir, read_only=False)
-        return of_dir
+        """Publish object-centric reference frames and return the generation directory."""
+        return self._save_sidecar("object_frames")
 
     @property
     def action_models(self) -> ActionModelStore:
         """Stage 5 native mmap compiled action-outcome statistics store."""
-        if self._action_models is None:
-            am_dir = self.path / "action_models"
-            if ActionModelStore.exists(am_dir):
-                self._action_models = ActionModelStore.open(am_dir, read_only=self.read_only)
-            else:
-                self._action_models = ActionModelStore.empty()
-                self._action_models.read_only = self.read_only
-        return self._action_models
+        return self._sidecar("action_models")  # type: ignore[no-any-return]
 
-    def set_action_models(self, am_store: ActionModelStore, *, persist: bool = True) -> None:
-        """Attach a compiled ActionModelStore and optionally persist to mmap files."""
-        if self._action_models is not None:
-            self._action_models.close()
-        if persist and not self.read_only:
-            am_dir = self.path / "action_models"
-            am_store.save(am_dir)
-            self._action_models = ActionModelStore.open(am_dir, read_only=False)
-        else:
-            self._action_models = am_store
+    def set_action_models(
+        self,
+        am_store: ActionModelStore,
+        *,
+        persist: bool = True,
+        compiled_from: ObjectFrameStore | None = None,
+    ) -> None:
+        """Attach compiled action models and optionally publish them as a new generation.
+
+        The manifest records the generation of ``compiled_from`` if it is the active one.
+        """
+        sources = None
+        frames = self._attached.get("object_frames")
+        generation = self._sidecar_generation("object_frames")
+        if compiled_from is not None:
+            active = frames is not None and frames.saved and frames.handle is compiled_from
+            sources = {"object_frames": generation} if active and generation is not None else {}
+        self._set_sidecar("action_models", am_store, persist=persist, sources=sources)
 
     def save_action_models(self) -> Path:
-        """Persist Stage 5 action models to native mmap files."""
-        if self.read_only:
-            raise PermissionError("Cannot save action models on a read-only CorticalStore")
-        am_dir = self.path / "action_models"
-        self.action_models.save(am_dir)
-        self._action_models.close()
-        self._action_models = ActionModelStore.open(am_dir, read_only=False)
-        return am_dir
+        """Publish Stage 5 action models and return the generation directory."""
+        return self._save_sidecar("action_models")
 
     def lookup_object_pose(self, frame_id: int, pose_id: int) -> PoseRecord | None:
         return self.object_frames.lookup_pose(frame_id, pose_id)
@@ -1066,9 +1170,17 @@ class CorticalStore:
         return None if info is None else str(info.get("label", f"rel_{rel_id}"))
 
     def _resolve_typed_relation(self, relation: str | int) -> int | None:
-        if isinstance(relation, int):
-            return relation if str(relation) in self._hot.typed_relations or relation >= 0 else None
-        return self.typed_relation_id(relation)
+        if isinstance(relation, str):
+            return self.typed_relation_id(relation)
+        return check_relation_id(relation)
+
+    def _next_typed_relation_id(self) -> int:
+        """The ID after the highest registered one, else the lowest free one."""
+        used = {int(k) for k in self._hot.typed_relations}
+        following = max(used, default=-1) + 1
+        if following > MAX_RELATION_ID:
+            following = next(i for i in range(following + 1) if i not in used)
+        return check_relation_id(following)
 
     def register_typed_relation(
         self,
@@ -1086,10 +1198,13 @@ class CorticalStore:
             if existing is not None:
                 rid = existing
             elif rel_id is not None:
-                rid = int(rel_id)
+                rid = check_relation_id(rel_id)
+                if (owner := self._hot.typed_relations.get(str(rid))) is not None:
+                    raise ValueError(
+                        f"Typed relation ID {rid} already belongs to {owner.get('label')!r}."
+                    )
             else:
-                used = [int(k) for k in self._hot.typed_relations]
-                rid = (max(used) + 1) if used else 0
+                rid = self._next_typed_relation_id()
             info: dict[str, Any] = {
                 "id": rid,
                 "label": label,
@@ -1110,14 +1225,17 @@ class CorticalStore:
         """Bulk-write typed synapses (source, relation, target, weight, support).
 
         Both endpoints must exist; unknown endpoints and self-loops are skipped. String relations
-        not yet registered are registered automatically.
+        not yet registered are registered automatically. An invalid numeric relation ID raises
+        ``ValueError`` before anything is written.
         """
         written = 0
-        rows = list(edges)
+        rows = [
+            (source, rel if isinstance(rel, str) else check_relation_id(rel), *rest)
+            for source, rel, *rest in edges
+        ]
         for start in range(0, len(rows), chunk):
             with self.transaction():
                 hot = self._hot
-                next_rid = (max((int(k) for k in hot.typed_relations), default=-1)) + 1
                 for source, rel, target, weight, support in rows[start : start + chunk]:
                     a, b = hot.id_of(source), hot.id_of(target)
                     if a is None or b is None or a == b:
@@ -1127,8 +1245,7 @@ class CorticalStore:
                     else:
                         rid_opt = hot.typed_relation_ids.get(rel)
                         if rid_opt is None:
-                            rid = next_rid
-                            next_rid += 1
+                            rid = self._next_typed_relation_id()
                             self._do(
                                 "trel",
                                 rid,
@@ -1150,7 +1267,7 @@ class CorticalStore:
                         continue
                     merged_w = max(w, old.weight) if old is not None else w
                     merged_sup = max(sup, old.support) if old is not None else sup
-                    self._do("tsyn", a, rid, b, merged_w, merged_sup, 0)
+                    self._do("tsyn", a, rid, b, merged_w, merged_sup, old.flags if old else 0)
                     written += 1
         return written
 
@@ -1876,6 +1993,8 @@ class CorticalStore:
             "synapses_mb": round(self._disk_bytes("synapses_*") / 1e6, 2),
             "typed_synapses_mb": round(self._disk_bytes("typed_*") / 1e6, 2),
             "traces_mb": round(self._disk_bytes("trace*") / 1e6, 2),
+            "sidecars": dict(self._manifest.get("sidecars", {})),
+            "sidecar_sources": dict(self._manifest.get("sidecar_sources", {})),
             "encoder": asdict(self.encoder),
             "last_compaction_error": (
                 str(self.last_compaction_error) if self.last_compaction_error else None
@@ -1894,8 +2013,9 @@ class CorticalStore:
     def fork(self, destination: str | Path) -> Path:
         """Create an independent copy-on-write fork in a new directory.
 
-        Mapped segment files are immutable, so the fork hard-links them (or copies them across
-        filesystems) and copies only the small manifest and hot log.
+        Segments and sidecar generations are immutable, so the fork hard-links them (or copies them
+        across filesystems) and copies only the small manifest and hot log. Live sidecar state that
+        was not saved yet, such as new events, is written into the fork.
         """
         dest = Path(destination)
         if dest.exists():
@@ -1916,11 +2036,9 @@ class CorticalStore:
                 for entry in self.path.glob("hot_*.log"):
                     if int(entry.stem.removeprefix("hot_")) >= self._manifest["first_log"]:
                         shutil.copyfile(entry, tmp / entry.name)
-                shutil.copyfile(self.path / MANIFEST, tmp / MANIFEST)
-                for sub in ("role_binding", "event_frames", "object_frames", "action_models"):
-                    src_sub = self.path / sub
-                    if src_sub.is_dir():
-                        shutil.copytree(src_sub, tmp / sub, copy_function=_link_or_copy)
+                # This handle's manifest, not the one on disk: a reader forks its own snapshot.
+                manifest = self._fork_sidecars(SidecarGenerations(tmp, sync=self._sync))
+                _write_atomically(tmp / MANIFEST, json.dumps(manifest, indent=2), sync=self._sync)
             if self._sync:
                 for entry in tmp.rglob("*"):
                     fsync_file(entry)
@@ -1931,6 +2049,37 @@ class CorticalStore:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
         return dest
+
+    def _fork_sidecars(self, target: SidecarGenerations) -> dict[str, Any]:
+        """Give ``target`` every active sidecar and return the manifest that names them."""
+        manifest = dict(self._manifest)
+        for name, kind in _SIDECARS.items():
+            attached = self._attached.get(name)
+            active = self._sidecar_generation(name)
+            source = self._generations.locate(name, active, kind)
+            if attached is not None and attached.unsaved:
+                generation = target.write(name, attached.handle.save, kind, after=active)
+                manifest = _with_sidecar(manifest, name, generation, attached.sources)
+            elif source is not None and active is not None:
+                shutil.copytree(source, target.root / name / active, copy_function=_link_or_copy)
+            elif source is not None:
+                generation = target.write(name, partial(copy_flat_files, source), kind)
+                manifest = _with_sidecar(manifest, name, generation, {})
+        return manifest
+
+
+def _with_sidecar(
+    manifest: dict[str, Any], name: str, generation: str, sources: dict[str, str]
+) -> dict[str, Any]:
+    """``manifest`` with another active generation of one sidecar."""
+    origins = {k: v for k, v in manifest.get("sidecar_sources", {}).items() if k != name}
+    if sources:
+        origins[name] = dict(sources)
+    return {
+        **manifest,
+        "sidecars": {**manifest.get("sidecars", {}), name: generation},
+        "sidecar_sources": origins,
+    }
 
 
 def _link_or_copy(source: str, target: str) -> None:

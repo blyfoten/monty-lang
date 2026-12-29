@@ -216,12 +216,12 @@ def test_cortical_store_and_brain_stage5_integration_and_fork(tmp_path: Path) ->
         brain.consolidate_object_frames(exemplars, persist=True)
         am = brain.compile_action_models(persist=True)
         assert am.num_frames == 2
-        assert ActionModelStore.exists(brain_dir / "action_models")
+        assert ActionModelStore.exists(brain_dir / "action_models" / "gen-000001")
 
         # Fork must preserve action_models
         fork_dir = tmp_path / "brain_fork"
         store.fork(fork_dir)
-        assert ActionModelStore.exists(fork_dir / "action_models")
+        assert ActionModelStore.exists(fork_dir / "action_models" / "gen-000001")
 
         # Closed-loop recognition through CorticalBrain.recognize_active
         env = HiddenObjectEnv()

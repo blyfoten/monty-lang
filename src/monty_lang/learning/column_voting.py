@@ -14,14 +14,21 @@ Implements Astra Section 7 (Multi-Column Voting):
       minimization (0 LLMs).
     - Explicit separation of "column has evidence against H" vs "column did not
       evaluate H" (neutral vote = 0 contribution).
-    - Extrinsic lateral messaging (Astra 7.5) excluding each column's own local
-      evidence, capped at 1-3 rounds to prevent recurrent overconfidence.
+    - Extrinsic lateral messages (Astra 7.5) that tell each column what its peers
+      jointly believe, excluding its own evidence.
+
+Invariant: every column's evidence enters the pooled posterior exactly once, with
+weight w_c, whatever the number of rounds. The columns are independent sources about
+one shared hypothesis, so belief propagation between them has converged after one
+exchange: a message contains only evidence that is already in the pool. Pooling a
+column again after it has listened to its peers would count them twice, which merely
+sharpens P to a power of P.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -65,6 +72,8 @@ class VotingResult:
     log_scores: dict[str, float]
     column_votes: dict[str, ColumnVote] = field(default_factory=dict)
     rounds: int = 1
+    # Column name -> what the other columns and the base prior say (log scores, own part excluded).
+    lateral_messages: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 class _BaseCountColumn:
@@ -102,8 +111,6 @@ class _BaseCountColumn:
         self,
         obs: MultiModalObservation,
         candidates: Sequence[str],
-        *,
-        extrinsic_prior: Mapping[str, float] | None = None,
     ) -> ColumnVote:
         feats = self._extract_features(obs)
         matched_feats = [f for f in feats if f in self._vocab]
@@ -139,8 +146,7 @@ class _BaseCountColumn:
                 ll += math.log((bucket.get(f, 0) + alpha) / denom)
             # Normalize by feature count^0.5 to prevent long inputs from saturating single-column logits
             scale = 1.0 / math.sqrt(max(1, len(matched_feats)))
-            ext = float(extrinsic_prior.get(h, 0.0)) if extrinsic_prior else 0.0
-            log_post[h] = lp + ll * scale + 0.15 * ext
+            log_post[h] = lp + ll * scale
 
         if log_post:
             m = max(log_post.values())
@@ -295,7 +301,10 @@ class CalibratedColumnVoter:
         *,
         rounds: int | None = None,
     ) -> VotingResult:
-        """Run calibrated log-pooling with optional bounded extrinsic lateral messaging."""
+        """Run calibrated log-pooling, with lateral messages from the second round on.
+
+        Further rounds inform the columns, not the pool: the posterior is that of one round.
+        """
         cands = list(candidates)
         if not cands:
             raise ValueError("candidates must be non-empty")
@@ -303,12 +312,10 @@ class CalibratedColumnVoter:
         n_rounds = min(self.max_lateral_rounds, max(1, rounds if rounds is not None else 1))
         votes = [col.vote(obs, cands) for col in self.columns]
 
-        for _ in range(1, n_rounds):
-            next_votes: list[ColumnVote] = []
-            for ci, col in enumerate(self.columns):
-                ext = self.compute_extrinsic_message(votes, ci, cands)
-                next_votes.append(col.vote(obs, cands, extrinsic_prior=ext))
-            votes = next_votes
+        messages = {
+            col.name: self.compute_extrinsic_message(votes, ci, cands)
+            for ci, col in enumerate(self.columns)
+        } if n_rounds > 1 else {}
 
         log_scores: dict[str, float] = {}
         for h in cands:
@@ -329,6 +336,7 @@ class CalibratedColumnVoter:
             log_scores=log_scores,
             column_votes={v.column_name: v for v in votes},
             rounds=n_rounds,
+            lateral_messages=messages,
         )
 
     def vote_uncalibrated(

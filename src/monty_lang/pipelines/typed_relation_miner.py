@@ -539,7 +539,18 @@ def consolidate_typed_relations(
     pair_to_cluster: dict[tuple[str, str], list[int]] = defaultdict(list)
     rev_pair_to_cluster: dict[tuple[str, str], list[int]] = defaultdict(list)
 
-    for pat, pairs in sorted(unaligned_constrs.items(), key=lambda kv: -len(kv[1])):
+    def add_to_cluster(cid: int, new_pairs: dict[tuple[str, str], int]) -> None:
+        """Merge pairs into a cluster, keeping both lookup indices complete."""
+        known = induced_clusters[cid]["pairs"]
+        for (x, y), c in new_pairs.items():
+            if (x, y) not in known:
+                pair_to_cluster[(x, y)].append(cid)
+                rev_pair_to_cluster[(y, x)].append(cid)
+            known[(x, y)] = known.get((x, y), 0) + c
+
+    # Ties are broken by name, so the result does not depend on the order of the observations.
+    for pat, pairs in sorted(unaligned_constrs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        rev_pairs = {(y, x): c for (x, y), c in pairs.items()}
         fwd_c: Counter[int] = Counter()
         inv_c: Counter[int] = Counter()
         for pair in pairs:
@@ -550,41 +561,34 @@ def consolidate_typed_relations(
         best_cid: int | None = None
         best_orient = "fwd"
         best_score = 0.0
-        for cid, shared in fwd_c.items():
+        for cid, shared in sorted(fwd_c.items()):
             if shared < min_shared_pairs:
                 continue
             cos, _ = _pair_cosine(pairs, induced_clusters[cid]["pairs"])
             if cos > best_score:
                 best_score, best_cid, best_orient = cos, cid, "fwd"
-        if inv_c:
-            rev_pairs = {(y, x): c for (x, y), c in pairs.items()}
-            for cid, shared in inv_c.items():
-                if shared < min_shared_pairs:
-                    continue
-                cos, _ = _pair_cosine(rev_pairs, induced_clusters[cid]["pairs"])
-                if cos > best_score:
-                    best_score, best_cid, best_orient = cos, cid, "inv"
+        for cid, shared in sorted(inv_c.items()):
+            if shared < min_shared_pairs:
+                continue
+            cos, _ = _pair_cosine(rev_pairs, induced_clusters[cid]["pairs"])
+            if cos > best_score:
+                best_score, best_cid, best_orient = cos, cid, "inv"
         if best_cid is not None and best_score >= induced_cluster_threshold:
-            cl = induced_clusters[best_cid]
             if best_orient == "fwd":
-                cl["constructions"].append(pat)
-                for (x, y), c in pairs.items():
-                    cl["pairs"][(x, y)] = cl["pairs"].get((x, y), 0) + c
+                induced_clusters[best_cid]["constructions"].append(pat)
+                add_to_cluster(best_cid, pairs)
             else:
-                cl["inverse_constructions"].append(pat)
-                for (x, y), c in pairs.items():
-                    cl["pairs"][(y, x)] = cl["pairs"].get((y, x), 0) + c
+                induced_clusters[best_cid]["inverse_constructions"].append(pat)
+                add_to_cluster(best_cid, rev_pairs)
         elif len(induced_clusters) < max_induced_relations:
             cid = len(induced_clusters)
             induced_clusters.append({
                 "label": f"induced:{pat.replace(' ', '_')}",
-                "pairs": dict(pairs),
+                "pairs": {},
                 "constructions": [pat],
                 "inverse_constructions": [],
             })
-            for x, y in pairs:
-                pair_to_cluster[(x, y)].append(cid)
-                rev_pair_to_cluster[(y, x)].append(cid)
+            add_to_cluster(cid, pairs)
 
     # Register relations and write consolidated typed synapses into store
     edges_to_write: list[tuple[str, int, str, float, int]] = []

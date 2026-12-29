@@ -1048,7 +1048,10 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         min_aligned_slots: int = 2,
         persist: bool = True,
     ) -> EventFrameStore:
-        """Induce Stage 3 event frames and participant slot alignments from mentions (0 LLMs)."""
+        """Induce Stage 3 event frames and participant slot alignments from mentions (0 LLMs).
+
+        Events instantiated earlier are kept, under the same IDs, and re-aligned to the new frames.
+        """
         consolidator = EventAlignmentConsolidator()
         consolidator.observe_corpus(mentions)
         ef_store = consolidator.consolidate(
@@ -1056,7 +1059,7 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
             min_purity=min_purity,
             min_aligned_slots=min_aligned_slots,
         )
-        self.store.set_event_frames(ef_store, persist=persist)
+        self.store.reconsolidate_event_frames(ef_store, persist=persist)
         return self.store.event_frames
 
     def instantiate_event(
@@ -1174,13 +1177,14 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         persist: bool = True,
     ) -> ActionModelStore:
         """Compile Stage 5 mmap ActionModelStore from Stage 4 object frames (0 LLMs)."""
+        object_frames = self.store.object_frames
         am_store = ActionModelStore.from_object_frames(
-            self.store.object_frames,
+            object_frames,
             action_costs=action_costs,
             default_cost=default_cost,
             default_reliability=default_reliability,
         )
-        self.store.set_action_models(am_store, persist=persist)
+        self.store.set_action_models(am_store, persist=persist, compiled_from=object_frames)
         return self.store.action_models
 
     def recognize_active(
@@ -1239,7 +1243,8 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         """Write an independent copy as a brain directory, replacing an older brain there."""
         out = Path(path)
         if out.exists() and out.samefile(self.store.path):
-            return out  # writes are already durable
+            self.store.flush()  # the log is already durable; live sidecar state is not
+            return out
         if out.exists() and not CorticalStore.is_store(out):
             raise FileExistsError(f"'{out}' exists and is not a brain directory.")
         out.parent.mkdir(parents=True, exist_ok=True)

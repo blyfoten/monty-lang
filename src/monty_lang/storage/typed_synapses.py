@@ -12,6 +12,7 @@ O(log R_u + k) typed movement in either direction with sub-10 ms cold mmap open 
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -35,9 +36,18 @@ EDGE_DTYPE = np.dtype([
 ])
 
 _OFFSET_DTYPE = np.dtype("<u8")
+_FLAGS_DTYPE = np.dtype("<u2")
 _WEIGHT_SCALE = 32767.0
 _MAX_SUPPORT = 65535
-_MAX_RELATION = 65535
+MAX_RELATION_ID = 65535
+
+
+def check_relation_id(relation: Any) -> int:
+    """Return ``relation`` as an int, or raise unless it fits the persisted uint16 field."""
+    value = operator.index(relation)
+    if isinstance(relation, bool) or not 0 <= value <= MAX_RELATION_ID:
+        raise ValueError(f"Typed relation ID {relation!r} is outside [0, {MAX_RELATION_ID}].")
+    return value
 
 
 def encode_weight(weight: float) -> int:
@@ -67,12 +77,19 @@ class TypedEdge(NamedTuple):
     flags: int = 0
 
 
+def _limit(count: int, top_k: int | None) -> int:
+    """How many of ``count`` edges to return; never negative, which would slice other groups."""
+    return count if top_k is None else max(0, min(count, top_k))
+
+
 class TypedAdjacency(NamedTuple):
     """One direction (out or in) of a relation-grouped mmap adjacency table."""
 
     node_offsets: npt.NDArray[np.uint64]
     groups: npt.NDArray[Any]
     edges: npt.NDArray[Any]
+    # Present only when some group mixes flags; otherwise a group's flags hold for all its edges.
+    edge_flags: npt.NDArray[np.uint16] | None = None
 
     @classmethod
     def empty(cls) -> TypedAdjacency:
@@ -91,17 +108,22 @@ class TypedAdjacency(NamedTuple):
         num_groups: int,
         num_edges: int,
     ) -> TypedAdjacency:
+        flags = directory / f"{stem}_edge_flags.u16.mmap"
         return cls(
             open_readonly_array(
                 directory / f"{stem}_node_offsets.u64.mmap", _OFFSET_DTYPE, (nodes + 1,)
             ),
             open_readonly_array(directory / f"{stem}_groups.mmap", GROUP_DTYPE, (num_groups,)),
             open_readonly_array(directory / f"{stem}_edges.mmap", EDGE_DTYPE, (num_edges,)),
+            open_readonly_array(flags, _FLAGS_DTYPE, (num_edges,)) if flags.exists() else None,
         )
 
     @property
     def num_nodes(self) -> int:
         return max(0, int(self.node_offsets.size) - 1)
+
+    def _flags_at(self, slot: int, group_flags: int) -> int:
+        return group_flags if self.edge_flags is None else int(self.edge_flags[slot])
 
     def _find_group(self, node: int, relation: int) -> tuple[int, int, int] | None:
         if not 0 <= node < self.num_nodes:
@@ -129,7 +151,7 @@ class TypedAdjacency(NamedTuple):
                 np.empty(0, dtype=np.uint16),
             )
         start, count, _ = found
-        take = count if top_k is None else min(count, top_k)
+        take = _limit(count, top_k)
         sl = self.edges[start : start + take]
         return (
             np.asarray(sl["dst"], dtype=np.uint32),
@@ -149,14 +171,16 @@ class TypedAdjacency(NamedTuple):
         if found is None:
             return []
         start, count, flags = found
-        take = count if top_k is None else min(count, top_k)
+        take = _limit(count, top_k)
         sl = self.edges[start : start + take]
         out: list[TypedNeighbor] = []
-        for row in sl:
+        for slot, row in enumerate(sl, start):
             w = decode_weight(int(row["weight"]))
             if w < min_weight:
                 continue
-            out.append(TypedNeighbor(int(row["dst"]), relation, w, int(row["support"]), flags))
+            out.append(TypedNeighbor(
+                int(row["dst"]), relation, w, int(row["support"]), self._flags_at(slot, flags)
+            ))
         return out
 
     def get(self, node: int, relation: int, target: int) -> TypedNeighbor | None:
@@ -168,9 +192,11 @@ class TypedAdjacency(NamedTuple):
         matches = np.flatnonzero(sl["dst"] == target)
         if matches.size == 0:
             return None
-        row = sl[int(matches[0])]
+        at = int(matches[0])
+        row = sl[at]
         return TypedNeighbor(
-            target, relation, decode_weight(int(row["weight"])), int(row["support"]), flags
+            target, relation, decode_weight(int(row["weight"])), int(row["support"]),
+            self._flags_at(start + at, flags),
         )
 
     def relations_of(self, node: int) -> list[tuple[int, int]]:
@@ -200,14 +226,14 @@ class TypedAdjacency(NamedTuple):
                 start = int(grp["start"])
                 count = int(grp["count"])
                 sl = self.edges[start : start + count]
-                for row in sl:
+                for slot, row in enumerate(sl, start):
                     yield (
                         node,
                         rel,
                         int(row["dst"]),
                         int(row["weight"]),
                         int(row["support"]),
-                        flags,
+                        self._flags_at(slot, flags),
                     )
 
     def to_arrays(
@@ -236,7 +262,11 @@ class TypedAdjacency(NamedTuple):
         edge_counts = self.groups["count"].astype(np.int64)
         src = np.repeat(group_nodes, edge_counts)
         rel = np.repeat(self.groups["relation"], edge_counts)
-        flags = np.repeat(self.groups["flags"], edge_counts)
+        flags = (
+            np.repeat(self.groups["flags"], edge_counts)
+            if self.edge_flags is None
+            else np.asarray(self.edge_flags, dtype=np.uint16)
+        )
         dst = np.asarray(self.edges["dst"], dtype=np.uint32)
         weight = np.asarray(self.edges["weight"], dtype=np.int16)
         support = np.asarray(self.edges["support"], dtype=np.uint16)
@@ -339,7 +369,10 @@ def _write_direction(
 
     groups_arr = np.empty(n_groups, dtype=GROUP_DTYPE)
     groups_arr["relation"] = s_rel[group_starts]
-    groups_arr["flags"] = s_flags[group_starts]
+    group_flags = np.bitwise_or.reduceat(s_flags, group_starts)
+    groups_arr["flags"] = group_flags
+    if np.any(np.repeat(group_flags, group_counts) != s_flags):
+        s_flags.astype(_FLAGS_DTYPE).tofile(directory / f"{stem}_edge_flags.u16.mmap")
     groups_arr["start"] = group_starts.astype(np.uint32)
     groups_arr["count"] = group_counts.astype(np.uint32)
 
@@ -397,7 +430,7 @@ class TypedSynapses:
                 merged[other] = TypedNeighbor(other, relation, hot.weight, hot.support, hot.flags)
         items = [n for n in merged.values() if n.weight >= min_weight]
         items.sort(key=lambda n: (-n.weight, -n.support, n.dst))
-        return items if top_k is None else items[:top_k]
+        return items[: _limit(len(items), top_k)]
 
     def move(
         self,
@@ -505,7 +538,8 @@ class TypedSynapses:
                             next_best[n.dst] = (score, (*path, n.dst))
             if not next_best:
                 return []
-            ranked = sorted(next_best.items(), key=lambda kv: (-kv[1][0], kv[0]))[:beam_width]
+            ranked = sorted(next_best.items(), key=lambda kv: (-kv[1][0], kv[0]))
+            ranked = ranked[: _limit(len(ranked), beam_width)]
             beam = [(node, sc, p) for node, (sc, p) in ranked]
         return beam
 
@@ -571,7 +605,7 @@ class TypedSynapses:
             fresh = [
                 (
                     s,
-                    min(r, _MAX_RELATION),
+                    check_relation_id(r),
                     d,
                     encode_weight(e.weight),
                     min(max(1, int(e.support)), _MAX_SUPPORT),

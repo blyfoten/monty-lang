@@ -83,11 +83,19 @@ class EventAlignmentConsolidator:
         # Directed slot co-occurrence: (p1, p2) -> Counter[(s1, s2)]
         self._slot_counts: dict[tuple[str, str], Counter[tuple[int, int]]] = defaultdict(Counter)
         self.pairs_observed: int = 0
+        # Mentions already counted, by identity. Holding them keeps their id() from being reused.
+        self._counted: dict[int, SurfaceMention] = {}
 
     def observe_mention(self, mention: SurfaceMention) -> None:
+        """Count one surface observation.
+
+        Each ``SurfaceMention`` object is one observation: it supports its pattern once, no matter
+        how many other mentions it is later compared with.
+        """
         pat = mention.pattern
-        if not pat:
+        if not pat or id(mention) in self._counted:
             return
+        self._counted[id(mention)] = mention
         self._pattern_support[pat] += 1
         arity = len(mention.slot_entities)
         prev = self._pattern_arity.get(pat, 0)
@@ -148,9 +156,8 @@ class EventAlignmentConsolidator:
     def observe_group(self, mentions: Sequence[SurfaceMention]) -> int:
         """Observe all distinct-pattern pairs within a co-referent event group."""
         n = len(mentions)
-        if n == 1:
-            self.observe_mention(mentions[0])
-            return 0
+        for mention in mentions:
+            self.observe_mention(mention)
         added = 0
         for i in range(n):
             for j in range(i + 1, n):
@@ -163,24 +170,20 @@ class EventAlignmentConsolidator:
         explicit_groups: dict[str, list[SurfaceMention]] = defaultdict(list)
         implicit_blocks: dict[tuple[str, str, str, str], list[SurfaceMention]] = defaultdict(list)
         for m in mentions:
+            self.observe_mention(m)  # whether or not it can be paired with anything
             if m.event_group:
                 explicit_groups[m.event_group].append(m)
             else:
                 uniq = sorted({e for e in m.slot_entities if e})
-                if len(uniq) >= 2:
-                    # Preblock on first two sorted participants + time/place
-                    for i in range(len(uniq)):
-                        for j in range(i + 1, len(uniq)):
-                            implicit_blocks[(uniq[i], uniq[j], m.time_id, m.place_id)].append(m)
-                else:
-                    self.observe_mention(m)
+                # Preblock on every two sorted participants + time/place
+                for i in range(len(uniq)):
+                    for j in range(i + 1, len(uniq)):
+                        implicit_blocks[(uniq[i], uniq[j], m.time_id, m.place_id)].append(m)
         added = 0
         for grp in explicit_groups.values():
             added += self.observe_group(grp)
         seen_pairs: set[tuple[int, int]] = set()
         for blk in implicit_blocks.values():
-            if len(blk) < 2:
-                continue
             for i in range(len(blk)):
                 for j in range(i + 1, len(blk)):
                     key = (id(blk[i]), id(blk[j]))

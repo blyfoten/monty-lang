@@ -665,6 +665,8 @@ def run_column_voting_proof() -> dict[str, Any]:
         calibrated["accuracy"] > best_single_acc
         and calibrated["accuracy"] >= uncalibrated["accuracy"]
         and calibrated["log_loss"] < uncalibrated["log_loss"]
+        # Lateral rounds bring no new evidence, so they must not gain (or lose) any confidence.
+        and math.isclose(calibrated_lateral["log_loss"], calibrated["log_loss"], rel_tol=1e-9)
         and fin_res.predicted_hypothesis == "bank_financial"
         and riv_res.predicted_hypothesis == "bank_river"
     )

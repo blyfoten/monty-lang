@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 
 from monty_lang.storage.metadata import StorageCorruptionError, fsync_file
+from monty_lang.storage.sidecar import MappedTables
 
 OBJECT_FRAMES_MAGIC = b"MNTYOF01"
 OBJECT_FRAMES_VERSION = 1
@@ -192,8 +193,10 @@ def _open_array_file(path: Path, dtype: np.dtype[Any], *, verify_crc: bool = Tru
     return np.memmap(path, dtype=dtype, mode="r", offset=HEADER_BYTES, shape=(count,))
 
 
-class ObjectFrameStore:
+class ObjectFrameStore(MappedTables):
     """Native mmap store for Stage 4 Object-Centric Reference Frames."""
+
+    _tables = ("_frames", "_poses", "_transitions", "_emissions", "_dependencies")
 
     def __init__(
         self,
@@ -424,6 +427,7 @@ class ObjectFrameStore:
         )
 
     def save(self, directory: str | Path) -> dict[str, int]:
+        self._require_open()
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
         sizes: dict[str, int] = {}
@@ -453,13 +457,7 @@ class ObjectFrameStore:
         fsync_file(tmp)
         tmp.replace(d / _MANIFEST_FILE)
         sizes[_MANIFEST_FILE] = len(manifest_bytes)
-        self.path = d
         return sizes
-
-    def close(self) -> None:
-        for arr in (self._frames, self._poses, self._transitions, self._emissions, self._dependencies):
-            if isinstance(arr, np.memmap) and arr._mmap is not None:
-                arr._mmap.close()
 
     # ── Counts & lookup helpers ─────────────────────────────────────────
 

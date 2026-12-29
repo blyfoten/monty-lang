@@ -33,6 +33,7 @@ Understanding Proof. It has no database, no regex intent router, and no hand-wri
     kind, family, flags     one small integer per concept (type, family, novel/level2/dead)
     trace.*                 optional verbatim text (see below)
     segment.json            shapes and CRC32 of every file
+  <sidecar>/gen-<n>/        role_binding, event_frames, object_frames, action_models: immutable generations
 ```
 
 - **Writes** append one frame to the hot log (synced to disk by default) and become visible in a small
@@ -40,6 +41,11 @@ Understanding Proof. It has no database, no regex intent router, and no hand-wri
 - **Reads** combine the mapped base with the overlay and mask replaced rows.
 - **Compaction** runs during NREM sleep, or in the background after 20,000 pending rows. It writes a new segment
   and publishes it by atomically replacing `manifest.json`. A crash leaves the old state or the new one.
+- **Sidecars** are saved as whole generations: written to a staging directory, synced, verified, renamed to
+  `gen-<n>`, and then named by `manifest.json` in one atomic replacement. Read-only handles keep the generations
+  of the manifest they opened until `refresh()`; the writer deletes a superseded generation only when no reader holds
+  it. Brains with older flat sidecar directories are read in place, and move to generations at the next save or fork.
+- **Events** instantiated live are in memory until `flush()`, `save_event_frames()`, or `CorticalBrain.save()`.
 - **Forks** hard-link the immutable files and copy only the manifest and the log, so a fork of a
   1M-concept brain is made in milliseconds. Later changes are private to each fork.
 - **Verbatim traces** are the one thing that is not cortical: descriptions, facts, and evidence sentences that
