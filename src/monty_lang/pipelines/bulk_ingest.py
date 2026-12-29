@@ -38,9 +38,12 @@ from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.llm_bridge.local_encoder import WordSDRSemanticFoldingEncoder
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.typed_relation_miner import (
+    TypedObservation,
     consolidate_typed_relations,
-    extract_infobox_relations,
-    extract_surface_constructions,
+    extract_construction_observations,
+    extract_infobox_observations,
+    primary_template_type,
+    type_spool_line,
 )
 from monty_lang.storage import ConceptRecord, CorticalStore, EdgeRecord, EncoderMetadata
 
@@ -79,8 +82,11 @@ class CorpusItem:
     keyed_edges: list[tuple[str, str, str, int]] = field(default_factory=list)
     # (target title, weight) Wikipedia links and categories, resolved to synapses after the read
     links: list[tuple[str, float, str]] = field(default_factory=list)
-    # (channel, source_title, raw_relation, target_title) Stage 2 typed observations
-    typed_observations: list[tuple[str, str, str, str]] = field(default_factory=list)
+    # Mentions of possible typed relations, with their position on the page
+    typed_observations: list[TypedObservation] = field(default_factory=list)
+    template_type: str = ""  # type of the page's first infobox
+    page_id: int = 0  # MediaWiki page and revision; 0 if unknown
+    revision_id: int = 0
 
 
 @dataclass
@@ -104,6 +110,8 @@ class IngestReport:
     typed_induced_relations: int = 0
     typed_constructions_aligned_fwd: int = 0
     typed_constructions_aligned_inv: int = 0
+    typed_evidence_mentions: int = 0
+    typed_low_confidence: int = 0
     embed_and_store_seconds: float = 0.0
     synapse_seconds: float = 0.0
     typed_seconds: float = 0.0
@@ -338,6 +346,11 @@ def extract_wikilinks(
     return links + categories
 
 
+def _xml_id(element: ET.Element | None) -> int:
+    text = "" if element is None else (element.text or "").strip()
+    return int(text) if text.isascii() and text.isdigit() else 0
+
+
 def read_wikipedia(fh: BinaryIO, report: IngestReport, *, language: str) -> Iterator[CorpusItem]:
     """Stream articles and redirects from a MediaWiki ``pages-articles`` XML dump."""
 
@@ -350,7 +363,11 @@ def read_wikipedia(fh: BinaryIO, report: IngestReport, *, language: str) -> Iter
             root = elem
         if event != "end" or local(elem.tag) != "page":
             continue
-        fields = {local(e.tag): e for e in elem.iter()}
+        # Direct children only: a contributor also has an <id>.
+        page = {local(e.tag): e for e in elem}
+        revision = {local(e.tag): e for e in page.get("revision", ())}
+        fields = {**revision, **page}
+        page_id, revision_id = (_xml_id(part.get("id")) for part in (page, revision))
         title = (fields["title"].text or "").strip() if "title" in fields else ""
         namespace = (fields["ns"].text or "0").strip() if "ns" in fields else "0"
         redirect = fields["redirect"].get("title") if "redirect" in fields else None
@@ -366,17 +383,16 @@ def read_wikipedia(fh: BinaryIO, report: IngestReport, *, language: str) -> Iter
         if not lead:
             report.skipped += 1
             continue
-        typed_obs: list[tuple[str, str, str, str]] = [
-            ("infobox", title, rel, tgt) for rel, tgt in extract_infobox_relations(wikitext)
-        ]
-        typed_obs.extend(
-            ("constr", src, pat, tgt)
-            for src, pat, tgt in extract_surface_constructions(wikitext, title)
-        )
         yield CorpusItem(
             title, lead, family="wikipedia", source_key=f"wiki:{language}:{title}",
             links=extract_wikilinks(wikitext),
-            typed_observations=typed_obs,
+            typed_observations=[
+                *extract_infobox_observations(wikitext, title),
+                *extract_construction_observations(wikitext, title),
+            ],
+            template_type=primary_template_type(wikitext),
+            page_id=page_id,
+            revision_id=revision_id,
         )
 
 
@@ -645,14 +661,18 @@ def _to_records(
     list[EdgeRecord],
     list[tuple[str, str, str, int, str]],
     list[tuple[str, str, float, str]],
-    list[tuple[str, str, str, str]],
+    list[str],
 ]:
-    """Assign concept IDs without ever overwriting an unrelated concept of the same name."""
+    """Assign concept IDs without ever overwriting an unrelated concept of the same name.
+
+    Returns concepts, edges, pending edges, links, and lines for the spool of typed observations.
+    """
     unique = {item.source_key: item for item in items}
     known = store.by_source(unique)
     slugs = {key: _concept_slug(item.name) for key, item in unique.items()}
     taken = set(store.ids_of(slugs.values()))
-    records, edges, pending, links, typed_obs = [], [], [], [], []
+    records, edges, pending, links = [], [], [], []
+    typed: list[str] = []
     for key, item in unique.items():
         cid = known.get(key)
         if cid is None:
@@ -686,11 +706,18 @@ def _to_records(
                 )
         pending += [(s, t, relation, pol, key) for s, t, relation, pol in item.keyed_edges]
         links += [(cid, _concept_slug(t), weight, relation) for t, weight, relation in item.links]
-        typed_obs += [
-            (ch, cid if src == item.name else _concept_slug(src), rel, _concept_slug(dst))
-            for ch, src, rel, dst in item.typed_observations
+        # Most categories are no concepts, so the graph does not keep them; as types they matter.
+        typed += [type_spool_line(cid, r, t) for t, _, r in item.links if r == "category"]
+        if item.template_type:
+            typed.append(type_spool_line(cid, "template", item.template_type))
+        typed += [
+            o.spool_line(
+                cid if o.source == item.name else _concept_slug(o.source), _concept_slug(o.target),
+                page_id=item.page_id, revision_id=item.revision_id, page_concept=cid,
+            )
+            for o in item.typed_observations
         ]
-    return records, edges, pending, links, typed_obs
+    return records, edges, pending, links, typed
 
 
 def _resolve_wiki_links(store: CorticalStore, spool: Path) -> tuple[int, int]:
@@ -785,7 +812,7 @@ def ingest_items(
             yield (seen, batch), texts
 
     for (seen, batch), vectors in _embed_batches(batches(), bridge, workers):
-        records, edges, pending, links, typed_obs = _to_records(
+        records, edges, pending, links, typed_lines = _to_records(
             [i for i in batch if i.redirect_to is None], store
         )
         redirects = [
@@ -806,11 +833,9 @@ def ingest_items(
         if links:
             with spool.open("a", encoding="utf-8") as fh:
                 fh.writelines(f"{a}\t{b}\t{w}\t{r}\n" for a, b, w, r in links)
-        if typed_obs and consolidate_typed:
+        if typed_lines and consolidate_typed:
             with typed_spool.open("a", encoding="utf-8") as fh:
-                fh.writelines(
-                    f"{ch}\t{s}\t{r}\t{d}\n" for ch, s, r, d in typed_obs
-                )
+                fh.writelines(typed_lines)
         report.items_read += len(batch)
         report.concepts_written += len(records)
         report.redirects += len(redirects)
@@ -834,6 +859,8 @@ def ingest_items(
         report.typed_relations = t_rep.infobox_relations + t_rep.induced_relations
         report.typed_constructions_aligned_fwd = t_rep.constructions_aligned_fwd
         report.typed_constructions_aligned_inv = t_rep.constructions_aligned_inv
+        report.typed_evidence_mentions = t_rep.evidence_mentions
+        report.typed_low_confidence = t_rep.low_confidence_facts
     compaction = store.compact()
     report.compact_seconds = compaction.seconds if compaction else 0.0
     report.edges_added = store.count("synapses") - edges_before

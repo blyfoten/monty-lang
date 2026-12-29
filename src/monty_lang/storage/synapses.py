@@ -140,6 +140,23 @@ class Synapses:
             if syn is not None:
                 yield source, target, syn
 
+    def pairs(self, relation: int) -> tuple[Ints, Ints]:
+        """Sources and targets of every synapse whose relation tag is ``relation``."""
+        side = self.base.out
+        rows, targets, *_ = self.triplets(side)
+        chosen = np.flatnonzero(np.asarray(side.relation) == relation)
+        rows, targets = rows[chosen], targets[chosen]
+        changed = list(self.overlay.edges.items())
+        if not changed:
+            return rows, targets
+        stale = np.array([s << 32 | t for (s, t), _ in changed], dtype=np.int64)
+        keep = ~np.isin(rows << 32 | targets, stale)
+        fresh = [pair for pair, syn in changed if syn is not None and syn.relation == relation]
+        extra = np.array(fresh, dtype=np.int64).reshape(-1, 2)
+        return (
+            np.concatenate([rows[keep], extra[:, 0]]), np.concatenate([targets[keep], extra[:, 1]])
+        )
+
     @staticmethod
     def triplets(side: _Side) -> tuple[Ints, Ints, npt.NDArray[np.int8], npt.NDArray[np.float32]]:
         rows = np.repeat(np.arange(side.indptr.size - 1), np.diff(side.indptr))

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -40,6 +40,12 @@ _FLAGS_DTYPE = np.dtype("<u2")
 _WEIGHT_SCALE = 32767.0
 _MAX_SUPPORT = 65535
 MAX_RELATION_ID = 65535
+
+
+# Trust in many typed edges, ``(source, relation, target) -> [0, 1]``; NaN where nothing is known.
+ConfidenceLookup = Callable[
+    [npt.ArrayLike, npt.ArrayLike, npt.ArrayLike], npt.NDArray[np.float32]
+]
 
 
 def check_relation_id(relation: Any) -> int:
@@ -411,7 +417,31 @@ class TypedSynapses:
         direction: Literal["out", "in"],
         top_k: int | None = 32,
         min_weight: float = 0.0,
+        confidence: ConfidenceLookup | None = None,
+        min_confidence: float = 0.0,
     ) -> list[TypedNeighbor]:
+        """Neighbors of one group, best first.
+
+        With ``confidence``, an edge that has evidence weighs what the evidence supports instead of
+        its stored weight. ``min_confidence`` applies to that weight, and to the stored weight of
+        edges without evidence.
+        """
+        if confidence is not None or min_confidence > 0.0:
+            found = self._move_dir(
+                node, relation, direction=direction, top_k=None, min_weight=-2.0
+            )
+            if confidence is not None and found:
+                others = np.fromiter((n.dst for n in found), dtype=np.int64, count=len(found))
+                ends = (node, others) if direction == "out" else (others, node)
+                known = confidence(ends[0], relation, ends[1]).tolist()
+                found = [
+                    n if math.isnan(c) else n._replace(weight=c)
+                    for n, c in zip(found, known, strict=True)
+                ]
+                found.sort(key=lambda n: (-n.weight, -n.support, n.dst))
+            floor = max(min_weight, min_confidence) if min_confidence > 0.0 else min_weight
+            found = [n for n in found if n.weight >= floor]
+            return found[: _limit(len(found), top_k)]
         side = self.base.out if direction == "out" else self.base.into
         idx = self.overlay.out_idx if direction == "out" else self.overlay.in_idx
         hot_targets = idx.get((node, relation))
@@ -439,9 +469,14 @@ class TypedSynapses:
         *,
         top_k: int | None = 32,
         min_weight: float = 0.0,
+        confidence: ConfidenceLookup | None = None,
+        min_confidence: float = 0.0,
     ) -> list[TypedNeighbor]:
         """Forward typed movement: node --relation--> ?."""
-        return self._move_dir(node, relation, direction="out", top_k=top_k, min_weight=min_weight)
+        return self._move_dir(
+            node, relation, direction="out", top_k=top_k, min_weight=min_weight,
+            confidence=confidence, min_confidence=min_confidence,
+        )
 
     def move_inv(
         self,
@@ -450,9 +485,14 @@ class TypedSynapses:
         *,
         top_k: int | None = 32,
         min_weight: float = 0.0,
+        confidence: ConfidenceLookup | None = None,
+        min_confidence: float = 0.0,
     ) -> list[TypedNeighbor]:
         """Inverse typed movement: ? --relation--> node."""
-        return self._move_dir(node, relation, direction="in", top_k=top_k, min_weight=min_weight)
+        return self._move_dir(
+            node, relation, direction="in", top_k=top_k, min_weight=min_weight,
+            confidence=confidence, min_confidence=min_confidence,
+        )
 
     def relations_of(
         self, node: int, *, direction: Literal["out", "in"] = "out"
@@ -491,6 +531,8 @@ class TypedSynapses:
         beam_width: int = 16,
         top_k_per_node: int = 32,
         min_weight: float = 0.0,
+        confidence: ConfidenceLookup | None = None,
+        min_confidence: float = 0.0,
     ) -> list[tuple[int, float, tuple[int, ...]]]:
         """Multi-hop typed beam traversal returning [(node, score, path), ...]."""
         if not relations:
@@ -501,7 +543,7 @@ class TypedSynapses:
         if len(dirs) != len(relations):
             raise ValueError("directions length must match relations length.")
 
-        use_fast = not self.overlay.edges
+        use_fast = not self.overlay.edges and confidence is None and min_confidence <= 0.0
         beam: list[tuple[int, float, tuple[int, ...]]] = [(start_node, 1.0, (start_node,))]
 
         for rel, direction in zip(relations, dirs, strict=True):
@@ -528,6 +570,8 @@ class TypedSynapses:
                         direction=direction,
                         top_k=top_k_per_node,
                         min_weight=min_weight,
+                        confidence=confidence,
+                        min_confidence=min_confidence,
                     )
                     for n in neighbors:
                         if n.dst in path:
@@ -551,20 +595,26 @@ class TypedSynapses:
         *,
         direction: Literal["out", "in"] = "out",
         prior_weight: float = 0.05,
+        confidence: ConfidenceLookup | None = None,
+        min_confidence: float = 0.0,
     ) -> list[tuple[int, float]]:
-        """Relation-conditioned score for each candidate: direct edge + small target-type prior."""
+        """Relation-conditioned score for each candidate: direct edge + small target-type prior.
+
+        An edge below ``min_confidence`` counts as absent; its candidate keeps the prior.
+        """
         cand_list = list(candidates)
         if not cand_list:
             return []
         direct: dict[int, float] = {}
-        if not self.overlay.edges:
+        if not self.overlay.edges and confidence is None and min_confidence <= 0.0:
             side = self.base.out if direction == "out" else self.base.into
             dsts, weights, _ = side.move_arrays(source, relation, top_k=None)
             for i in range(dsts.size):
                 direct[int(dsts[i])] = float(weights[i])
         else:
             for n in self._move_dir(
-                source, relation, direction=direction, top_k=None, min_weight=-2.0
+                source, relation, direction=direction, top_k=None, min_weight=-2.0,
+                confidence=confidence, min_confidence=min_confidence,
             ):
                 direct[n.dst] = n.weight
 

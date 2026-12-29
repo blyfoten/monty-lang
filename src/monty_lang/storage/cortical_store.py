@@ -11,7 +11,7 @@ with the base into a new segment directory while reads and writes continue, then
 atomically replacing ``manifest.json``. The manifest is the only source of truth, so a crash at any
 point leaves either the old state or the new one; leftovers are removed on the next open.
 
-Sidecars (role permutations, event frames, object frames, action models) are published the same way:
+Sidecars (role permutations, event frames, object frames, action models, evidence) are published the same way:
 each save writes a new immutable generation directory, and the manifest names the active one. See
 :mod:`monty_lang.storage.sidecar`.
 """
@@ -45,6 +45,11 @@ from monty_lang.storage.event_frames import (
     EventFrameStore,
     InstanceComparison,
     RoleQueryResult,
+)
+from monty_lang.storage.evidence import (
+    EvidenceMention,
+    EvidenceStore,
+    FactEvidenceSummary,
 )
 from monty_lang.storage.hot_log import HotLog, Op, read_frames
 from monty_lang.storage.metadata import (
@@ -95,6 +100,7 @@ from monty_lang.storage.sidecar import (
 from monty_lang.storage.synapses import Synapse, Synapses
 from monty_lang.storage.typed_synapses import (
     MAX_RELATION_ID,
+    ConfidenceLookup,
     TypedSynapses,
     check_relation_id,
 )
@@ -130,6 +136,7 @@ _SIDECARS: dict[str, type[Sidecar]] = {
     "event_frames": EventFrameStore,
     "object_frames": ObjectFrameStore,
     "action_models": ActionModelStore,
+    "evidence": EvidenceStore,
 }
 
 
@@ -1153,6 +1160,51 @@ class CorticalStore:
             use_dependencies=use_dependencies,
         )
 
+    # -- typed graph and its evidence ----------------------------------------------------------
+
+    @property
+    def evidence_store(self) -> EvidenceStore:
+        """Provenance and confidence of typed facts; empty in brains written without it."""
+        return self._sidecar("evidence")  # type: ignore[no-any-return]
+
+    def set_evidence_store(self, es: EvidenceStore, *, persist: bool = True) -> None:
+        """Replace the evidence and optionally publish it as a new generation."""
+        self._set_sidecar("evidence", es, persist=persist)
+
+    def _fact_key(self, src: str, rel: str | int, dst: str) -> tuple[int, int, int] | None:
+        a, b, rid = self.id_of(src), self.id_of(dst), self._resolve_typed_relation(rel)
+        return None if a is None or b is None or rid is None else (a, rid, b)
+
+    def evidence_of(
+        self, src: str, rel: str | int, dst: str, *, limit: int | None = None
+    ) -> tuple[FactEvidenceSummary, list[EvidenceMention]] | None:
+        """What is known about one typed fact and where it was observed, most reliable first."""
+        key = self._fact_key(src, rel, dst)
+        evidence = self.evidence_store
+        summary = None if key is None else evidence.fact_summary(*key)
+        if key is None or summary is None:
+            return None
+        return summary, evidence.mentions_of(*key, limit=limit)
+
+    def fact_confidence(self, src: str, rel: str | int, dst: str) -> float | None:
+        """Calibrated confidence of one typed fact; ``None`` without evidence."""
+        key = self._fact_key(src, rel, dst)
+        return None if key is None else self.evidence_store.confidence_of(*key)
+
+    def _confidences(self) -> ConfidenceLookup | None:
+        """How typed queries look up confidences; ``None`` if this brain has no evidence."""
+        if self._closed:
+            return None
+        evidence = self.evidence_store
+        return evidence.confidences if evidence.num_facts else None
+
+    def association_arrays(
+        self, relation: str
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+        """Source and target IDs of all untyped synapses with one relation tag."""
+        tag = self._hot.tag_id(relation)
+        return self._hot.synapses.pairs(-1 if tag is None else tag)
+
     @property
     def typed_synapses(self) -> TypedSynapses:
         """Stage 2 relation-grouped typed synapses (forward and inverse)."""
@@ -1221,14 +1273,24 @@ class CorticalStore:
         edges: Iterable[tuple[str, str | int, str, float, int]],
         *,
         chunk: int = 100_000,
+        replace: bool = False,
     ) -> int:
         """Bulk-write typed synapses (source, relation, target, weight, support).
+
+        An existing synapse keeps the larger weight and support, unless ``replace`` is set.
 
         Both endpoints must exist; unknown endpoints and self-loops are skipped. String relations
         not yet registered are registered automatically. An invalid numeric relation ID raises
         ``ValueError`` before anything is written.
         """
         written = 0
+        ids: dict[str, int | None] = {}  # hubs occur in very many edges
+
+        def id_of(label: str) -> int | None:
+            if label not in ids:
+                ids[label] = self._hot.id_of(label)
+            return ids[label]
+
         rows = [
             (source, rel if isinstance(rel, str) else check_relation_id(rel), *rest)
             for source, rel, *rest in edges
@@ -1237,7 +1299,7 @@ class CorticalStore:
             with self.transaction():
                 hot = self._hot
                 for source, rel, target, weight, support in rows[start : start + chunk]:
-                    a, b = hot.id_of(source), hot.id_of(target)
+                    a, b = id_of(source), id_of(target)
                     if a is None or b is None or a == b:
                         continue
                     if isinstance(rel, int):
@@ -1263,10 +1325,11 @@ class CorticalStore:
                     old = hot.typed_synapses.get(a, rid, b)
                     w = float(weight)
                     sup = max(1, int(support))
-                    if old is not None and old.weight >= w and old.support >= sup:
-                        continue
-                    merged_w = max(w, old.weight) if old is not None else w
-                    merged_sup = max(sup, old.support) if old is not None else sup
+                    merged_w, merged_sup = w, sup
+                    if old is not None and not replace:
+                        if old.weight >= w and old.support >= sup:
+                            continue
+                        merged_w, merged_sup = max(w, old.weight), max(sup, old.support)
                     self._do("tsyn", a, rid, b, merged_w, merged_sup, old.flags if old else 0)
                     written += 1
         return written
@@ -1279,17 +1342,22 @@ class CorticalStore:
         direction: Literal["out", "in"] = "out",
         top_k: int = 16,
         min_weight: float = 0.0,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float, int]]:
-        """Single typed movement returning [(target_label, weight, support), ...]."""
+        """Single typed movement returning [(target_label, weight, support), ...].
+
+        The weight of a fact with evidence is its confidence. Facts below ``min_confidence`` are
+        left out; without evidence the stored synapse weight stands in for the confidence.
+        """
         hot = self._hot
         node = hot.id_of(concept_id)
         rid = self._resolve_typed_relation(relation)
         if node is None or rid is None:
             return []
-        neighbors = (
-            hot.typed_synapses.move(node, rid, top_k=top_k, min_weight=min_weight)
-            if direction == "out"
-            else hot.typed_synapses.move_inv(node, rid, top_k=top_k, min_weight=min_weight)
+        move = hot.typed_synapses.move if direction == "out" else hot.typed_synapses.move_inv
+        neighbors = move(
+            node, rid, top_k=top_k, min_weight=min_weight,
+            confidence=self._confidences(), min_confidence=min_confidence,
         )
         out: list[tuple[str, float, int]] = []
         for n in neighbors:
@@ -1319,6 +1387,7 @@ class CorticalStore:
         directions: Sequence[Literal["out", "in"]] | None = None,
         beam_width: int = 16,
         top_k_per_node: int = 32,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float, list[str]]]:
         """Multi-hop typed beam traversal returning [(label, score, path_labels), ...]."""
         hot = self._hot
@@ -1332,7 +1401,8 @@ class CorticalStore:
                 return []
             rids.append(rid)
         hits = hot.typed_synapses.beam_traverse(
-            start, rids, directions=directions, beam_width=beam_width, top_k_per_node=top_k_per_node
+            start, rids, directions=directions, beam_width=beam_width, top_k_per_node=top_k_per_node,
+            confidence=self._confidences(), min_confidence=min_confidence,
         )
         out: list[tuple[str, float, list[str]]] = []
         for node, score, path in hits:
@@ -1351,6 +1421,7 @@ class CorticalStore:
         *,
         direction: Literal["out", "in"] = "out",
         prior_weight: float = 0.05,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float]]:
         """Relation-conditioned scoring over explicit candidate labels."""
         hot = self._hot
@@ -1368,7 +1439,8 @@ class CorticalStore:
             else:
                 id_to_label[cid] = c
         scored = hot.typed_synapses.score_candidates(
-            node, rid, id_to_label.keys(), direction=direction, prior_weight=prior_weight
+            node, rid, id_to_label.keys(), direction=direction, prior_weight=prior_weight,
+            confidence=self._confidences(), min_confidence=min_confidence,
         )
         out = [(id_to_label[cid], sc) for cid, sc in scored]
         out.extend((c, 0.0) for c in missing)

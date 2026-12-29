@@ -85,6 +85,7 @@ from monty_lang.storage.event_frames import (
     InstanceComparison,
     RoleQueryResult,
 )
+from monty_lang.storage.evidence import EvidenceMention, FactEvidenceSummary
 from monty_lang.storage.object_frames import (
     EmissionPrediction,
     HypothesisScore,
@@ -968,11 +969,38 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         direction: Literal["out", "in"] = "out",
         top_k: int = 16,
         min_weight: float = 0.0,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float, int]]:
         """Direct single-hop typed movement on the underlying store."""
         return self.store.step_typed(
-            concept, relation, direction=direction, top_k=top_k, min_weight=min_weight
+            concept, relation, direction=direction, top_k=top_k, min_weight=min_weight,
+            min_confidence=min_confidence,
         )
+
+    def step_typed_inv(
+        self,
+        concept: str,
+        relation: str | int,
+        *,
+        top_k: int = 16,
+        min_weight: float = 0.0,
+        min_confidence: float = 0.0,
+    ) -> list[tuple[str, float, int]]:
+        """Inverse single-hop typed movement: ? --relation--> concept."""
+        return self.step_typed(
+            concept, relation, direction="in", top_k=top_k, min_weight=min_weight,
+            min_confidence=min_confidence,
+        )
+
+    def evidence_of(
+        self, src: str, rel: str | int, dst: str, *, limit: int | None = None
+    ) -> tuple[FactEvidenceSummary, list[EvidenceMention]] | None:
+        """Confidence and source mentions of one typed fact, or ``None`` without evidence."""
+        return self.store.evidence_of(src, rel, dst, limit=limit)
+
+    def fact_confidence(self, src: str, rel: str | int, dst: str) -> float | None:
+        """Calibrated confidence of one typed fact, or ``None`` without evidence."""
+        return self.store.fact_confidence(src, rel, dst)
 
     def query_typed(
         self,
@@ -982,13 +1010,15 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         direction: Literal["out", "in"] = "out",
         top_k: int = 16,
         min_weight: float = 0.0,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float, int]]:
         """Ground concept (exact, alias, or SDR) then execute one typed movement."""
         cid = self._ground_for_typed(concept)
         if cid is None:
             return []
         return self.store.step_typed(
-            cid, relation, direction=direction, top_k=top_k, min_weight=min_weight
+            cid, relation, direction=direction, top_k=top_k, min_weight=min_weight,
+            min_confidence=min_confidence,
         )
 
     def traverse_typed(
@@ -998,13 +1028,15 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         *,
         directions: Sequence[Literal["out", "in"]] | None = None,
         beam_width: int = 16,
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float, list[str]]]:
         """Multi-hop typed beam traversal from a grounded concept."""
         cid = self._ground_for_typed(concept)
         if cid is None:
             return []
         return self.store.beam_traverse_typed(
-            cid, relations, directions=directions, beam_width=beam_width
+            cid, relations, directions=directions, beam_width=beam_width,
+            min_confidence=min_confidence,
         )
 
     def score_typed_candidates(
@@ -1014,12 +1046,15 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         candidates: Iterable[str],
         *,
         direction: Literal["out", "in"] = "out",
+        min_confidence: float = 0.0,
     ) -> list[tuple[str, float]]:
         """Relation-conditioned candidate scoring on the Stage 2 typed graph."""
         cid = self._ground_for_typed(concept)
         if cid is None:
             return [(c, 0.0) for c in candidates]
-        return self.store.score_typed_candidates(cid, relation, candidates, direction=direction)
+        return self.store.score_typed_candidates(
+            cid, relation, candidates, direction=direction, min_confidence=min_confidence
+        )
 
     def typed_relations_of(
         self, concept: str, *, direction: Literal["out", "in"] = "out"

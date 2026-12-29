@@ -22,6 +22,11 @@ from monty_lang.storage.event_frames import (
     InstanceComparison,
     RoleQueryResult,
 )
+from monty_lang.storage.evidence import (
+    EvidenceMention,
+    EvidenceStore,
+    FactEvidenceSummary,
+)
 from monty_lang.storage.metadata import (
     EncoderMetadata,
     IncompatibleVectorSpaceError,
@@ -58,6 +63,9 @@ __all__ = [
     "EventFrameRecord",
     "EventFrameStore",
     "EventInstanceRecord",
+    "EvidenceMention",
+    "EvidenceStore",
+    "FactEvidenceSummary",
     "HypothesisBeam",
     "HypothesisScore",
     "IncompatibleVectorSpaceError",
