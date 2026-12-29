@@ -277,6 +277,8 @@ def _parse_article_batch(
         sess = CorticalReadingSession(_WORKER_GRAMMAR, role_table=_WORKER_ROLE_TABLE)
         # Seed ReadingSTM with the article title as the initial discourse topic
         sess.stm.observe(title, upos="PROPN", role="AGENT", sentence_idx=-1)
+        if title.lower() in sess.stm.entities:
+            sess.stm.entities[title.lower()].salience = 1.6
         passage = "\n\n".join(sentences)
         events = sess.read_passage(passage)
         for ev in events:

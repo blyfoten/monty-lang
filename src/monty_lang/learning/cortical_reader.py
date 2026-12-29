@@ -1657,11 +1657,13 @@ class ReadingSTM:
         role_boost = {"AGENT": 1.0, "PATIENT": 0.72, "OBLIQUE": 0.48}.get(role, 0.5)
         is_plural = low.endswith("s") and not low.endswith("ss") and upos == "NOUN"
         existing = self.entities.get(low)
+        has_digit = any(ch.isdigit() for ch in clean)
+        inanimate_oblique = role == "OBLIQUE" or has_digit
         if existing is not None:
             existing.salience = min(2.0, existing.salience + role_boost)
             existing.last_role = role
             existing.last_sentence = sentence_idx
-            if upos == "PROPN":
+            if upos == "PROPN" and not inanimate_oblique:
                 existing.upos = "PROPN"
         else:
             self.entities[low] = _STMEntity(
@@ -1671,6 +1673,7 @@ class ReadingSTM:
                 last_role=role,
                 last_sentence=sentence_idx,
                 is_plural=is_plural,
+                gender_hint="neut" if inanimate_oblique else "",
             )
 
     def resolve_pronoun(
