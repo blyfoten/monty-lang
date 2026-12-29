@@ -893,12 +893,13 @@ class UnifiedMontyChat:
                 if t.text and t.text[0].isalnum() and len(t.text) >= 3:
                     q_content_stems.add(_simple_stem(t.text))
 
-        # Remove entity-name words from action/content stems so copular definitions
-        # ("What is a joke?") go cleanly to ltm_lookup instead of treating the noun as a verb.
+        # Remove entity-name words, interrogatives, and bare copula "be" from action stems so
+        # attribute questions ("Who is the president of Mars?", "How tall is the Eiffel Tower?")
+        # must match the asked attribute ("president", "tall") rather than any generic "X be Y" frame.
         entity_stems = {_simple_stem(p) for cid in candidates for p in cid.split("_") if len(p) >= 3}
         q_action_stems -= entity_stems
-        q_action_stems -= {"what", "who", "whom", "which", "where", "when", "why", "how"}
-        extra_stems = q_content_stems - entity_stems - {"what", "who", "whom", "which", "where", "when", "why", "how"}
+        q_action_stems -= {"what", "who", "whom", "which", "where", "when", "why", "how", "be", "is", "are", "was", "were"}
+        extra_stems = q_content_stems - entity_stems - {"what", "who", "whom", "which", "where", "when", "why", "how", "be"}
         # Simple entity-only lookup ("Who is Marie Curie?", "What is a joke?") has no extra action/modifiers
         if not q_action_stems and not (extra_stems and (len(extra_stems) >= 2 or len(candidates) >= 2)):
             return None
