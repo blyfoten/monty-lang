@@ -642,16 +642,83 @@ class PlaygroundSession:
                         "similarity": round(hit.score, 3),
                     }
                 )
+        typed_facts: list[dict[str, Any]] = []
+        if store.typed_relations():
+            for rel_label, _cnt in store.typed_relations_of(cid, direction="out")[:10]:
+                thits = store.step_typed(cid, rel_label, top_k=4)
+                targets = []
+                for dst, score, _sup in thits:
+                    ev = store.evidence_of(cid, rel_label, dst, limit=1)
+                    if ev is not None:
+                        summary, mentions = ev
+                        m0 = mentions[0] if mentions else None
+                        targets.append(
+                            {
+                                "concept": dst,
+                                "confidence": round(float(summary.confidence), 3),
+                                "independent_pages": int(summary.independent_pages),
+                                "channels": list(summary.channels),
+                                "low_confidence": bool(summary.low_confidence),
+                                "snippet": m0.snippet if m0 else "",
+                            }
+                        )
+                    else:
+                        targets.append(
+                            {
+                                "concept": dst,
+                                "confidence": round(float(score), 3),
+                                "independent_pages": 1,
+                                "channels": [],
+                                "low_confidence": False,
+                                "snippet": "",
+                            }
+                        )
+                if targets:
+                    typed_facts.append({"relation": rel_label, "targets": targets})
+
         return {
             "concept_id": cid,
             "family": record.family or "unknown",
             "is_novel": record.is_novel,
             "equation": record.extra.get("equation"),
             "facts": dict(record.facts) or ({"define": record.description} if record.description else {}),
+            "typed_facts": typed_facts,
             "roles": list(vectors),
             "tactile_planes": planes,
             "boundary_walls": walls,
             "nearest_neighbors": neighbors[:5],
+        }
+
+    def get_fact_evidence(
+        self, *, src: str, rel: str, dst: str, limit: int = 5
+    ) -> dict[str, Any]:
+        """Return calibrated confidence & source mentions for one typed fact (0 LLM)."""
+        ev = self.brain.evidence_of(src.strip(), rel.strip(), dst.strip(), limit=limit)
+        if ev is None:
+            return {"found": False, "src": src, "rel": rel, "dst": dst, "mentions": []}
+        summary, mentions = ev
+        return {
+            "found": True,
+            "src": src,
+            "rel": rel,
+            "dst": dst,
+            "confidence": round(float(summary.confidence), 4),
+            "type_consistency": round(float(summary.type_consistency), 4),
+            "independent_pages": int(summary.independent_pages),
+            "mention_count": int(summary.mention_count),
+            "channels": list(summary.channels),
+            "low_confidence": bool(summary.low_confidence),
+            "mentions": [
+                {
+                    "page_id": int(m.page_id),
+                    "channel": m.channel,
+                    "extraction_confidence": round(float(m.extraction_confidence), 4),
+                    "template_type": m.template_type,
+                    "field_or_pattern": m.field_or_pattern,
+                    "snippet": m.snippet,
+                }
+                for m in mentions
+            ],
         }
 
     def solve_equation(self, *, equation: str, target: str = "") -> dict[str, Any]:
@@ -1269,6 +1336,17 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                         return
                     if parsed.path == "/api/xray":
                         self._send_json(session.get_cortical_xray())
+                        return
+                    if parsed.path == "/api/evidence":
+                        qs = parse_qs(parsed.query)
+                        self._send_json(
+                            session.get_fact_evidence(
+                                src=(qs.get("src") or [""])[0],
+                                rel=(qs.get("rel") or [""])[0],
+                                dst=(qs.get("dst") or [""])[0],
+                                limit=int((qs.get("limit") or ["5"])[0]),
+                            )
+                        )
                         return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

@@ -1657,6 +1657,7 @@ function renderChatHistory(history) {
   }
   const organColor = {
     ltm_lookup: '#38bdf8',
+    typed_fact_lookup: '#34d399',
     socratic_clarify: '#fbbf24',
     one_shot_teach: '#34d399',
     contradiction_blocked: '#fb7185',
@@ -1683,6 +1684,17 @@ function renderChatHistory(history) {
     const col = organColor[h.organ] || '#38bdf8';
     const modeTag = h.raw_mode && h.llm_chat_calls_this_turn === 0 ? 'RAW MONTY (0 LLM)' : `${h.raw_mode ? 'RAW+EXPLORE' : 'BROCA'} (${h.llm_chat_calls_this_turn} LLM)`;
     let extraLearnHtml = '';
+    if (h.brain_trace && Array.isArray(h.brain_trace.typed_facts) && h.brain_trace.typed_facts.length) {
+      const tfRows = h.brain_trace.typed_facts.slice(0, 6).map(tf => {
+        const tgtBadges = (tf.targets || []).map(t => {
+          const confColor = t.low_confidence ? 'var(--amber)' : 'var(--green)';
+          const snip = t.snippet ? `<div class="muted" style="font-size:10.5px;margin-top:2px;font-style:italic;">“${esc(t.snippet)}”</div>` : '';
+          return `<div style="margin-top:3px;"><b>${esc(t.concept.replace(/_/g, ' '))}</b> <span style="color:${confColor};font-family:var(--mono);font-size:10.5px;">conf=${t.confidence}</span>${t.independent_pages > 1 ? ` <span class="muted" style="font-size:10px;">(${t.independent_pages} pages)</span>` : ''}${snip}</div>`;
+        }).join('');
+        return `<div style="padding:5px 8px;margin-top:4px;background:#0b1020;border-left:2px solid var(--green);border-radius:0 6px 6px 0;font-size:11.5px;"><span class="badge badge-fam" style="margin-left:0;">${esc(tf.relation)}</span>${tgtBadges}</div>`;
+      }).join('');
+      extraLearnHtml += `<details open style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;font-family:var(--mono);color:var(--green);font-weight:700;">Native Typed Synapses &amp; Calibrated Evidence (${h.brain_trace.typed_facts.length} relation(s))</summary>${tfRows}</details>`;
+    }
     if (h.organ === 'auto_curiosity_learn' && h.brain_trace && Array.isArray(h.brain_trace.turns)) {
       const hyp = h.brain_trace.pre_llm_hypothesis;
       let hypHtml = '';

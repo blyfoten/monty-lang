@@ -1068,7 +1068,7 @@ def playground(
     )
     try:
         session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
-    except (LocalEncoderUnavailableError, IncompatibleBrainError, StorageError) as exc:
+    except (LocalEncoderUnavailableError, IncompatibleBrainError, StorageError, ValueError) as exc:
         console.print(f"[red]Cannot start playground:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     server = start_playground_server(session, host=host, port=port)

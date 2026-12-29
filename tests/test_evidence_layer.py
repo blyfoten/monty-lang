@@ -629,3 +629,52 @@ def test_evidence_outranks_the_stored_weight(store: CorticalStore, compacted: bo
     assert [n for n, _, _ in store.step_typed("b", "rel_a", direction="in", min_confidence=0.3)] == []
     assert store.score_typed_candidates("a", "rel_a", ["b", "c"])[0][0] == "c"
     assert store.beam_traverse_typed("a", ["rel_a"], beam_width=1)[0][0] == "c"
+
+
+def test_chat_and_playground_query_native_typed_facts_and_evidence(tmp_path: Path) -> None:
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.llm_bridge.client import LLMBridge
+    from monty_lang.llm_bridge.config import LLMBridgeConfig
+    from monty_lang.pipelines.unified_chat import UnifiedMontyChat
+    from monty_lang.web.server import PlaygroundSession
+
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=128)
+    bridge = LLMBridge(cfg)
+    brain = CorticalBrain(bridge, path=tmp_path / "typed_chat_brain")
+    for name in ("sweden", "stockholm", "ulf_kristersson"):
+        brain.store.upsert(name, family="wikipedia")
+    brain.store.add_typed_synapses(
+        [
+            ("sweden", "capital", "stockholm", 0.99, 5),
+            ("sweden", "leader_name", "ulf_kristersson", 0.98, 4),
+        ]
+    )
+    sw_id = brain.store.id_of("sweden")
+    st_id = brain.store.id_of("stockholm")
+    cap_id = brain.store.typed_relation_id("capital")
+    assert sw_id is not None and st_id is not None and cap_id is not None
+    brain.store.set_evidence_store(_evidence(0.99, facts=[(sw_id, cap_id, st_id)]))
+
+    chat = UnifiedMontyChat(brain, solve_fn=lambda e, t: {}, sleep_fn=dict)
+    t1 = chat.handle_message("What is the capital of Sweden?", raw_mode=True)
+    assert t1.llm_chat_calls_this_turn == 0
+    assert t1.organ == "typed_fact_lookup"
+    assert "stockholm" in t1.reply.lower()
+    assert t1.brain_trace["typed_facts"][0]["relation"] == "capital"
+    assert t1.brain_trace["typed_facts"][0]["targets"][0]["confidence"] == pytest.approx(0.99, abs=0.01)
+
+    t2 = chat.handle_message("What is Sweden?", raw_mode=True)
+    assert t2.llm_chat_calls_this_turn == 0
+    assert t2.organ == "ltm_lookup"
+    assert "stockholm" in t2.reply.lower()
+    assert len(t2.brain_trace["typed_facts"]) == 2
+    brain.close()
+
+    session = PlaygroundSession(
+        cfg, initial_brain=tmp_path / "typed_chat_brain", runs_root=tmp_path, auto_load_understanding=False
+    )
+    insp = session.inspect_concept("sweden")
+    assert any(tf["relation"] == "capital" for tf in insp["typed_facts"])
+    ev = session.get_fact_evidence(src="sweden", rel="capital", dst="stockholm")
+    assert ev["found"] is True
+    assert ev["confidence"] == pytest.approx(0.99, abs=0.01)

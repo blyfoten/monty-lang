@@ -401,7 +401,9 @@ class EvidenceStore(MappedTables):
     def confidence_histogram(self, bins: int = 10) -> list[int]:
         """Number of facts per equal-width confidence bin over [0, 1]."""
         self._require_open()
-        return np.histogram(self.facts["confidence"], bins=bins, range=(0.0, 1.0))[0].tolist()
+        # Cast to contiguous float64 to avoid unaligned float32 SIMD segfaults in NumPy 2.5+.
+        confs = np.asarray(self.facts["confidence"], dtype=np.float64)
+        return np.histogram(confs, bins=bins, range=(0.0, 1.0))[0].tolist()
 
     def stats(self) -> dict[str, Any]:
         self._require_open()

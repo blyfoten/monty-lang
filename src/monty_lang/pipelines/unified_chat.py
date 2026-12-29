@@ -37,6 +37,7 @@ from monty_lang.pipelines.causal_skills import follow_up, reason
 
 CognitiveOrgan = Literal[
     "ltm_lookup",
+    "typed_fact_lookup",
     "socratic_clarify",
     "one_shot_teach",
     "contradiction_blocked",
@@ -235,10 +236,17 @@ class UnifiedMontyChat:
 
         answer = reason(self.brain, percept, stm)
         if answer is not None:
-            self._socratic_roles = set()
             if answer.organ != "honest_unknown":
+                self._socratic_roles = set()
                 stm.last = percept
-            elif auto_learn_unknowns:
+                return self._answer(
+                    clean, answer.reply, cast("CognitiveOrgan", answer.organ), raw_mode, answer.note, answer.trace
+                )
+            typed_fallback = self._try_typed_fact_lookup(clean, percept, raw_mode)
+            if typed_fallback is not None:
+                return typed_fallback
+            self._socratic_roles = set()
+            if auto_learn_unknowns:
                 return self._honest_unknown(
                     clean, raw_mode, answer.trace, auto_learn_unknowns=True, auto_learn_turns=auto_learn_turns
                 )
@@ -423,18 +431,246 @@ class UnifiedMontyChat:
         record = self.brain.store.get(cid)
         return record.family if record and record.family else "causal graph"
 
+    def _typed_facts_of(
+        self, cid: str, *, max_rels: int = 6, max_targets: int = 3
+    ) -> list[dict[str, Any]]:
+        """Read native mmap typed relations + calibrated evidence provenance for ``cid`` (0 LLM)."""
+        store = self.brain.store
+        if not store.typed_relations():
+            return []
+        out_rels = store.typed_relations_of(cid, direction="out")
+        if not out_rels:
+            return []
+        entries: list[dict[str, Any]] = []
+        for rel_label, _count in out_rels[:max_rels]:
+            hits = store.step_typed(cid, rel_label, top_k=max_targets)
+            if not hits:
+                continue
+            targets = []
+            for dst, score, _sup in hits:
+                ev = store.evidence_of(cid, rel_label, dst, limit=1)
+                if ev is not None:
+                    summary, mentions = ev
+                    m0 = mentions[0] if mentions else None
+                    targets.append(
+                        {
+                            "concept": dst,
+                            "confidence": round(float(summary.confidence), 3),
+                            "independent_pages": int(summary.independent_pages),
+                            "channels": list(summary.channels),
+                            "low_confidence": bool(summary.low_confidence),
+                            "snippet": m0.snippet if m0 else "",
+                            "page_id": int(m0.page_id) if m0 else None,
+                        }
+                    )
+                else:
+                    targets.append(
+                        {
+                            "concept": dst,
+                            "confidence": round(float(score), 3),
+                            "independent_pages": 1,
+                            "channels": [],
+                            "low_confidence": False,
+                            "snippet": "",
+                            "page_id": None,
+                        }
+                    )
+            if targets:
+                entries.append({"relation": rel_label, "targets": targets})
+        return entries
+
+    def _match_typed_relation_query(
+        self, text: str, percept: Percept
+    ) -> tuple[str, str, list[dict[str, Any]]] | None:
+        """0-LLM relation-targeted query against native mmap typed synapses (zero relation lists)."""
+        store = self.brain.store
+        if not store.typed_relations():
+            return None
+        tokens = tokenize(text)
+        # Strip English possessive suffix ('s) when scanning for concept mentions ("Marie Curie's")
+        clean_tokens = [
+            Token(t.text[:-2], t.start, t.end - 2) if t.text.endswith("'s") and len(t.text) > 3 else t
+            for t in tokens
+        ]
+        mentions = self.brain.mentions(clean_tokens)
+        candidates: list[str] = []
+        for m in mentions:
+            if m.concept and m.concept not in candidates:
+                candidates.append(m.concept)
+        for slot in (percept.topic, percept.effect, *percept.causes):
+            if slot and slot.concept and slot.concept not in candidates:
+                candidates.append(slot.concept)
+        if not candidates and self.working_memory.focus:
+            candidates.append(self.working_memory.focus)
+        if not candidates:
+            return None
+
+        stop = {
+            "what", "who", "where", "when", "which", "whose", "whom", "how", "why",
+            "is", "was", "were", "are", "be", "been", "the", "a", "an", "of", "in",
+            "on", "at", "to", "for", "from", "by", "with", "about", "did", "does",
+            "do", "has", "have", "had", "can", "could", "tell", "me", "show", "give",
+            "list", "name", "explain", "its", "their", "his", "her", "this", "that",
+            "and", "or",
+        }
+        all_words = [t.text for t in clean_tokens if t.text and t.text[0].isalnum()]
+        rel_meta = {
+            info["label"]: info for info in store.typed_relations().values()
+        }
+
+        best: tuple[float, str, str] | None = None
+        for cid in candidates:
+            out_rels = store.typed_relations_of(cid, direction="out")
+            if not out_rels:
+                continue
+            cid_parts = {p for p in cid.split("_") if p}
+            q_words = [w for w in all_words if w not in stop and w not in cid_parts and len(w) >= 3]
+            if not q_words:
+                continue
+            q_stems = {w[:5] for w in q_words}
+            for rel_label, _cnt in out_rels:
+                r_parts = [p for p in rel_label.split("_") if len(p) >= 2 and p not in stop]
+                r_stems = {p[:5] for p in r_parts}
+                # Also check Wikipedia-learned surface constructions stored natively on this relation!
+                info = rel_meta.get(rel_label) or {}
+                learned_phrases = [
+                    *(info.get("constructions") or ()),
+                    *(info.get("inverse_constructions") or ()),
+                ]
+                c_stems = {
+                    w[:5]
+                    for phrase in learned_phrases[:12]
+                    for w in phrase.lower().split()
+                    if len(w) >= 3 and w not in stop
+                }
+                label_hits = len(q_stems & r_stems)
+                constr_hits = len(q_stems & c_stems) if not label_hits else 0
+                if label_hits == 0 and constr_hits == 0:
+                    continue
+                if label_hits > 0:
+                    score = (label_hits / max(len(r_stems), 1)) + 0.35 * label_hits
+                else:
+                    score = 0.65 * constr_hits
+                score += 0.25 if len(cid_parts) >= 2 else 0.0
+                if best is None or score > best[0]:
+                    best = (score, cid, rel_label)
+
+        # Unsupervised fallback via fitted Word-SDR / embedding similarity if no exact stem overlap
+        if best is None and not self.bridge.config.is_offline or (
+            best is None and self.bridge.config.is_local
+        ):
+            for cid in candidates[:2]:
+                out_rels = store.typed_relations_of(cid, direction="out")[:14]
+                if not out_rels:
+                    continue
+                cid_parts = {p for p in cid.split("_") if p}
+                q_words = [w for w in all_words if w not in stop and w not in cid_parts and len(w) >= 3]
+                if not q_words:
+                    continue
+                rel_labels = [r for r, _ in out_rels]
+                vecs = self.bridge.embed([" ".join(q_words), *[r.replace("_", " ") for r in rel_labels]])
+                qv = vecs[0]
+                sims = vecs[1:] @ qv
+                top_i = int(sims.argmax())
+                top_sim = float(sims[top_i])
+                thresh = 0.38 if self.bridge.config.is_local else 0.68
+                if top_sim >= thresh and (best is None or top_sim > best[0]):
+                    best = (top_sim, cid, rel_labels[top_i])
+
+        if best is None:
+            return None
+        _, cid, rel_label = best
+        hits = store.step_typed(cid, rel_label, top_k=5)
+        if not hits:
+            return None
+        targets: list[dict[str, Any]] = []
+        for dst, score, _sup in hits:
+            ev = store.evidence_of(cid, rel_label, dst, limit=1)
+            if ev is not None:
+                summary, mentions_ev = ev
+                m0 = mentions_ev[0] if mentions_ev else None
+                targets.append(
+                    {
+                        "concept": dst,
+                        "confidence": round(float(summary.confidence), 3),
+                        "independent_pages": int(summary.independent_pages),
+                        "channels": list(summary.channels),
+                        "low_confidence": bool(summary.low_confidence),
+                        "snippet": m0.snippet if m0 else "",
+                        "page_id": int(m0.page_id) if m0 else None,
+                    }
+                )
+            else:
+                targets.append(
+                    {
+                        "concept": dst,
+                        "confidence": round(float(score), 3),
+                        "independent_pages": 1,
+                        "channels": [],
+                        "low_confidence": False,
+                        "snippet": "",
+                        "page_id": None,
+                    }
+                )
+        return cid, rel_label, targets
+
+    def _try_typed_fact_lookup(
+        self, text: str, percept: Percept, raw_mode: bool
+    ) -> ChatTurnResult | None:
+        typed_hit = self._match_typed_relation_query(text, percept)
+        if typed_hit is None:
+            return None
+        cid, rel_label, targets = typed_hit
+        self._socratic_roles = set()
+        self._attend(cid)
+        self.working_memory.last = Percept("recall", topic=Slot(cid, cid))
+        vals = ", ".join(
+            f"{t['concept'].replace('_', ' ')} (conf={t['confidence']:.2f})" for t in targets[:5]
+        )
+        snip = next((t["snippet"] for t in targets if t.get("snippet")), "")
+        snip_txt = f' — Evidence: "{snip}"' if snip else ""
+        reply = f"[{cid} · {rel_label.replace('_', ' ')}] {vals}{snip_txt}"
+        trace = {
+            "concept_id": cid,
+            "family": self._family(cid),
+            "relation": rel_label,
+            "typed_facts": [{"relation": rel_label, "targets": targets}],
+        }
+        note = f"Typed Synapse ({cid}.{rel_label}, conf={targets[0]['confidence']:.2f})"
+        return self._answer(text, reply, "typed_fact_lookup", raw_mode, note, trace)
+
     def _recall(
         self, text: str, percept: Percept, raw_mode: bool, *, auto_learn_unknowns: bool, auto_learn_turns: int
     ) -> ChatTurnResult:
         brain, stm = self.brain, self.working_memory
+
+        # 1. Relation-targeted query against native mmap typed synapses + evidence (0 LLM!)
+        typed_res = self._try_typed_fact_lookup(text, percept, raw_mode)
+        if typed_res is not None:
+            return typed_res
+
         cid = self._asked_concept(text, percept)
         if cid is not None:
             self._socratic_roles = set()
             self._attend(cid)
             stm.last = Percept("recall", topic=Slot(cid, cid))
             facts, family = self._facts(cid), self._family(cid)
-            reply = f"[{cid} | {family}] " + " ".join(f"{r}: {t}" for r, t in list(facts.items())[:5])
-            trace = {"concept_id": cid, "family": family, "facts": facts}
+            typed_facts = self._typed_facts_of(cid, max_rels=6, max_targets=3)
+            parts: list[str] = []
+            if typed_facts:
+                typed_str = " · ".join(
+                    f"{tf['relation'].replace('_', ' ')}: "
+                    + ", ".join(f"{x['concept'].replace('_', ' ')} ({x['confidence']:.2f})" for x in tf["targets"])
+                    for tf in typed_facts[:5]
+                )
+                parts.append(typed_str)
+            # Show explicit definitions/facts ahead of generic unsigned hyperlinks
+            for r, t in list(facts.items())[:5]:
+                if typed_facts and r in ("driven by", "drives"):
+                    continue
+                parts.append(f"{r}: {t}")
+            reply = f"[{cid} | {family}] " + (" | ".join(parts) if parts else "(stored in LTM)")
+            trace = {"concept_id": cid, "family": family, "facts": facts, "typed_facts": typed_facts}
             return self._answer(text, reply, "ltm_lookup", raw_mode, f"Exact LTM Match ({cid})", trace)
 
         def unknown(trace: dict[str, Any]) -> ChatTurnResult:
