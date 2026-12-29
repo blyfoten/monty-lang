@@ -50,6 +50,7 @@ CognitiveOrgan = Literal[
     "ltm_lookup",
     "typed_fact_lookup",
     "event_frame_lookup",
+    "graph_set_lookup",
     "socratic_clarify",
     "one_shot_teach",
     "contradiction_blocked",
@@ -374,9 +375,12 @@ class UnifiedMontyChat:
         if solved is not None:
             return solved
 
-        # Check calibrated direct typed synapses & Stage 3 EventFrames before generic
-        # multi-concept graph traversal, except on explicit causal/comparison actions.
+        # Check calibrated direct typed synapses, Stage 3 EventFrames, & reverse graph sets
+        # before generic multi-concept traversal, except on explicit causal/comparison actions.
         if percept.action not in ("predict", "verify", "analogy", "compare"):
+            set_direct = self._try_graph_set_lookup(clean, percept, raw_mode)
+            if set_direct is not None:
+                return set_direct
             typed_direct = self._try_typed_fact_lookup(clean, percept, raw_mode)
             if typed_direct is not None:
                 return typed_direct
@@ -395,6 +399,11 @@ class UnifiedMontyChat:
             typed_fallback = self._try_typed_fact_lookup(clean, percept, raw_mode)
             if typed_fallback is not None:
                 return typed_fallback
+            event_fallback = self._try_event_frame_lookup(
+                clean, percept, raw_mode, polar_verify=(percept.action == "verify")
+            )
+            if event_fallback is not None:
+                return event_fallback
             self._socratic_roles = set()
             if auto_learn_unknowns:
                 return self._honest_unknown(
@@ -406,6 +415,10 @@ class UnifiedMontyChat:
         checked = self._check_law(clean, raw_mode) if percept.action == "verify" else None
         if checked is not None:
             return checked
+        if percept.action == "verify":
+            event_ver = self._try_event_frame_lookup(clean, percept, raw_mode, polar_verify=True)
+            if event_ver is not None:
+                return event_ver
         return self._recall(
             clean, percept, raw_mode, auto_learn_unknowns=auto_learn_unknowns, auto_learn_turns=auto_learn_turns
         )
@@ -652,7 +665,7 @@ class UnifiedMontyChat:
         return entries
 
     def _try_event_frame_lookup(
-        self, text: str, percept: Percept, raw_mode: bool
+        self, text: str, percept: Percept, raw_mode: bool, *, polar_verify: bool = False
     ) -> ChatTurnResult | None:
         """Query native Stage 3 mmap EventFrameStore via O(1) entity posting lists (0 LLM)."""
         ef_store = self.brain.store.event_frames
@@ -662,9 +675,11 @@ class UnifiedMontyChat:
         tokens = tokenize(text)
         mentions = self._cortical_mentions(text, tokens)
         candidates: list[str] = []
+        mention_spans: dict[str, tuple[int, int]] = {}
         for m in mentions:
             if m.concept and m.concept not in candidates:
                 candidates.append(m.concept)
+                mention_spans[m.concept] = (m.first, m.last)
         for slot in (percept.topic, percept.effect, *percept.causes):
             if slot and slot.concept and slot.concept not in candidates:
                 candidates.append(slot.concept)
@@ -674,6 +689,7 @@ class UnifiedMontyChat:
         # Parse question structure with Level-1 learned grammar (0 rules)
         q_action_stems: set[str] = set()
         q_content_stems: set[str] = set()
+        q_upos: list[str] | None = None
         if self.grammar is not None:
             orig_forms = [text[t.start : t.end] for t in tokens]
             q_upos = self.grammar.predict_upos(orig_forms)
@@ -704,12 +720,31 @@ class UnifiedMontyChat:
         if not q_action_stems and not (extra_stems and (len(extra_stems) >= 2 or len(candidates) >= 2)):
             return None
 
+        # Detect polar yes/no verification natively from learned sentence-initial AUX
+        is_polar_q = polar_verify or (q_upos is not None and bool(q_upos) and q_upos[0] == "AUX")
+        all_frame_query_stems = q_action_stems | extra_stems
+
         # Gather candidate EventInstance IDs in O(1) via mmap entity posting lists,
         # prioritizing the most specific (fewest postings) entity first.
-        sorted_cands = sorted(candidates[:3], key=lambda c: len(ef_store.instances_by_entity(c)))
+        posting_counts = {c: len(ef_store.instances_by_entity(c)) for c in candidates[:4]}
+        sorted_cands = sorted(candidates[:4], key=lambda c: posting_counts[c])
+
+        # Identify specific anchor entities (PROPN or non-hub concepts with < 500 postings)
+        # so multi-entity queries stay faithful to the user's anchor (e.g. Sweden vs Byzantium!).
+        specific_anchors: list[str] = []
+        for c in sorted_cands:
+            is_propn = False
+            if q_upos is not None and c in mention_spans:
+                lo_i, hi_i = mention_spans[c]
+                is_propn = any(q_upos[k] == "PROPN" for k in range(lo_i, min(hi_i + 1, len(q_upos))))
+            if is_propn or (0 < posting_counts[c] < 500):
+                specific_anchors.append(c)
+        if not specific_anchors and sorted_cands:
+            specific_anchors = [sorted_cands[0]]
+
         inst_ids: list[int] = []
         seen_ids: set[int] = set()
-        for cid in sorted_cands:
+        for cid in sorted_cands[:3]:
             for iid in ef_store.instances_by_entity(cid)[:400]:
                 if iid not in seen_ids:
                     seen_ids.add(iid)
@@ -736,8 +771,8 @@ class UnifiedMontyChat:
             frame_hit = bool(
                 f_label
                 and (
-                    f_label in q_action_stems
-                    or any(f_label in s or s in f_label for s in q_action_stems if len(s) >= 4)
+                    f_label in all_frame_query_stems
+                    or any(f_label in s or s in f_label for s in all_frame_query_stems if len(s) >= 4)
                 )
             )
             ev_stems = {
@@ -749,6 +784,20 @@ class UnifiedMontyChat:
             verb_in_ev = sum(1 for v in q_action_stems if v in ev_stems)
 
             bound_ents = {e for ents in inst.role_fillers.values() for e in ents}
+
+            # Anchor-faithfulness gate: every specific anchor entity named by the user
+            # must be grounded in either the event's bound entities or its evidence stems.
+            anchors_ok = True
+            for anc in specific_anchors[:2]:
+                if anc in bound_ents:
+                    continue
+                anc_parts = [_simple_stem(p) for p in anc.split("_") if len(p) >= 3]
+                if not anc_parts or not all(p in ev_stems for p in anc_parts):
+                    anchors_ok = False
+                    break
+            if not anchors_ok:
+                continue
+
             ent_overlap = len(cand_set & bound_ents)
             # Also count entity-stem overlap in evidence for multi-concept compositional queries
             ev_ent_overlap = sum(
@@ -793,20 +842,23 @@ class UnifiedMontyChat:
 
         # Pick most salient answer head while always citing the grounded source sentence
         role_bits: list[str] = []
-        if ask_time_place and (inst.time or inst.place):
-            role_bits.append(inst.time or inst.place)
-        elif agents:
-            role_bits.append(f"AGENT: {agents[0]}")
-        elif patients:
-            role_bits.append(f"PATIENT: {patients[0]}")
-        if inst.time and not ask_time_place:
-            role_bits.append(inst.time)
-        if negated:
-            role_bits.append("NEGATED")
-
-        head_str = f" ({', '.join(role_bits)})" if role_bits else ""
-        reply = f'[Stage 3 Event · {f_label or "fact"}]{head_str} — "{inst.evidence}"'
-        focus_cid = candidates[0]
+        if is_polar_q:
+            verdict_str = "No (NEGATED)" if negated else "Yes (SUPPORTED)"
+            reply = f'[Stage 3 Event · {verdict_str}] — "{inst.evidence}"'
+        else:
+            if ask_time_place and (inst.time or inst.place):
+                role_bits.append(inst.time or inst.place)
+            elif agents:
+                role_bits.append(f"AGENT: {agents[0]}")
+            elif patients:
+                role_bits.append(f"PATIENT: {patients[0]}")
+            if inst.time and not ask_time_place:
+                role_bits.append(inst.time)
+            if negated:
+                role_bits.append("NEGATED")
+            head_str = f" ({', '.join(role_bits)})" if role_bits else ""
+            reply = f'[Stage 3 Event · {f_label or "fact"}]{head_str} — "{inst.evidence}"'
+        focus_cid = specific_anchors[0] if specific_anchors else candidates[0]
         self._socratic_roles = set()
         self._attend(focus_cid)
         self.working_memory.last = Percept("recall", topic=Slot(focus_cid, focus_cid))
@@ -819,6 +871,7 @@ class UnifiedMontyChat:
             "time": inst.time,
             "place": inst.place,
             "negated": negated,
+            "polar_verify": polar_verify,
             "evidence": inst.evidence,
             "score": round(best_score, 3),
             "frame_hit": frame_hit,
@@ -827,6 +880,204 @@ class UnifiedMontyChat:
         }
         note = f"Stage 3 EventFrame #{iid} ({f_label}, score={best_score:.2f})"
         return self._answer(text, reply, "event_frame_lookup", raw_mode, note, trace)
+
+    def _try_graph_set_lookup(
+        self, text: str, percept: Percept, raw_mode: bool
+    ) -> ChatTurnResult | None:
+        """Reverse-synapse neighborhood & set query over native mmap incoming typed synapses (0 LLM).
+
+        Handles both:
+        - Qualified member queries (e.g. ``"second largest city in Sweden"`` -> ``gothenburg``)
+        - Set/list queries (e.g. ``"List five cities in Sweden"`` -> ``stockholm, gothenburg, uppsala, ...``)
+        """
+        store = self.brain.store
+        if not store.typed_relations():
+            return None
+
+        tokens = tokenize(text)
+        upos = self._cortical_upos(text, tokens)
+        mentions = self._cortical_mentions(text, tokens)
+        candidates: list[str] = []
+        for m in mentions:
+            if m.concept and m.concept not in candidates:
+                candidates.append(m.concept)
+        for slot in (percept.topic, percept.effect, *percept.causes):
+            if slot and slot.concept and slot.concept not in candidates:
+                candidates.append(slot.concept)
+        # Also recover open-class tokens immediately after ADP (e.g. lowercase "of sweden")
+        if upos is not None:
+            for idx, t in enumerate(tokens):
+                if idx > 0 and upos[idx - 1] == "ADP" and upos[idx] in _OPEN_CLASS_UPOS:
+                    w = self._strip_possessive(t.text)
+                    cid_adp = self.brain.lookup([w]) if w and w[0].isalnum() else None
+                    if cid_adp and cid_adp not in candidates:
+                        candidates.append(cid_adp)
+        if not candidates:
+            return None
+
+        # Pick the MOST SPECIFIC anchor (fewest total incoming edges >= 2 — inverse degree
+        # specificity!) so e.g. 'sweden' always beats global type hubs like 'city' or 'list'.
+        anchor: str | None = None
+        in_rels: list[tuple[str, int]] = []
+        best_in_total: int | None = None
+        for cid in candidates:
+            rels = [
+                (r, cnt)
+                for r, cnt in store.typed_relations_of(cid, direction="in")
+                if not r.startswith("induced:") and cnt >= 2
+            ]
+            if not rels:
+                continue
+            tot = sum(c for _, c in rels)
+            if anchor is None or (best_in_total is not None and tot < best_in_total):
+                anchor = cid
+                in_rels = rels
+                best_in_total = tot
+        if anchor is None or not in_rels:
+            return None
+
+        # Extract non-anchor open-class modifier/category stems + optional requested count (NUM)
+        anchor_stems = {_simple_stem(p) for p in anchor.split("_") if len(p) >= 3}
+        anchor_token_indices = {
+            k for m in mentions if m.concept == anchor for k in range(m.first, m.last + 1)
+        }
+        mod_stems: list[str] = []
+        req_count: int | None = None
+        num_words = {
+            "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+            "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        }
+        has_plural_noun = False
+        for idx, t in enumerate(tokens):
+            if idx in anchor_token_indices:
+                continue
+            w = self._strip_possessive(t.text)
+            if not w or not w[0].isalnum():
+                continue
+            u = upos[idx] if upos is not None else ""
+            if w.isdigit():
+                req_count = max(2, min(12, int(w)))
+                continue
+            if w in num_words:
+                req_count = num_words[w]
+                continue
+            if u in {"AUX", "PRON", "DET", "ADP", "CCONJ", "SCONJ", "PART", "PUNCT", "OTHER"}:
+                continue
+            if u == "VERB" and w in {"list", "name", "show", "give", "find", "know", "tell"}:
+                continue
+            st = _simple_stem(w)
+            if len(st) < 3 or st in anchor_stems:
+                continue
+            if st not in mod_stems:
+                mod_stems.append(st)
+            if u == "NOUN" and w.endswith("s") and not w.endswith("ss"):
+                has_plural_noun = True
+
+        if not mod_stems:
+            return None
+
+        # Scan top incoming calibrated neighbors of anchor across its strongest incoming relations
+        # Prioritize spatial/membership relations by member count (subdivision_name, country, location, ...)
+        in_rels_sorted = sorted(in_rels, key=lambda rc: -rc[1])[:4]
+        scored_members: list[tuple[int, float, str, str, str]] = []
+        seen_members: set[str] = set()
+        ef_store = store.event_frames
+
+        for rel_label, _cnt in in_rels_sorted:
+            hits = store.step_typed(anchor, rel_label, direction="in", top_k=45)
+            for member_cid, score, _sup in hits:
+                if member_cid in seen_members or member_cid == anchor:
+                    continue
+                seen_members.add(member_cid)
+                ev = store.evidence_of(member_cid, rel_label, anchor, limit=1)
+                conf = float(ev[0].confidence) if ev is not None else float(score)
+                if ev is not None and ev[0].low_confidence:
+                    continue
+                rec = store.get(member_cid)
+                desc = rec.description if rec and rec.description else ""
+                text_pool = desc
+                if not text_pool and ef_store is not None:
+                    eids = ef_store.instances_by_entity(member_cid)[:2]
+                    text_pool = " ".join(ef_store.get_instance(eid).evidence for eid in eids)
+                if not text_pool:
+                    continue
+                m_stems = {
+                    _simple_stem(w)
+                    for w in text_pool.split()
+                    if w and any(ch.isalpha() for ch in w)
+                }
+                # Count how many query modifier stems match this member's stored memory
+                matched_mods = sum(1 for ms in mod_stems if ms in m_stems or any(ms[:4] == s[:4] for s in m_stems if len(ms) >= 4 and len(s) >= 4))
+                if matched_mods == 0:
+                    continue
+                scored_members.append((matched_mods, conf, member_cid, rel_label, desc or text_pool))
+
+        if not scored_members:
+            return None
+
+        scored_members.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        top_hits, top_conf, top_cid, top_rel, top_desc = scored_members[0]
+        second_hits = scored_members[1][0] if len(scored_members) > 1 else 0
+
+        # Branch A: Specific qualified member (e.g. "second largest city in Sweden" -> gothenburg!)
+        is_list_request = req_count is not None or has_plural_noun or (tokens and tokens[0].text == "list")
+        if not is_list_request and len(mod_stems) >= 2 and top_hits >= 2 and top_hits > second_hits:
+            self._socratic_roles = set()
+            self._attend(top_cid)
+            self.working_memory.last = Percept("recall", topic=Slot(top_cid, top_cid))
+            reply = f'[Graph Member · {anchor} ← {top_rel.replace("_", " ")}] {top_cid.replace("_", " ")} (conf={top_conf:.2f}) — "{top_desc}"'
+            trace = {
+                "anchor": anchor,
+                "relation": top_rel,
+                "member": top_cid,
+                "confidence": round(top_conf, 3),
+                "matched_modifiers": top_hits,
+                "total_modifiers": len(mod_stems),
+                "description": top_desc,
+            }
+            return self._answer(
+                text,
+                reply,
+                "graph_set_lookup",
+                raw_mode,
+                f"Graph Member ({top_cid} via {anchor} ← {top_rel})",
+                trace,
+            )
+
+        # Branch B: Set / List query (e.g. "List five cities in Sweden")
+        if is_list_request and len(scored_members) >= 2:
+            want_n = req_count or 5
+            picked = scored_members[:want_n]
+            self._socratic_roles = set()
+            self._attend(anchor)
+            self.working_memory.last = Percept("recall", topic=Slot(anchor, anchor))
+            names_str = ", ".join(f"{cid.replace('_', ' ')} ({conf:.2f})" for _, conf, cid, _, _ in picked)
+            reply = f"[Graph Set · {anchor} ← {top_rel.replace('_', ' ')} ({len(picked)} shown of {len(scored_members)} matched)] {names_str}"
+            trace = {
+                "anchor": anchor,
+                "relation": top_rel,
+                "modifiers": mod_stems,
+                "matches": [
+                    {
+                        "concept": cid,
+                        "confidence": round(conf, 3),
+                        "relation": rel,
+                        "matched_modifiers": hits_n,
+                        "description": desc[:160],
+                    }
+                    for hits_n, conf, cid, rel, desc in picked
+                ],
+            }
+            return self._answer(
+                text,
+                reply,
+                "graph_set_lookup",
+                raw_mode,
+                f"Graph Set ({len(picked)} members of {anchor})",
+                trace,
+            )
+
+        return None
 
     def _match_typed_relation_query(
         self, text: str, percept: Percept
@@ -926,7 +1177,7 @@ class UnifiedMontyChat:
                 sims = vecs[1:] @ qv
                 top_i = int(sims.argmax())
                 top_sim = float(sims[top_i])
-                thresh = 0.42 if self.bridge.config.is_local else 0.68
+                thresh = 0.56 if self.bridge.config.is_local else 0.72
                 if top_sim >= thresh and (best is None or top_sim > best[0]):
                     best = (top_sim, cid, rel_labels[top_i])
 
@@ -1000,13 +1251,17 @@ class UnifiedMontyChat:
     ) -> ChatTurnResult:
         brain, stm = self.brain, self.working_memory
 
-        # 1. Relation-targeted query against native mmap typed synapses + Stage 3 EventFrames (0 LLM!)
+        # 1. Relation-targeted query against native mmap typed synapses, Stage 3 EventFrames,
+        # and reverse graph sets (0 LLM!)
         typed_res = self._try_typed_fact_lookup(text, percept, raw_mode)
         if typed_res is not None:
             return typed_res
         event_res = self._try_event_frame_lookup(text, percept, raw_mode)
         if event_res is not None:
             return event_res
+        set_res = self._try_graph_set_lookup(text, percept, raw_mode)
+        if set_res is not None:
+            return set_res
 
         cid = self._asked_concept(text, percept)
         if cid is not None:
@@ -1049,6 +1304,50 @@ class UnifiedMontyChat:
             reply = f"[{cid} | {family}] " + (" | ".join(parts) if parts else "(stored in LTM)")
             trace = {"concept_id": cid, "family": family, "facts": facts, "typed_facts": typed_facts}
             return self._answer(text, reply, "ltm_lookup", raw_mode, f"Exact LTM Match ({cid})", trace)
+
+        # Honest Missing-Attribute Gate: if a question already named a specific known concept
+        # (e.g. "Who is the president of Mars?") and asked for an unstored attribute/event,
+        # admit the gap honestly instead of falling into whole-brain clue-guessing.
+        if text.endswith("?") and percept.action != "clue":
+            toks_q = tokenize(text)
+            q_mentions = self._cortical_mentions(text, toks_q)
+            q_upos = self._cortical_upos(text, toks_q)
+            if q_mentions and q_upos is not None:
+                propn_anchors = [
+                    m.concept
+                    for m in q_mentions
+                    if m.concept
+                    and any(q_upos[k] == "PROPN" for k in range(m.first, min(m.last + 1, len(q_upos))))
+                ]
+                if propn_anchors:
+                    anchor_cid = propn_anchors[-1]
+                    anc_parts = {_simple_stem(p) for p in anchor_cid.split("_") if len(p) >= 3}
+                    asked_attrs = [
+                        t.text
+                        for t, u in zip(toks_q, q_upos)
+                        if u in {"NOUN", "VERB"}
+                        and t.text
+                        and t.text[0].isalnum()
+                        and len(t.text) >= 3
+                        and _simple_stem(t.text) not in anc_parts
+                    ]
+                    if asked_attrs:
+                        attr_str = ", ".join(asked_attrs[:3])
+                        self._socratic_roles = set()
+                        self._attend(anchor_cid)
+                        reply = (
+                            f"[{anchor_cid} | {self._family(anchor_cid)}] I know '{anchor_cid.replace('_', ' ')}', "
+                            f"but I don't have a stored fact about '{attr_str}' for it in Long-Term Memory yet."
+                        )
+                        trace = {"status": "missing_attribute", "concept_id": anchor_cid, "asked_attributes": asked_attrs}
+                        return self._answer(
+                            text,
+                            reply,
+                            "honest_unknown",
+                            raw_mode,
+                            f"Honest Missing Attribute ({anchor_cid}.{asked_attrs[0]})",
+                            trace,
+                        )
 
         def unknown(trace: dict[str, Any]) -> ChatTurnResult:
             self._socratic_roles = set()
