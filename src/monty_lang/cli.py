@@ -1987,5 +1987,178 @@ def ingest_prose(
     console.print_json(json.dumps(rep.to_dict()))
 
 
+@app.command("agency-proof")
+def agency_proof(
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the Phase 1 Active-Inference Agency Proof report."),
+    ] = Path("runs/agency_proof_report.json"),
+) -> None:
+    """Run the 3-part falsifiable Phase 1 Active-Inference Dialogue Agency Proof (0 LLM)."""
+    from monty_lang.eval.agency_proof import run_agency_proof
+
+    rep = run_agency_proof()
+    console.rule("[bold cyan]Phase 1 Falsifiable Proof: Active-Inference Dialogue Policy, Drives & Online Adaptation")
+
+    t1 = Table(title="1. Policy Ablation (60 Dialogues: EIG Active-Inference vs Fixed Greedy vs Random)")
+    t1.add_column("Policy")
+    t1.add_column("Accuracy", justify="right")
+    t1.add_column("Trap Hallucination", justify="right")
+    t1.add_column("False-Premise Hallucination", justify="right")
+    for mode in ("eig", "fixed", "random"):
+        m = rep.policy_ablation[mode]
+        t1.add_row(
+            mode.upper(),
+            f"{m['accuracy']*100:.1f}%",
+            f"{m['trap_hallucination_rate']*100:.1f}%",
+            f"{m['false_premise_hallucination_rate']*100:.1f}%",
+        )
+    console.print(t1)
+
+    da = rep.drive_autonomy
+    console.print(
+        f"\n[bold]2. Homeostatic Drive Autonomy Ablation:[/bold] "
+        f"{'[green]PASS[/green]' if da['passed'] else '[red]FAIL[/red]'} "
+        f"(Drives ON → {da['drives_on']['selected_action']} [trigger={da['drives_on']['trigger']}], "
+        f"Drives Ablated → {da['drives_ablated']['selected_action']})"
+    )
+    oa = rep.online_adaptation
+    console.print(
+        f"[bold]3. Online ActionModelStore Adaptation + Mmap Reload:[/bold] "
+        f"{'[green]PASS[/green]' if oa['passed'] else '[red]FAIL[/red]'} "
+        f"({oa['action_before_feedback']} → {oa['action_after_reload']} in {oa['turns_to_shift']} feedback turns, "
+        f"reliability {oa['answer_reliability_before']} → {oa['answer_reliability_after_reload']})"
+    )
+    console.print(
+        f"\n[bold]OVERALL PHASE 1 AGENCY PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
+    )
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+@app.command("train-broca")
+def train_broca(
+    ud_dir: Annotated[
+        Path,
+        typer.Option(help="Directory containing UD_English-EWT CoNLL-U files."),
+    ] = Path("runs/corpora/ud_en_ewt"),
+    output: Annotated[
+        Path,
+        typer.Option(help="Output .npz path for the trained 0-LLM CorticalBrocaModel."),
+    ] = Path("runs/encoders/cortical_broca_ud_ewt.npz"),
+    epochs: Annotated[int, typer.Option(min=1, max=30, help="Training epochs per Broca SDR column.")] = 8,
+    max_train: Annotated[int | None, typer.Option(help="Optional cap on training sentences.")] = None,
+) -> None:
+    """Train Monty's 0-LLM Learned Cortical Broca Generator on UD_English-EWT."""
+    from monty_lang.learning.cortical_broca import CorticalBrocaModel
+    from monty_lang.learning.cortical_reader import load_conllu
+
+    train_path = ud_dir / "en_ewt-ud-train.conllu"
+    dev_path = ud_dir / "en_ewt-ud-dev.conllu"
+    if not train_path.exists():
+        console.print(f"[red]Missing UD train split:[/red] {train_path}")
+        raise typer.Exit(1)
+
+    console.rule("[bold cyan]Training Monty 0-LLM Learned Cortical Broca Generator (UD_English-EWT)")
+    train_sents = load_conllu(train_path, max_sentences=max_train)
+    broca = CorticalBrocaModel()
+    stats = broca.train_from_conllu(train_sents, epochs=epochs)
+    console.print(
+        f"Trained 3 Broca SDR columns in [bold green]{stats['elapsed_seconds']}s[/bold green] "
+        f"({stats['num_plans']} slot plans, {stats['num_morph_scripts']} morph scripts, "
+        f"{stats['num_observed_lemmas']} UD lemma forms)"
+    )
+    if dev_path.exists():
+        dev_eval = broca.evaluate_conllu(load_conllu(dev_path))
+        broca.metadata["dev_metrics"] = dev_eval
+        console.print(
+            f"Held-out UD Dev: plan_top1=[bold]{dev_eval['plan_top1_accuracy']*100:.1f}%[/bold], "
+            f"plan_top3=[bold]{dev_eval['plan_top3_accuracy']*100:.1f}%[/bold], "
+            f"morph_acc=[bold]{dev_eval['morph_inflection_accuracy']*100:.2f}%[/bold], "
+            f"head_token_f1=[bold]{dev_eval['clause_head_token_f1']*100:.1f}%[/bold]"
+        )
+    saved = broca.save(output)
+    console.print(f"[green]Saved CorticalBrocaModel to {saved} ({saved.stat().st_size / (1024 * 1024):.2f} MB)[/green]")
+
+
+@app.command("broca-proof")
+def broca_proof(
+    broca_model: Annotated[
+        Path,
+        typer.Option(help="Path to trained CorticalBrocaModel .npz."),
+    ] = Path("runs/encoders/cortical_broca_ud_ewt.npz"),
+    wernicke_model: Annotated[
+        Path,
+        typer.Option(help="Path to trained CorticalGrammarModel .npz."),
+    ] = Path("runs/encoders/cortical_reader_ud_ewt.npz"),
+    ud_test: Annotated[
+        Path | None,
+        typer.Option(help="Optional held-out UD_English-EWT test split."),
+    ] = Path("runs/corpora/ud_en_ewt/en_ewt-ud-test.conllu"),
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the Phase 2 Broca Proof report."),
+    ] = Path("runs/broca_proof_report.json"),
+) -> None:
+    """Run the 3-part falsifiable Phase 2 Cortical Broca + Closed Sensory–Motor SDR Proof (0 LLM)."""
+    from monty_lang.eval.broca_proof import run_broca_proof
+    from monty_lang.learning.cortical_broca import CorticalBrocaModel
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel
+
+    if not broca_model.exists() or not wernicke_model.exists():
+        console.print("[red]Missing Broca or Wernicke model .npz. Run train-reader & train-broca first.[/red]")
+        raise typer.Exit(1)
+
+    broca = CorticalBrocaModel.load(broca_model)
+    wernicke = CorticalGrammarModel.load(wernicke_model)
+    rep = run_broca_proof(
+        broca,
+        wernicke,
+        broca_model_path=str(broca_model),
+        wernicke_model_path=str(wernicke_model),
+        ud_test_path=ud_test if (ud_test and ud_test.exists()) else None,
+    )
+
+    console.rule("[bold cyan]Phase 2 Falsifiable Proof: 0-LLM Learned Cortical Broca + Closed SDR Loop")
+    if rep.ud_test_metrics:
+        um = rep.ud_test_metrics
+        console.print(
+            f"[bold]Part A — Held-Out UD Test ({um['sentences']} sentences, {um['clauses_evaluated']} clauses):[/bold] "
+            f"Slot-Plan Top-1={um['plan_top1_accuracy']*100:.1f}%, Top-3={um['plan_top3_accuracy']*100:.1f}%, "
+            f"Verb Morphology={um['morph_inflection_accuracy']*100:.2f}%, Clause-Head Token F1={um['clause_head_token_f1']*100:.1f}%"
+        )
+    ol, cl = rep.open_loop_metrics, rep.closed_loop_metrics
+    t2 = Table(title="Part B: Closed-Loop Broca ↔ Wernicke 65k-SDR Round-Trip (200 Structured EventFrames)")
+    t2.add_column("Mode")
+    t2.add_column("Verified Rate (>=0.85 SDR)", justify="right")
+    t2.add_column("Mean 65k-SDR Containment", justify="right")
+    t2.add_column("Polarity Preservation", justify="right")
+    t2.add_row("Open-Loop Broca (No Repair)", f"{ol['verified_rate']*100:.1f}%", f"{ol['mean_sdr_containment']:.4f}", f"{ol['polarity_preservation']*100:.1f}%")
+    t2.add_row(
+        "Closed-Loop Broca ↔ Wernicke",
+        f"[bold green]{cl['verified_rate']*100:.1f}%[/bold green]",
+        f"[bold green]{cl['mean_sdr_containment']:.4f}[/bold green]",
+        f"[bold green]{cl['polarity_preservation']*100:.1f}%[/bold green]",
+    )
+    console.print(t2)
+    console.print(f"Motor repairs triggered: {cl['repairs_triggered']} (repair gain: {cl['repair_gain']*100:+.1f} pts)")
+
+    fv = rep.fail_visibly_proof
+    console.print(
+        f"[bold]Part C — Zero-Cache Fail-Visibly Truthfulness:[/bold] "
+        f"{'[green]PASS[/green]' if fv['passed'] else '[red]FAIL[/red]'} "
+        f"→ generated: [italic]{escape(fv['generated_text'])}[/italic]"
+    )
+    console.print(
+        f"\n[bold]OVERALL PHASE 2 BROCA PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
+    )
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
 if __name__ == "__main__":
     app()

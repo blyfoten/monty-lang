@@ -1,0 +1,234 @@
+"""Tests for Phase 0 (Zero-Prose Clean Brain), Phase 1 (Active-Inference Agency), and Phase 2 (0-LLM Cortical Broca)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from monty_lang.eval.agency_proof import run_agency_proof
+from monty_lang.eval.broca_proof import run_broca_proof
+from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.cortical_broca import BrocaFrame, CorticalBrocaModel
+from monty_lang.learning.cortical_reader import CorticalGrammarModel, load_conllu
+from monty_lang.learning.dialogue_agency import (
+    ACTION_TO_ID,
+    ActiveDialoguePolicy,
+    TurnEvidenceSignals,
+)
+from monty_lang.llm_bridge.client import LLMBridge
+from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.pipelines.prose_ingest import (
+    build_prose_event_frame_store,
+    strip_raw_prose_from_event_frames,
+)
+from monty_lang.pipelines.unified_chat import UnifiedMontyChat
+from monty_lang.storage.cortical_store import CorticalStore, EncoderMetadata
+
+_MINI_CONLLU = """\
+# text = Marie Curie discovered radium in 1898.
+1\tMarie\tMarie\tPROPN\tNNP\tNumber=Sing\t3\tnsubj\t_\t_
+2\tCurie\tCurie\tPROPN\tNNP\tNumber=Sing\t1\tflat\t_\t_
+3\tdiscovered\tdiscover\tVERB\tVBD\tMood=Ind|Tense=Past|VerbForm=Fin\t0\troot\t_\t_
+4\tradium\tradium\tNOUN\tNN\tNumber=Sing\t3\tobj\t_\t_
+5\tin\tin\tADP\tIN\t_\t6\tcase\t_\t_
+6\t1898\t1898\tNUM\tCD\tNumType=Card\t3\tobl\t_\t_
+7\t.\t.\tPUNCT\t.\t_\t3\tpunct\t_\t_
+
+# text = Antonio Meucci did not invent the radio.
+1\tAntonio\tAntonio\tPROPN\tNNP\tNumber=Sing\t5\tnsubj\t_\t_
+2\tMeucci\tMeucci\tPROPN\tNNP\tNumber=Sing\t1\tflat\t_\t_
+3\tdid\tdo\tAUX\tVBD\tMood=Ind|Tense=Past|VerbForm=Fin\t5\taux\t_\t_
+4\tnot\tnot\tPART\tRB\t_\t5\tadvmod\t_\t_
+5\tinvent\tinvent\tVERB\tVB\tVerbForm=Inf\t0\troot\t_\t_
+6\tthe\tthe\tDET\tDT\tDefinite=Def|PronType=Art\t7\tdet\t_\t_
+7\tradio\tradio\tNOUN\tNN\tNumber=Sing\t5\tobj\t_\t_
+8\t.\t.\tPUNCT\t.\t_\t5\tpunct\t_\t_
+
+# text = The telephone was invented by Antonio Meucci.
+1\tThe\tthe\tDET\tDT\tDefinite=Def|PronType=Art\t2\tdet\t_\t_
+2\ttelephone\ttelephone\tNOUN\tNN\tNumber=Sing\t4\tnsubj:pass\t_\t_
+3\twas\tbe\tAUX\tVBD\tMood=Ind|Number=Sing|Person=3|Tense=Past|VerbForm=Fin\t4\taux:pass\t_\t_
+4\tinvented\tinvent\tVERB\tVBN\tTense=Past|VerbForm=Part\t0\troot\t_\t_
+5\tby\tby\tADP\tIN\t_\t6\tcase\t_\t_
+6\tAntonio\tAntonio\tPROPN\tNNP\tNumber=Sing\t4\tobl:agent\t_\t_
+7\tMeucci\tMeucci\tPROPN\tNNP\tNumber=Sing\t6\tflat\t_\t_
+8\t.\t.\tPUNCT\t.\t_\t4\tpunct\t_\t_
+
+# text = The engineer never calibrated the valve.
+1\tThe\tthe\tDET\tDT\tDefinite=Def|PronType=Art\t2\tdet\t_\t_
+2\tengineer\tengineer\tNOUN\tNN\tNumber=Sing\t4\tnsubj\t_\t_
+3\tnever\tnever\tADV\tRB\t_\t4\tadvmod\t_\t_
+4\tcalibrated\tcalibrate\tVERB\tVBD\tMood=Ind|Tense=Past|VerbForm=Fin\t0\troot\t_\t_
+5\tthe\tthe\tDET\tDT\tDefinite=Def|PronType=Art\t6\tdet\t_\t_
+6\tvalve\tvalve\tNOUN\tNN\tNumber=Sing\t4\tobj\t_\t_
+7\t.\t.\tPUNCT\t.\t_\t4\tpunct\t_\t_
+"""
+
+
+# ---------------------------------------------------------------------------
+# Phase 0: Clean-Brain Zero-Prose & Fail-Visibly Tests
+# ---------------------------------------------------------------------------
+
+
+def test_phase0_strip_raw_prose_and_zero_evidence_dependence(tmp_path: Path) -> None:
+    """Stripping raw prose leaves only opaque provenance IDs and chat fails visibly on bad bindings."""
+    brain_dir = tmp_path / "clean_brain"
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
+    enc = EncoderMetadata.from_bridge_config(cfg)
+    bridge = LLMBridge(cfg)
+    store = CorticalStore.create(brain_dir, encoder=enc)
+    brain = CorticalBrain(bridge, store=store, subspace_dim=64, seed=42)
+    try:
+        brain.store.upsert("telephone", description="A communication device.", family="device")
+        brain.store.upsert("october", description="The tenth month of the year.", family="time")
+        ef = build_prose_event_frame_store(
+            [
+                (
+                    "telephone",
+                    "invent",
+                    "invented",
+                    "October",
+                    "telephone",
+                    "",
+                    "",
+                    1,
+                    "Antonio Meucci invented the telephone in 1856.",
+                )
+            ]
+        )
+        # First verify build_prose_event_frame_store ALREADY refuses raw prose (stores only wiki:...)
+        assert all(ev.startswith("wiki:") for ev in ef._evidence.list if ev)
+        # Simulate a legacy pre-Phase-0 brain with raw prose injected, then strip it on disk
+        ef._evidence.list[:] = ["Antonio Meucci invented the telephone in 1856."]
+        brain.store.set_event_frames(ef)
+    finally:
+        brain.close()
+
+    stats = strip_raw_prose_from_event_frames(brain_dir, encoder=enc)
+    assert stats["replaced"] == 1
+
+    # Reopen and verify zero raw prose strings survive in EventFrameStore
+    with CorticalStore.open(brain_dir, encoder=enc, read_only=True) as reopened:
+        assert all(ev.startswith("wiki:") for ev in reopened.event_frames._evidence.list if ev)
+        inst = reopened.event_frames.get_instance(0)
+        assert inst is not None
+        assert "Antonio Meucci" not in inst.evidence
+
+    # Chat must score and answer strictly from structured roles (visibly saying October, never Meucci!)
+    store2 = CorticalStore.open(brain_dir, encoder=enc, read_only=False)
+    brain2 = CorticalBrain(bridge, store=store2, subspace_dim=64, seed=42)
+    try:
+        chat = UnifiedMontyChat(brain2, solve_fn=lambda **_: {}, sleep_fn=dict)
+        res = chat.handle_message("Who invented the telephone?", raw_mode=True)
+        assert "october" in res.reply.lower()
+        assert "antonio meucci" not in res.reply.lower()
+        assert res.brain_trace["agency"]["action"]
+    finally:
+        brain2.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Active-Inference Dialogue Policy & Homeostatic Drives Tests
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_agency_proof_passes() -> None:
+    """Full falsifiable Phase 1 agency proof must pass all 3 parts."""
+    report = run_agency_proof()
+    assert report.passed is True
+    assert report.policy_ablation["eig"]["accuracy"] >= 0.90
+    assert (
+        report.policy_ablation["eig"]["trap_hallucination_rate"]
+        < report.policy_ablation["fixed"]["trap_hallucination_rate"]
+    )
+    assert report.drive_autonomy["passed"] is True
+    assert report.online_adaptation["passed"] is True
+
+
+def test_phase1_drives_and_feedback_persist_across_reload(tmp_path: Path) -> None:
+    """Homeostatic drives and ActionModelStore updates persist across CorticalStore close/reopen."""
+    brain_dir = tmp_path / "persist_brain"
+    enc = EncoderMetadata.from_bridge_config(LLMBridgeConfig(backend="mock", embedding_dim=64))
+    with CorticalStore.create(brain_dir, encoder=enc) as store:
+        store.upsert("mars", description="The fourth planet from the Sun.", family="planet")
+        policy = ActiveDialoguePolicy.from_cortical_store(store)
+        sig = TurnEvidenceSignals(
+            clear_memory_score=0.15,
+            unknown_score=0.90,
+            can_forage=False,
+        )
+        dec = policy.select_action(sig)
+        assert dec.action in {"ASK_CLARIFICATION", "ABSTAIN", "FORAGE"}
+        rel_before = float(policy.store.action_reliabilities[ACTION_TO_ID["ANSWER"]])
+        fb = policy.record_feedback("USER_CORRECTED", frame_name="CLEAR_MEMORY", action_name="ANSWER")
+        assert fb["updated"] is True
+        rel_after = float(fb["new_reliability"])
+        assert rel_after < rel_before
+        policy.persist_to_cortical_store(store)
+
+    with CorticalStore.open(brain_dir, encoder=enc, read_only=True) as store2:
+        policy2 = ActiveDialoguePolicy.from_cortical_store(store2)
+        assert policy2.drives.coherence_tension > 0.0
+        reloaded_rel = float(policy2.store.action_reliabilities[ACTION_TO_ID["ANSWER"]])
+        assert abs(reloaded_rel - rel_after) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: 0-LLM Learned Cortical Broca & Closed Sensory-Motor Loop Tests
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_broca_mini_train_save_load_and_fail_visibly(tmp_path: Path) -> None:
+    """Mini CoNLL-U train -> save -> load parity + zero-template fail-visibly realization."""
+    conllu = tmp_path / "mini.conllu"
+    conllu.write_text(_MINI_CONLLU, encoding="utf-8")
+    sents = load_conllu(conllu)
+
+    broca = CorticalBrocaModel()
+    meta = broca.train_from_conllu(sents * 8, epochs=6)
+    assert meta["num_plans"] >= 3
+    assert broca.neg_word == "not"
+    assert broca.neg_bare_word == "never"
+    assert broca.passive_prep == "by"
+
+    model_path = tmp_path / "mini_broca.npz"
+    broca.save(model_path)
+    loaded = CorticalBrocaModel.load(model_path)
+
+    # Corrupted frame must be spoken visibly with October (zero caching)
+    corrupted = BrocaFrame(action="invent", agent="October", patient="telephone", polarity=1)
+    out = loaded.generate(corrupted, wernicke=None, closed_loop=False)
+    assert "october" in out.text.lower()
+    assert "invent" in out.text.lower()
+    assert "telephone" in out.text.lower()
+
+    # Denial must preserve polarity using UD-learned auxiliary + negation
+    denied = BrocaFrame(
+        action="invent",
+        agent="Antonio Meucci",
+        patient="radio",
+        polarity=-1,
+        dialogue_act="DENY",
+    )
+    out_neg = loaded.generate(denied, wernicke=None, closed_loop=False)
+    assert "not" in out_neg.text.lower() or "never" in out_neg.text.lower()
+    assert "antonio meucci" in out_neg.text.lower()
+
+
+def test_phase2_full_broca_proof_when_models_present() -> None:
+    """If trained UD Broca + Wernicke models exist locally, run full closed-loop proof."""
+    broca_path = CorticalBrocaModel.discover_default()
+    wernicke_path = CorticalGrammarModel.discover_default()
+    if broca_path is None or wernicke_path is None:
+        return
+    broca = CorticalBrocaModel.load(broca_path)
+    wernicke = CorticalGrammarModel.load(wernicke_path)
+    report = run_broca_proof(
+        broca,
+        wernicke,
+        broca_model_path=str(broca_path),
+        wernicke_model_path=str(wernicke_path),
+    )
+    assert report.passed is True
+    assert report.closed_loop_metrics["verified_rate"] >= 0.90
+    assert report.closed_loop_metrics["repair_gain"] >= 0.0
+    assert report.fail_visibly_proof["passed"] is True

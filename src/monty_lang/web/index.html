@@ -1696,6 +1696,8 @@ function renderChatHistory(history) {
   const organColor = {
     ltm_lookup: '#38bdf8',
     typed_fact_lookup: '#34d399',
+    event_frame_lookup: '#c084fc',
+    graph_set_lookup: '#2dd4bf',
     socratic_clarify: '#fbbf24',
     one_shot_teach: '#34d399',
     contradiction_blocked: '#fb7185',
@@ -1722,6 +1724,18 @@ function renderChatHistory(history) {
     const col = organColor[h.organ] || '#38bdf8';
     const modeTag = h.raw_mode && h.llm_chat_calls_this_turn === 0 ? 'RAW MONTY (0 LLM)' : `${h.raw_mode ? 'RAW+EXPLORE' : 'BROCA'} (${h.llm_chat_calls_this_turn} LLM)`;
     let extraLearnHtml = '';
+    if (h.brain_trace && h.brain_trace.agency) {
+      const ag = h.brain_trace.agency;
+      const dr = ag.drives_after || {};
+      const eigVal = (ag.eig_by_action || {})[ag.action];
+      const trigHtml = ag.autonomous_drive_trigger ? ` · <span style="color:var(--amber);">DRIVE→${esc(ag.autonomous_drive_trigger)}</span>` : '';
+      const brocaInfo = h.brain_trace.broca_verification
+        ? ` · <span style="color:${h.brain_trace.broca_verification.verified ? 'var(--green)' : 'var(--amber)'};">BROCA 65k-SDR=${h.brain_trace.broca_verification.containment} (${h.brain_trace.broca_verification.verified ? 'VERIFIED' : 'REPAIRED'})</span>`
+        : '';
+      extraLearnHtml += `<div style="margin-top:5px;padding:4px 8px;background:#0b1020;border-left:2px solid #a78bfa;border-radius:0 6px 6px 0;font-family:var(--mono);font-size:10.5px;color:var(--muted);">
+        <b style="color:#d8b4fe;">AGENCY:</b> ${esc(ag.action)} (${esc(ag.top_frame)}) · H=${ag.entropy_bits}b · EIG=${eigVal ?? 0} · Drives[ep=${dr.epistemic_pressure ?? 0}, cons=${dr.consolidation_pressure ?? 0}, coh=${dr.coherence_tension ?? 0}]${trigHtml}${brocaInfo}
+      </div>`;
+    }
     if (h.brain_trace && Array.isArray(h.brain_trace.typed_facts) && h.brain_trace.typed_facts.length) {
       const tfRows = h.brain_trace.typed_facts.slice(0, 6).map(tf => {
         const tgtBadges = (tf.targets || []).map(t => {

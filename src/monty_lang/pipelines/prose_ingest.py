@@ -391,7 +391,9 @@ def build_prose_event_frame_store(
 
     for idx, (art_cid, stem, _act_surf, agent, patient, time_ob, place_ob, polarity, sent) in enumerate(raw_events):
         fid = frame_to_id[stem]
-        ev_id = evidence.intern(sent)
+        # Store ONLY an opaque external provenance ID — NEVER raw English prose text!
+        prov_id = f"wiki:{art_cid or 'doc'}:{idx}"
+        ev_id = evidence.intern(prov_id)
         tm_id = times.intern(time_ob) if time_ob else 0
         pl_id = places.intern(place_ob) if place_ob else 0
 
@@ -661,3 +663,65 @@ def ingest_prose_into_store(
 
     report.elapsed_seconds = round(time.perf_counter() - t0, 2)
     return report
+
+
+def strip_raw_prose_from_event_frames(
+    store_dir: str | Path,
+    *,
+    encoder: EncoderMetadata,
+) -> dict[str, int]:
+    """Replace any raw prose strings in ``EventFrameStore._evidence`` with opaque IDs.
+
+    Preserves 100% of structured integer role bindings (``frame``, ``AGENT``, ``PATIENT``,
+    ``OBLIQUE``, ``TIME``, ``PLACE``, ``POLARITY``, ``TOPIC``) while enforcing the clean-brain
+    invariant (zero raw English text stored in EventFrameStore).
+    """
+    with CorticalStore.open(store_dir, encoder=encoder, read_only=False) as store:
+        ef = store.event_frames
+        if ef is None or ef.num_instances == 0:
+            return {"instances": 0, "replaced": 0}
+        n_inst = ef.num_instances
+        new_ev = _SymbolIndex()
+        replaced = 0
+        inst_arr = np.array(ef._instances, dtype=EVENT_INSTANCE_DTYPE, copy=True)
+        for iid in range(int(inst_arr.shape[0])):
+            old_ev_id = int(inst_arr[iid]["evidence_id"])
+            old_txt = ef._evidence.label(old_ev_id)
+            if old_txt and not old_txt.startswith("wiki:"):
+                replaced += 1
+            # Derive compact opaque provenance key from TOPIC binding (if present)
+            b_off = int(inst_arr[iid]["bindings_offset"])
+            b_len = int(inst_arr[iid]["bindings_length"])
+            topic_lbl = "doc"
+            for b in ef._bindings[b_off : b_off + b_len]:
+                if int(b["role"]) == ROLE_ID_TOPIC:
+                    topic_lbl = ef._entities.label(int(b["entity"])) or "doc"
+                    break
+            inst_arr[iid]["evidence_id"] = new_ev.intern(f"wiki:{topic_lbl}:{iid}")
+
+        clean_ef = EventFrameStore(
+            frames=np.array(ef._frames, dtype=EVENT_FRAME_DTYPE, copy=True),
+            event_roles=np.array(ef._event_roles, dtype=U32_DTYPE, copy=True),
+            constructions=np.array(ef._constructions, dtype=CONSTRUCTION_DTYPE, copy=True),
+            alignments=np.array(ef._alignments, dtype=ALIGNMENT_DTYPE, copy=True),
+            instances=inst_arr,
+            bindings=np.array(ef._bindings, dtype=BINDING_DTYPE, copy=True),
+            pattern_span=np.array(ef._pattern_span, copy=True),
+            pattern_postings=np.array(ef._pattern_postings, dtype=U32_DTYPE, copy=True),
+            entity_span=np.array(ef._entity_span, copy=True),
+            entity_postings=np.array(ef._entity_postings, dtype=U32_DTYPE, copy=True),
+            frame_span=np.array(ef._frame_span, copy=True),
+            frame_postings=np.array(ef._frame_postings, dtype=U32_DTYPE, copy=True),
+            patterns=_SymbolIndex(ef._patterns.list),
+            roles=_SymbolIndex(ef._roles.list),
+            entities=_SymbolIndex(ef._entities.list),
+            evidence=new_ev,
+            times=_SymbolIndex(ef._times.list),
+            places=_SymbolIndex(ef._places.list),
+            frame_labels=list(ef._frame_labels),
+            mentions=np.array(ef._mentions, dtype=MENTION_DTYPE, copy=True),
+            mention_slots=np.array(ef._mention_slots, dtype=MENTION_SLOT_DTYPE, copy=True),
+            read_only=False,
+        )
+        store.set_event_frames(clean_ef)
+        return {"instances": n_inst, "replaced": replaced}

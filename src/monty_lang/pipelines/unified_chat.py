@@ -25,6 +25,10 @@ from monty_lang.learning.cognitive_roles import (
     lead_fact_from_card,
 )
 from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.cortical_broca import (
+    BrocaFrame,
+    CorticalBrocaModel,
+)
 from monty_lang.learning.cortical_intent import (
     Mention,
     Percept,
@@ -35,6 +39,7 @@ from monty_lang.learning.cortical_intent import (
     tokenize,
 )
 from monty_lang.learning.cortical_reader import (
+    ROLE_ID_ACTION,
     ROLE_ID_AGENT,
     ROLE_ID_OBLIQUE,
     ROLE_ID_PATIENT,
@@ -42,6 +47,12 @@ from monty_lang.learning.cortical_reader import (
     CorticalGrammarModel,
     OrthographicSDRIndex,
     _simple_stem,
+    encode_phrase_sdr,
+)
+from monty_lang.learning.dialogue_agency import (
+    ActiveDialoguePolicy,
+    PolicyDecision,
+    TurnEvidenceSignals,
 )
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
@@ -114,6 +125,21 @@ def _discover_grammar() -> CorticalGrammarModel | None:
         return None
 
 
+@lru_cache(maxsize=2)
+def _load_cached_broca(path_str: str) -> CorticalBrocaModel:
+    return CorticalBrocaModel.load(path_str)
+
+
+def _discover_broca() -> CorticalBrocaModel | None:
+    cand: Path | None = CorticalBrocaModel.discover_default()
+    if cand is None:
+        return None
+    try:
+        return _load_cached_broca(str(cand.resolve()))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def extract_equation(text: str) -> tuple[str, str] | None:
     """The equation (or ``d/dx(...)``) in a message, and the symbol to solve it for."""
     at = text.find("d/d")
@@ -151,6 +177,7 @@ class UnifiedMontyChat:
         sleep_fn: Callable[[], dict[str, Any]],
         explore_fn: Callable[..., dict[str, Any]] | None = None,
         grammar: CorticalGrammarModel | None = None,
+        broca: CorticalBrocaModel | None = None,
         use_default_grammar: bool = True,
     ) -> None:
         assert brain.bridge is not None
@@ -162,8 +189,13 @@ class UnifiedMontyChat:
         self.grammar: CorticalGrammarModel | None = (
             grammar if grammar is not None else (_discover_grammar() if use_default_grammar else None)
         )
+        self.broca: CorticalBrocaModel | None = (
+            broca if broca is not None else (_discover_broca() if use_default_grammar else None)
+        )
         self._ortho_index: OrthographicSDRIndex | None = None
         self._ortho_count: int = -1
+        self.agency = ActiveDialoguePolicy.from_cortical_store(self.brain.store)
+        self._last_decision: PolicyDecision | None = None
         self.working_memory = WorkingMemory()
         self.facts_taught_since_sleep: int = 0
         self.reset_conversation()
@@ -306,6 +338,7 @@ class UnifiedMontyChat:
                 for role, group in slots.items() for s in group if s and s.recalled
             ],
             "working_memory": self.working_memory.snapshot(),
+            **({"agency": self._last_decision.to_dict()} if self._last_decision is not None else {}),
         }
         stats = self.bridge.stats
         embedded = stats.embedded_texts - self._embed_mark[0]
@@ -344,6 +377,33 @@ class UnifiedMontyChat:
             temperature=0.2,
         ).strip()
 
+    def _observe_user_feedback(self, clean: str) -> dict[str, Any] | None:
+        """Detect user correction or clarification feedback and update ActionModelStore online."""
+        if self.agency.last_action_id is None:
+            return None
+        toks = tokenize(clean)
+        words = [t.text for t in toks if t.text and t.text[0].isalnum()]
+        if not words or len(words) > 10:
+            return None
+        # Detect corrective disagreement via learned UD NEGATION column (zero regexes)
+        is_neg_feedback = False
+        if self.grammar is not None:
+            _, _, clauses = self.grammar.parse_sentence(clean)
+            if any(cl.negated for cl in clauses) and len(words) <= 7 and not clean.endswith("?") or words[0] == "no" and len(words) <= 6 and not clean.endswith("?"):
+                is_neg_feedback = True
+        elif words[0] == "no" and len(words) <= 6 and not clean.endswith("?"):
+            is_neg_feedback = True
+
+        if is_neg_feedback:
+            fb = self.agency.record_feedback("USER_CORRECTED")
+            self.agency.persist_to_cortical_store(self.brain.store)
+            return fb
+        if self.agency.last_action_id == 1 and not clean.endswith("?"):  # ASK_CLARIFICATION followed by user clue
+            fb = self.agency.record_feedback("ENTROPY_DROPPED")
+            self.agency.persist_to_cortical_store(self.brain.store)
+            return fb
+        return None
+
     def handle_message(
         self,
         user_text: str,
@@ -352,7 +412,7 @@ class UnifiedMontyChat:
         auto_learn_unknowns: bool = False,
         auto_learn_turns: int = 10,
     ) -> ChatTurnResult:
-        """Process one natural conversational message through Monty's unified cognitive loop."""
+        """Process one natural conversational message through Stage 5 Active-Inference Agency."""
         clean = user_text.strip()
         if not clean:
             raise ValueError("Message cannot be empty.")
@@ -360,67 +420,185 @@ class UnifiedMontyChat:
         self.turn_count += 1
         stats, stm = self.bridge.stats, self.working_memory
         self._embed_mark = (stats.embedded_texts, stats.total_embed_seconds)
+        self._last_decision = None
         stm.decay()
+
+        # 1. Online ActionModelStore adaptation from user's reaction to Monty's previous turn
+        self._observe_user_feedback(clean)
+
         percept = intent_column().read(clean, lambda toks: self._cortical_mentions(clean, toks), stm)
         if percept.action in ("opposite", "reverse"):
             percept = follow_up(self.brain, percept, stm)
         self._percept = percept
 
-        if percept.action == "sleep" and percept.confidence > 0.5:  # it is slow, so be sure
-            return self._sleep(clean, raw_mode)
+        # Direct imperative teaching & symbolic equation solving
         if percept.action == "teach":
+            self.agency.drives.on_novel_memory(0.22)
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                allowed_actions=("ANSWER",),
+                apply_drives=False,
+            )
+            self.agency.persist_to_cortical_store(self.brain.store)
             return self._teach(clean, percept, raw_mode)
         equation = extract_equation(clean)
-        solved = self._solve(clean, *equation, raw_mode) if equation else None
-        if solved is not None:
-            return solved
-
-        # Check calibrated direct typed synapses, Stage 3 EventFrames, & reverse graph sets
-        # before generic multi-concept traversal, except on explicit causal/comparison actions.
-        if percept.action not in ("predict", "verify", "analogy", "compare"):
-            set_direct = self._try_graph_set_lookup(clean, percept, raw_mode)
-            if set_direct is not None:
-                return set_direct
-            typed_direct = self._try_typed_fact_lookup(clean, percept, raw_mode)
-            if typed_direct is not None:
-                return typed_direct
-            event_direct = self._try_event_frame_lookup(clean, percept, raw_mode)
-            if event_direct is not None:
-                return event_direct
-
-        answer = reason(self.brain, percept, stm)
-        if answer is not None:
-            if answer.organ != "honest_unknown":
-                self._socratic_roles = set()
-                stm.last = percept
-                return self._answer(
-                    clean, answer.reply, cast("CognitiveOrgan", answer.organ), raw_mode, answer.note, answer.trace
+        if equation:
+            solved = self._solve(clean, *equation, raw_mode)
+            if solved is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
                 )
-            typed_fallback = self._try_typed_fact_lookup(clean, percept, raw_mode)
-            if typed_fallback is not None:
-                return typed_fallback
-            event_fallback = self._try_event_frame_lookup(
-                clean, percept, raw_mode, polar_verify=(percept.action == "verify")
-            )
-            if event_fallback is not None:
-                return event_fallback
-            self._socratic_roles = set()
-            if auto_learn_unknowns:
+                return solved
+
+        # 2. Gather belief signals across Monty's memory organs (no fixed if/else early exits)
+        signals = TurnEvidenceSignals(
+            can_forage=bool(auto_learn_unknowns and self.explore_fn is not None and not self.bridge.config.is_local),
+            can_sleep=True,
+        )
+        explicit_sleep = percept.action == "sleep" and percept.confidence > 0.5
+        if explicit_sleep:
+            signals.consolidation_score = 1.0
+
+        direct_candidate: ChatTurnResult | None = None
+        multihop_candidate: ChatTurnResult | None = None
+        contradiction_candidate: ChatTurnResult | None = None
+        unknown_trace: dict[str, Any] = {}
+        verify_event_candidate: ChatTurnResult | None = None
+
+        if not explicit_sleep:
+            if percept.action not in ("predict", "verify", "analogy", "compare"):
+                direct_candidate = (
+                    self._try_graph_set_lookup(clean, percept, raw_mode)
+                    or self._try_typed_fact_lookup(clean, percept, raw_mode)
+                    or self._try_event_frame_lookup(clean, percept, raw_mode)
+                )
+                if direct_candidate is not None:
+                    signals.clear_memory_score = 0.96
+
+            if direct_candidate is None:
+                answer = reason(self.brain, percept, stm)
+                if answer is not None:
+                    if answer.organ != "honest_unknown":
+                        verdict = str(answer.trace.get("verdict", ""))
+                        if answer.organ == "claim_verification" and verdict.startswith("CONTRADICTED"):
+                            signals.contradiction_score = 1.0
+                            contradiction_candidate = self._answer(
+                                clean,
+                                answer.reply,
+                                cast("CognitiveOrgan", answer.organ),
+                                raw_mode,
+                                answer.note,
+                                answer.trace,
+                            )
+                        else:
+                            signals.multihop_score = 0.98
+                            multihop_candidate = self._answer(
+                                clean,
+                                answer.reply,
+                                cast("CognitiveOrgan", answer.organ),
+                                raw_mode,
+                                answer.note,
+                                answer.trace,
+                            )
+                    else:
+                        direct_candidate = self._try_typed_fact_lookup(
+                            clean, percept, raw_mode
+                        ) or self._try_event_frame_lookup(
+                            clean, percept, raw_mode, polar_verify=(percept.action == "verify")
+                        )
+                        if direct_candidate is not None:
+                            signals.clear_memory_score = 0.92
+                        else:
+                            signals.unknown_score = 0.95
+                            unknown_trace = dict(answer.trace)
+
+                if direct_candidate is None and multihop_candidate is None and contradiction_candidate is None:
+                    checked = self._check_law(clean, raw_mode) if percept.action == "verify" else None
+                    if checked is not None:
+                        verdict = str(checked.brain_trace.get("verdict", ""))
+                        if "REJECT" in verdict or "CONTRADICT" in verdict or "LIE" in verdict:
+                            signals.contradiction_score = 1.0
+                            contradiction_candidate = checked
+                        else:
+                            signals.clear_memory_score = 0.96
+                            direct_candidate = checked
+                    elif percept.action == "verify":
+                        verify_event_candidate = self._try_event_frame_lookup(
+                            clean, percept, raw_mode, polar_verify=True
+                        )
+                        if verify_event_candidate is not None:
+                            if verify_event_candidate.brain_trace.get("negated"):
+                                signals.contradiction_score = 0.95
+                                contradiction_candidate = verify_event_candidate
+                            else:
+                                signals.clear_memory_score = 0.95
+                                direct_candidate = verify_event_candidate
+
+        # Determine feasible actions from gathered memory signals
+        feasible: list[Any] = ["ABSTAIN"]
+        if explicit_sleep or self.agency.drives.consolidation_pressure >= 0.72:
+            feasible.append("SLEEP_CONSOLIDATE")
+        if direct_candidate is not None:
+            feasible.append("ANSWER")
+        if multihop_candidate is not None:
+            feasible.append("REASON_MULTI_HOP")
+        if contradiction_candidate is not None:
+            feasible.append("CHALLENGE_CONTRADICTION")
+        if signals.can_forage and signals.unknown_score > 0.5:
+            feasible.append("FORAGE")
+
+        # If no direct/multihop/contradiction/sleep hit, delegate to _recall (which scores
+        # exact LTM, ambiguity/Socratic EIG, or honest missing-attribute / unknown).
+        if not explicit_sleep and direct_candidate is None and multihop_candidate is None and contradiction_candidate is None:
+            if signals.unknown_score >= 0.9:
+                decision = self.agency.select_action(signals, allowed_actions=feasible)
+                self._last_decision = decision
+                self.agency.persist_to_cortical_store(self.brain.store)
+                if decision.action == "SLEEP_CONSOLIDATE":
+                    return self._sleep(clean, raw_mode)
+                if decision.action == "FORAGE" and self.explore_fn is not None:
+                    return self._learn_by_curiosity(clean, raw_mode, auto_learn_turns)
                 return self._honest_unknown(
-                    clean, raw_mode, answer.trace, auto_learn_unknowns=True, auto_learn_turns=auto_learn_turns
+                    clean,
+                    raw_mode,
+                    {**unknown_trace, "status": "agency_abstain", "entropy_bits": decision.entropy_bits},
+                    auto_learn_unknowns=auto_learn_unknowns,
+                    auto_learn_turns=auto_learn_turns,
                 )
-            return self._answer(
-                clean, answer.reply, cast("CognitiveOrgan", answer.organ), raw_mode, answer.note, answer.trace
+            return self._recall(
+                clean, percept, raw_mode, auto_learn_unknowns=auto_learn_unknowns, auto_learn_turns=auto_learn_turns
             )
-        checked = self._check_law(clean, raw_mode) if percept.action == "verify" else None
-        if checked is not None:
-            return checked
-        if percept.action == "verify":
-            event_ver = self._try_event_frame_lookup(clean, percept, raw_mode, polar_verify=True)
-            if event_ver is not None:
-                return event_ver
-        return self._recall(
-            clean, percept, raw_mode, auto_learn_unknowns=auto_learn_unknowns, auto_learn_turns=auto_learn_turns
+
+        # 3. Stage 5 Active-Inference Action Selection (EIG + Pragmatic Utility + Homeostatic Drives)
+        decision = self.agency.select_action(signals, allowed_actions=feasible)
+        self._last_decision = decision
+        self.agency.persist_to_cortical_store(self.brain.store)
+
+        if decision.action == "SLEEP_CONSOLIDATE":
+            return self._sleep(clean, raw_mode)
+        if decision.action == "CHALLENGE_CONTRADICTION" and contradiction_candidate is not None:
+            self._socratic_roles = set()
+            stm.last = percept
+            contradiction_candidate.brain_trace["agency"] = decision.to_dict()
+            return contradiction_candidate
+        if decision.action == "REASON_MULTI_HOP" and multihop_candidate is not None:
+            self._socratic_roles = set()
+            stm.last = percept
+            multihop_candidate.brain_trace["agency"] = decision.to_dict()
+            return multihop_candidate
+        if decision.action == "ANSWER" and direct_candidate is not None:
+            direct_candidate.brain_trace["agency"] = decision.to_dict()
+            return direct_candidate
+        if decision.action == "FORAGE" and self.explore_fn is not None:
+            return self._learn_by_curiosity(clean, raw_mode, auto_learn_turns)
+        return self._honest_unknown(
+            clean,
+            raw_mode,
+            {"status": "agency_abstain", "entropy_bits": decision.entropy_bits},
+            auto_learn_unknowns=False,
+            auto_learn_turns=auto_learn_turns,
         )
 
     def _sleep(self, text: str, raw_mode: bool) -> ChatTurnResult:
@@ -764,10 +942,10 @@ class UnifiedMontyChat:
             inst = ef_store.get_instance(iid)
             f_rec = ef_store.frame_record(inst.frame_id)
             f_label = f_rec.label if f_rec is not None else ""
-            if not inst.evidence:
-                continue
 
-            # Compute structural match: frame/verb alignment + bound entity roles + evidence stems
+            # STRICT CLEAN-BRAIN INVARIANT: score ONLY from structured integer role bindings
+            # (frame_label, AGENT, PATIENT, OBLIQUE, TOPIC, TIME, PLACE, POLARITY) — NEVER
+            # inspect or word-match inst.evidence!
             frame_hit = bool(
                 f_label
                 and (
@@ -775,45 +953,46 @@ class UnifiedMontyChat:
                     or any(f_label in s or s in f_label for s in all_frame_query_stems if len(s) >= 4)
                 )
             )
-            ev_stems = {
+            bound_ents = {e for ents in inst.role_fillers.values() for e in ents}
+            # Extract stems strictly from structured bound role fillers + time/place slots
+            role_texts: list[str] = [e.replace("_", " ") for e in bound_ents]
+            if inst.time:
+                role_texts.append(inst.time)
+            if inst.place:
+                role_texts.append(inst.place)
+            role_stems = {
                 _simple_stem(w)
-                for w in inst.evidence.split()
+                for txt in role_texts
+                for w in txt.split()
                 if w and any(ch.isalpha() for ch in w)
             }
-            extra_hits = len(extra_stems & ev_stems)
-            verb_in_ev = sum(1 for v in q_action_stems if v in ev_stems)
+            extra_hits = len(extra_stems & role_stems)
 
-            bound_ents = {e for ents in inst.role_fillers.values() for e in ents}
-
-            # Anchor-faithfulness gate: every specific anchor entity named by the user
-            # must be grounded in either the event's bound entities or its evidence stems.
+            # Anchor-faithfulness gate strictly against structured bound entities & role stems
             anchors_ok = True
             for anc in specific_anchors[:2]:
                 if anc in bound_ents:
                     continue
                 anc_parts = [_simple_stem(p) for p in anc.split("_") if len(p) >= 3]
-                if not anc_parts or not all(p in ev_stems for p in anc_parts):
+                if not anc_parts or not any(p in role_stems for p in anc_parts):
                     anchors_ok = False
                     break
             if not anchors_ok:
                 continue
 
             ent_overlap = len(cand_set & bound_ents)
-            # Also count entity-stem overlap in evidence for multi-concept compositional queries
-            ev_ent_overlap = sum(
-                1 for cid in cand_set if all(_simple_stem(p) in ev_stems for p in cid.split("_") if len(p) >= 3)
+            stem_ent_overlap = sum(
+                1 for cid in cand_set if any(_simple_stem(p) in role_stems for p in cid.split("_") if len(p) >= 3)
             )
-            eff_ent_overlap = max(ent_overlap, ev_ent_overlap)
+            eff_ent_overlap = max(ent_overlap, stem_ent_overlap)
 
-            # Strict precision gate: require either a verb/frame hit OR modifier + multi-concept match
-            if not frame_hit and verb_in_ev == 0 and not (extra_hits >= 2 or (extra_hits >= 1 and eff_ent_overlap >= 2)):
+            # Strict precision gate: require either a verb/frame hit OR structured modifier + multi-concept match
+            if not frame_hit and not (extra_hits >= 2 or (extra_hits >= 1 and eff_ent_overlap >= 2)):
                 continue
 
             score = 0.0
             if frame_hit:
                 score += 3.5
-            elif verb_in_ev > 0:
-                score += 2.2 * verb_in_ev
             score += 2.0 * extra_hits
             score += 1.6 * eff_ent_overlap
 
@@ -840,24 +1019,87 @@ class UnifiedMontyChat:
         obliques = [o.replace("_", " ") for o in inst.role_fillers.get(ROLE_ID_OBLIQUE, ()) if o]
         negated = "NEGATED" in inst.role_fillers.get(ROLE_ID_POLARITY, ())
 
-        # Pick most salient answer head while always citing the grounded source sentence
-        role_bits: list[str] = []
+        # Verify 65,536-bit Stage 3 RolePermutationTable round-trip on the winning structured bindings
+        sdr_containment = 0.0
+        rb = self.brain.store.role_binding
+        if rb is not None:
+            fillers_sdr = [(ROLE_ID_ACTION, encode_phrase_sdr(f_label or "event", sdr_bits=rb.sdr_bits))]
+            if agents:
+                fillers_sdr.append((ROLE_ID_AGENT, encode_phrase_sdr(agents[0], sdr_bits=rb.sdr_bits)))
+            if patients:
+                fillers_sdr.append((ROLE_ID_PATIENT, encode_phrase_sdr(patients[0], sdr_bits=rb.sdr_bits)))
+            bound_sdr = rb.compose_event_sdr(fillers_sdr)
+            if agents:
+                sdr_containment = rb.containment(
+                    encode_phrase_sdr(agents[0], sdr_bits=rb.sdr_bits),
+                    rb.unbind(ROLE_ID_AGENT, bound_sdr),
+                )
+            elif patients:
+                sdr_containment = rb.containment(
+                    encode_phrase_sdr(patients[0], sdr_bits=rb.sdr_bits),
+                    rb.unbind(ROLE_ID_PATIENT, bound_sdr),
+                )
+
+        # Render strictly from structured bindings — using Monty's own 0-LLM Learned
+        # Cortical Broca generator + closed Broca↔Wernicke 65k-SDR verification when available!
+        # NEVER quote raw inst.evidence; any binding error fails visibly.
+        slot_parts: list[str] = []
+        if agents:
+            slot_parts.append(f"AGENT={agents[0]}")
+        slot_parts.append(f"ACTION={f_label or 'event'}")
+        if patients:
+            slot_parts.append(f"PATIENT={patients[0]}")
+        if inst.time:
+            slot_parts.append(f"TIME={inst.time}")
+        if inst.place:
+            slot_parts.append(f"PLACE={inst.place}")
+        if negated:
+            slot_parts.append("POLARITY=NEGATED")
+        struct_summary = " · ".join(slot_parts)
+        prov_ref = inst.evidence if (inst.evidence and inst.evidence.startswith("wiki:")) else f"event:{iid}"
+
+        broca_ver: dict[str, Any] | None = None
+        spoken_text = struct_summary
+        if self.broca is not None and f_label:
+            def _prefer_surface(vals: list[str]) -> str:
+                if not vals:
+                    return ""
+                cased = [v for v in vals if any(ch.isupper() for ch in v)]
+                return cased[0] if cased else vals[0]
+
+            b_frame = BrocaFrame(
+                action=f_label,
+                agent=_prefer_surface(agents),
+                patient=_prefer_surface(patients),
+                time=inst.time or "",
+                place=inst.place or "",
+                polarity=-1 if negated else 1,
+                dialogue_act="DENY" if negated else "ASSERT",
+                voice="active",
+                tense="Past",
+            )
+            b_out = self.broca.generate(
+                b_frame,
+                wernicke=self.grammar,
+                role_table=rb,
+                closed_loop=self.grammar is not None,
+            )
+            if b_out.text:
+                spoken_text = b_out.text
+                broca_ver = {
+                    "plan_used": b_out.plan_used,
+                    "attempts": b_out.attempt_count,
+                    "repaired": b_out.repaired,
+                    "verified": b_out.verified,
+                    "containment": b_out.sdr_containment,
+                    "polarity_matched": b_out.polarity_matched,
+                }
+
         if is_polar_q:
             verdict_str = "No (NEGATED)" if negated else "Yes (SUPPORTED)"
-            reply = f'[Stage 3 Event · {verdict_str}] — "{inst.evidence}"'
+            reply = f"[Stage 3 Event · {verdict_str}] {spoken_text} ({struct_summary}; ref: {prov_ref})"
         else:
-            if ask_time_place and (inst.time or inst.place):
-                role_bits.append(inst.time or inst.place)
-            elif agents:
-                role_bits.append(f"AGENT: {agents[0]}")
-            elif patients:
-                role_bits.append(f"PATIENT: {patients[0]}")
-            if inst.time and not ask_time_place:
-                role_bits.append(inst.time)
-            if negated:
-                role_bits.append("NEGATED")
-            head_str = f" ({', '.join(role_bits)})" if role_bits else ""
-            reply = f'[Stage 3 Event · {f_label or "fact"}]{head_str} — "{inst.evidence}"'
+            reply = f"[Stage 3 Event · {f_label or 'fact'}] {spoken_text} ({struct_summary}; ref: {prov_ref})"
         focus_cid = specific_anchors[0] if specific_anchors else candidates[0]
         self._socratic_roles = set()
         self._attend(focus_cid)
@@ -871,14 +1113,16 @@ class UnifiedMontyChat:
             "time": inst.time,
             "place": inst.place,
             "negated": negated,
-            "polar_verify": polar_verify,
-            "evidence": inst.evidence,
+            "polar_verify": is_polar_q,
+            "provenance_ref": prov_ref,
+            "sdr_containment": round(sdr_containment, 4),
             "score": round(best_score, 3),
             "frame_hit": frame_hit,
             "extra_stem_hits": extra_hits,
             "query_first": first_low,
+            **({"broca_verification": broca_ver} if broca_ver is not None else {}),
         }
-        note = f"Stage 3 EventFrame #{iid} ({f_label}, score={best_score:.2f})"
+        note = f"Stage 3 EventFrame #{iid} ({f_label}, score={best_score:.2f}, 65k-SDR={sdr_containment:.2f})"
         return self._answer(text, reply, "event_frame_lookup", raw_mode, note, trace)
 
     def _try_graph_set_lookup(
@@ -995,10 +1239,14 @@ class UnifiedMontyChat:
                     continue
                 rec = store.get(member_cid)
                 desc = rec.description if rec and rec.description else ""
-                text_pool = desc
-                if not text_pool and ef_store is not None:
-                    eids = ef_store.instances_by_entity(member_cid)[:2]
-                    text_pool = " ".join(ef_store.get_instance(eid).evidence for eid in eids)
+                # Combine structured Stage 3 role fillers + typed outgoing targets + concept lead
+                struct_tokens: list[str] = []
+                if ef_store is not None:
+                    for eid in ef_store.instances_by_entity(member_cid)[:3]:
+                        e_inst = ef_store.get_instance(eid)
+                        for ents in e_inst.role_fillers.values():
+                            struct_tokens.extend(e.replace("_", " ") for e in ents)
+                text_pool = " ".join([desc, *struct_tokens]).strip()
                 if not text_pool:
                     continue
                 m_stems = {
@@ -1265,6 +1513,10 @@ class UnifiedMontyChat:
 
         cid = self._asked_concept(text, percept)
         if cid is not None:
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=0.98, can_sleep=False),
+                allowed_actions=("ANSWER", "ABSTAIN"),
+            )
             self._socratic_roles = set()
             self._attend(cid)
             stm.last = Percept("recall", topic=Slot(cid, cid))
@@ -1332,6 +1584,11 @@ class UnifiedMontyChat:
                         and _simple_stem(t.text) not in anc_parts
                     ]
                     if asked_attrs:
+                        self._last_decision = self.agency.select_action(
+                            TurnEvidenceSignals(unknown_score=0.96, can_sleep=False),
+                            allowed_actions=("ABSTAIN",),
+                        )
+                        self.agency.persist_to_cortical_store(self.brain.store)
                         attr_str = ", ".join(asked_attrs[:3])
                         self._socratic_roles = set()
                         self._attend(anchor_cid)
@@ -1382,21 +1639,37 @@ class UnifiedMontyChat:
 
         self._socratic_roles.add(role)
         if snap.second_concept is not None and snap.margin < 1.25 and len(self._socratic_roles) < 3:
-            asked = brain.propose_next_role(list(UNIVERSAL_ROLES), self._socratic_roles)
-            question = UNIVERSAL_SOCRATIC_QUESTIONS.get(asked, f"Can you tell me about its {asked}?")
-            stm.excite(top, effect=0.5)
-            stm.excite(snap.second_concept, effect=0.5)
-            stm.focus = None
-            reply = (
-                f"I'm torn between '{top}' and '{snap.second_concept}' (margin={snap.margin:+.2f}). {question}"
+            amb_dec = self.agency.select_action(
+                TurnEvidenceSignals(
+                    clear_memory_score=max(0.0, min(0.65, snap.margin / 1.5)),
+                    ambiguity_score=0.95,
+                    can_sleep=False,
+                ),
+                allowed_actions=("ANSWER", "ASK_CLARIFICATION", "ABSTAIN"),
             )
-            trace = {
-                "top": top, "second": snap.second_concept, "margin": round(snap.margin, 3),
-                "asked_role": asked, "clarifying_question": question,
-            }
-            note = f"Splitting {top} vs {snap.second_concept} (margin {snap.margin:+.2f})"
-            return self._answer(text, reply, "socratic_clarify", raw_mode, note, trace)
+            self._last_decision = amb_dec
+            if amb_dec.action == "ASK_CLARIFICATION":
+                asked = brain.propose_next_role(list(UNIVERSAL_ROLES), self._socratic_roles)
+                question = UNIVERSAL_SOCRATIC_QUESTIONS.get(asked, f"Can you tell me about its {asked}?")
+                stm.excite(top, effect=0.5)
+                stm.excite(snap.second_concept, effect=0.5)
+                stm.focus = None
+                reply = (
+                    f"I'm torn between '{top}' and '{snap.second_concept}' (margin={snap.margin:+.2f}). {question}"
+                )
+                trace = {
+                    "top": top, "second": snap.second_concept, "margin": round(snap.margin, 3),
+                    "asked_role": asked, "clarifying_question": question,
+                }
+                note = f"Splitting {top} vs {snap.second_concept} (margin {snap.margin:+.2f})"
+                return self._answer(text, reply, "socratic_clarify", raw_mode, note, trace)
+            if amb_dec.action == "ABSTAIN":
+                return unknown({"top": top, "second": snap.second_concept, "margin": round(snap.margin, 3)})
 
+        self._last_decision = self.agency.select_action(
+            TurnEvidenceSignals(clear_memory_score=0.95, can_sleep=False),
+            allowed_actions=("ANSWER", "ABSTAIN"),
+        )
         self._socratic_roles = set()
         self._attend(top)
         stm.last = Percept("recall", topic=Slot(top, top))
