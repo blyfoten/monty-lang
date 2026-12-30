@@ -23,7 +23,6 @@ from typing import Any, Literal
 import numpy as np
 import numpy.typing as npt
 
-from monty_lang.envs.sympy_verifier import PERTURBATION_UP_ROLE
 from monty_lang.learning.active_inference import (
     ActiveEnvironment,
     ActiveInferenceConfig,
@@ -32,6 +31,7 @@ from monty_lang.learning.active_inference import (
     RecognitionResult,
 )
 from monty_lang.learning.cognitive_roles import (
+    PERTURBATION_UP_ROLE,
     UNIVERSAL_TO_LEGACY,
     resolve_role_for_ltm,
 )

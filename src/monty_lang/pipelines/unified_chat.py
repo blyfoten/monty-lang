@@ -18,8 +18,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from monty_lang.envs.sympy_verifier import PERTURBATION_DOWN_ROLE, PERTURBATION_UP_ROLE
 from monty_lang.learning.cognitive_roles import (
+    PERTURBATION_DOWN_ROLE,
+    PERTURBATION_UP_ROLE,
     UNIVERSAL_ROLES,
     UNIVERSAL_SOCRATIC_QUESTIONS,
     lead_fact_from_card,

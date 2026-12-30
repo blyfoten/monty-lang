@@ -3,8 +3,8 @@
 Demonstrates one of Monty's defining advantages over monolithic neural networks:
   1. Fork K isolated Sparse SDR cortical brains from one baseline (sharing the
      exact same projection seed & embedding sensor so SDR frames stay aligned).
-  2. Pair each fork with a *different* Tutor LLM (e.g., ``gemini-helium``,
-     ``gemini-3-flash-preview``, or any local/cloud OpenAI-compatible model)
+  2. Pair each fork with a *different* Tutor LLM (e.g., ``gemini-3.1-flash-lite``,
+     ``gemini-2.5-flash``, or any local/cloud OpenAI-compatible model)
      and let them explore different topics in parallel using Dynamic Stopping.
   3. Losslessly merge all K forks back into a single unified baseline via
      ``CorticalBrain.merge_from()``:
@@ -29,7 +29,11 @@ from typing import Any
 
 from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
-from monty_lang.llm_bridge.config import LLMBridgeConfig, is_local_backend
+from monty_lang.llm_bridge.config import (
+    LLMBridgeConfig,
+    default_chat_model,
+    is_local_backend,
+)
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 from monty_lang.pipelines.curiosity_forager import recall_accuracy
 
@@ -40,7 +44,7 @@ class ForkAssignment:
 
     fork_id: str
     topic: str
-    chat_model: str = "gemini-helium"
+    chat_model: str = field(default_factory=default_chat_model)
     backend: str | None = None  # defaults to embed_bridge backend
     location: str | None = None
     base_url: str | None = None

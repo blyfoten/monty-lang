@@ -29,6 +29,10 @@ UNIVERSAL_ROLES: Final[tuple[str, ...]] = (
     "contrast",
 )
 
+# Directional perturbation coordinate roles (shared across cortical brain, chat & tactile verifiers)
+PERTURBATION_UP_ROLE: Final[str] = "perturbation:scale_up"
+PERTURBATION_DOWN_ROLE: Final[str] = "perturbation:scale_down"
+
 LEGACY_ROLE_TO_UNIVERSAL: Final[dict[str, str]] = {
     "define": "identity",
     "parts": "structure",

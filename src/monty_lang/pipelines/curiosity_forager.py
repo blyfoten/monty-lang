@@ -38,8 +38,9 @@ import numpy as np
 
 from monty_lang.learning.cognitive_roles import lead_fact_from_card as lead_fact
 from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.lexicon import NON_CAUSAL_GRAPH_RELATIONS
 from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.llm_bridge.config import LLMBridgeConfig
+from monty_lang.llm_bridge.config import LLMBridgeConfig, default_chat_model
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer, ExplorationReport
 
 GapSource = Literal[
@@ -75,7 +76,7 @@ class ForagerConfig:
     dynamic_stop: bool = True
     forage_mode: ForageMode = "balanced"
     focus_topic: str = ""  # Optional anchor topic keeping foraging on-theme
-    tutor_models: list[str] = field(default_factory=lambda: ["gemini-helium"])
+    tutor_models: list[str] = field(default_factory=lambda: [default_chat_model()])
     autosave_path: str | None = None
 
 
@@ -164,7 +165,11 @@ def _pick_dangling_causal_node(
 ) -> GapPick | None:
     """Find the strongest effect that causes nothing itself, with its causes as grounding."""
     dangling: list[tuple[float, str, str, str]] = []
-    for node in dict.fromkeys(e.target for e in brain.store.strongest_edges(_MAX_FRONTIER_EDGES)):
+    for node in dict.fromkeys(
+        e.target
+        for e in brain.store.strongest_edges(_MAX_FRONTIER_EDGES)
+        if e.relation not in NON_CAUSAL_GRAPH_RELATIONS
+    ):
         pretty = node.replace("_", " ").strip()
         if node in visited_topics or pretty.lower() in visited_topics or len(pretty) < 4:
             continue
@@ -515,7 +520,7 @@ class SwarmForagerSpec:
 
     instance_id: str
     focus_topic: str
-    tutor_models: list[str] = field(default_factory=lambda: ["gemini-helium"])
+    tutor_models: list[str] = field(default_factory=lambda: [default_chat_model()])
     max_cycles: int = 2
     max_total_llm_calls: int = 12
     max_turns_per_cycle: int = 5

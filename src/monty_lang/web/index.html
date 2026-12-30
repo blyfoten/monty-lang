@@ -803,8 +803,8 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
             <div class="row" style="margin-top:4px;">
               <input id="hiveTopic1" class="grow" value="brain motor control of human hands" />
               <select id="hiveModel1" style="width:165px;">
-                <option value="gemini-helium" selected>gemini-helium</option>
-                <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+                <option value="gemini-3.1-flash-lite" selected>gemini-3.1-flash-lite</option>
+                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
               </select>
             </div>
           </div>
@@ -813,8 +813,8 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
             <div class="row" style="margin-top:4px;">
               <input id="hiveTopic2" class="grow" value="brain motor control of human feet" />
               <select id="hiveModel2" style="width:165px;">
-                <option value="gemini-3-flash-preview" selected>gemini-3-flash-preview</option>
-                <option value="gemini-helium">gemini-helium</option>
+                <option value="gemini-2.5-flash" selected>gemini-2.5-flash</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
               </select>
             </div>
           </div>
@@ -864,7 +864,7 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
         </div>
         <div class="row" style="justify-content:space-between;">
           <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
-            <input type="checkbox" id="forageRotateModels" checked /> Rotate LLMs (<code>gemini-helium</code> ↔ <code>gemini-3-flash-preview</code>)
+            <input type="checkbox" id="forageRotateModels" /> Rotate Tutor Models (configured teacher ↔ <code>gemini-2.5-flash</code>)
           </label>
           <div class="row">
             <button id="btnForageStart" class="green" onclick="startAutoForager()">Start Auto-Curiosity Loop</button>
@@ -2143,8 +2143,9 @@ async function startAutoForager() {
   const max_total_llm_calls = Number(document.getElementById('forageBudget')?.value || 20);
   const cooldown_seconds = Number(document.getElementById('forageCooldown')?.value || 3);
   const forage_mode = document.getElementById('forageMode')?.value || 'balanced';
-  const rotate = document.getElementById('forageRotateModels')?.checked ?? true;
-  const tutor_models = rotate ? ['gemini-helium', 'gemini-3-flash-preview'] : ['gemini-helium'];
+  const rotate = document.getElementById('forageRotateModels')?.checked ?? false;
+  const activeTeacher = (STATE?.teacher_model || 'gemini-3.1-flash-lite').replace(/^[^:]+:/, '');
+  const tutor_models = rotate ? [activeTeacher, 'gemini-2.5-flash'] : [activeTeacher];
   try {
     const res = await api('/api/forager/start', 'POST', {
       focus_topic, max_cycles, max_total_llm_calls, cooldown_seconds, forage_mode, max_turns_per_cycle: 6, tutor_models,

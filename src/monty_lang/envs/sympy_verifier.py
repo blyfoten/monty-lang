@@ -16,6 +16,11 @@ from dataclasses import dataclass
 
 import sympy as sp
 
+from monty_lang.learning.cognitive_roles import (  # noqa: F401
+    PERTURBATION_DOWN_ROLE,
+    PERTURBATION_UP_ROLE,
+)
+
 
 @dataclass(frozen=True)
 class SymPyCheckResult:
@@ -49,8 +54,8 @@ class MechanicalMathLaw:
     held_out_down_false: str | None = None
 
 
-PERTURBATION_UP_ROLE = "perturbation:scale_up"
-PERTURBATION_DOWN_ROLE = "perturbation:scale_down"
+# PERTURBATION_UP_ROLE / PERTURBATION_DOWN_ROLE are defined in learning.cognitive_roles
+# and re-exported here so runtime brain/chat modules do not import sympy.
 
 
 MECHANICAL_MATH_LAWS: dict[str, MechanicalMathLaw] = {

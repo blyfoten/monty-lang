@@ -34,7 +34,11 @@ from monty_lang.eval.scale_stress import (
 from monty_lang.eval.sweep import run_parallel_sweep
 from monty_lang.learning.sleep import run_sleep_experiment
 from monty_lang.llm_bridge.client import LLMBridge
-from monty_lang.llm_bridge.config import BackendName, LLMBridgeConfig
+from monty_lang.llm_bridge.config import (
+    DEFAULT_CHAT_MODEL,
+    BackendName,
+    LLMBridgeConfig,
+)
 from monty_lang.llm_bridge.local_encoder import (
     LocalEncoderUnavailableError,
     benchmark_encoder,
@@ -110,7 +114,7 @@ def check_bridge(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
 ) -> None:
@@ -145,7 +149,7 @@ def run_all(
     ] = "mock",
     project: Annotated[str, typer.Option(help="GCP project ID (vertex backend).")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     llm_paraphrase: Annotated[
@@ -325,7 +329,7 @@ def sweep(
     ] = "mock",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     workers: Annotated[int, typer.Option(help="Parallel worker threads.")] = 4,
@@ -365,7 +369,7 @@ def chat(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     memory_file: Annotated[
@@ -459,7 +463,7 @@ def stress_test(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -566,7 +570,7 @@ def hierarchy_eval(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -631,7 +635,7 @@ def self_play(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -702,7 +706,7 @@ def fork_study(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     workers: Annotated[int, typer.Option(help="Parallel worker threads for forked brains.")] = 4,
@@ -787,7 +791,7 @@ def sleep(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     brain_path: Annotated[
@@ -878,7 +882,7 @@ def motor_solve(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused at test time).")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused at test time).")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -968,7 +972,7 @@ def build_brain(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     count: Annotated[int, typer.Option(help="Target number of concepts in Monty LTM (e.g. 500 or 1000).")] = 500,
@@ -1042,7 +1046,7 @@ def playground(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (only used when Broca Voice is toggled ON).")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (only used when Broca Voice is toggled ON).")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     brain: Annotated[
@@ -1152,7 +1156,7 @@ def audio_eval(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -1232,7 +1236,7 @@ def multihop_eval(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[
@@ -1335,7 +1339,7 @@ def scale_50k(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused).")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     max_concepts: Annotated[int, typer.Option(help="Largest scale point (default 50000).")] = 50000,
@@ -1416,7 +1420,7 @@ def build_10k_brain(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused during build).")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Chat LLM model name (unused during build).")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     count: Annotated[int, typer.Option(help="Target total real concepts (default 10000).")] = 10000,
@@ -1487,7 +1491,7 @@ def explore(
     ] = "vertex",
     project: Annotated[str, typer.Option(help="GCP project ID.")] = "",
     location: Annotated[str, typer.Option(help="Vertex AI location.")] = "global",
-    chat_model: Annotated[str, typer.Option(help="Tutor LLM model name.")] = "gemini-helium",
+    chat_model: Annotated[str, typer.Option(help="Tutor LLM model name.")] = DEFAULT_CHAT_MODEL,
     embedding_model: Annotated[str, typer.Option(help="Embedding model name.")] = "gemini-embedding-2",
     base_url: Annotated[str, typer.Option(help="OpenAI-compat/vLLM base URL.")] = "http://localhost:8000/v1",
     output_dir: Annotated[

@@ -86,6 +86,15 @@ def default_gcp_project() -> str:
 load_dotenv_if_present()
 
 
+# Single source of truth for the default Tutor / Chat LLM model name (override via MONTY_CHAT_MODEL).
+DEFAULT_CHAT_MODEL: str = "gemini-3.1-flash-lite"
+
+
+def default_chat_model() -> str:
+    """Return the configured default Tutor/Chat model name."""
+    return os.environ.get("MONTY_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+
+
 class LLMBridgeConfig(BaseModel):
     """Configures which LLM & embedding backend Monty talks to.
 
@@ -129,7 +138,7 @@ class LLMBridgeConfig(BaseModel):
 
     # Model identifiers
     chat_model: str = Field(
-        default_factory=lambda: os.environ.get("MONTY_CHAT_MODEL", "gemini-helium"),
+        default_factory=default_chat_model,
     )
     embedding_model: str = Field(
         default_factory=lambda: os.environ.get(
