@@ -775,6 +775,19 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
           <button id="btnReflectOnly" class="purple" onclick="runSelfReflection(false)">Self-Reflect (0 LLM)</button>
           <button id="btnReflectTutor" class="green" onclick="runSelfReflection(true)">Reflect &amp; Ask Tutor</button>
         </div>
+        <div class="row" style="margin-bottom:8px;justify-content:space-between;padding-top:6px;border-top:1px dashed var(--border);">
+          <div class="row">
+            <span class="muted"><b>Autonomous Life Loop:</b></span>
+            <label class="muted">Cycles <input id="lifeCycles" type="number" min="1" max="15" value="3" style="width:52px;" /></label>
+            <label class="muted">Tutor Cap <input id="lifeBudget" type="number" min="0" max="50" value="8" style="width:58px;" /></label>
+            <span class="badge badge-fam" id="lifeLoopBadge">IDLE</span>
+          </div>
+          <div class="row">
+            <button id="btnLifeStart" class="green" onclick="startLifeLoop()">Start Life Loop</button>
+            <button id="btnLifeStop" class="red" onclick="stopLifeLoop()">Stop</button>
+          </div>
+        </div>
+        <div id="lifeLoopFeed" style="margin-bottom:6px;"></div>
         <div id="reflectionResult" style="margin-top:8px;"></div>
       </div>
 
@@ -2219,6 +2232,69 @@ async function runSelfReflection(askTutor) {
     if (btn1) btn1.disabled = false;
     if (btn2) btn2.disabled = false;
   }
+}
+
+let LIFE_LOOP_TIMER = null;
+function renderLifeLoopStatus(st) {
+  const badge = document.getElementById('lifeLoopBadge');
+  const feed = document.getElementById('lifeLoopFeed');
+  if (badge) {
+    badge.textContent = st.running ? `RUNNING (${st.cycles_completed}/${st.max_cycles})` : (st.cycles_completed > 0 ? 'DONE' : 'IDLE');
+  }
+  if (!feed || !st) return;
+  const eff = st.total_tutor_calls > 0 ? `${st.avg_gain_per_tutor_call} facts/call` : '0 LLM calls';
+  const canaryPct = Math.round((st.canary_pass_rate ?? 1.0) * 100);
+  feed.innerHTML = `
+    <div style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.5);font-size:12px;">
+      <div><b>${esc(st.last_message || 'Idle')}</b></div>
+      <div class="muted" style="font-family:var(--mono);font-size:11px;margin-top:4px;">
+        Cycles: <b>${st.cycles_completed || 0}/${st.max_cycles || 0}</b> ·
+        Self-Ans: <b>${st.total_self_answered || 0}</b> ·
+        VExp: <b>${st.total_virtual_experiments || 0}</b> ·
+        Tutor: <b>${st.total_tutor_asked || 0}</b> (${st.total_tutor_calls || 0}/${st.max_total_tutor_calls || 0} calls) ·
+        Sleep: <b>${st.total_sleep_refreshes || 0}</b> ·
+        Rollbacks: <b>${st.total_rollbacks || 0}</b> ·
+        Efficiency: <b>${esc(eff)}</b> ·
+        Canary: <b>${canaryPct}%</b>
+      </div>
+    </div>
+  `;
+}
+
+async function pollLifeLoopStatus() {
+  try {
+    const res = await api('/api/life-loop/status');
+    if (res.life_loop) renderLifeLoopStatus(res.life_loop);
+    if (res.state) renderState(res.state);
+    if (!res.life_loop?.running && LIFE_LOOP_TIMER) {
+      clearInterval(LIFE_LOOP_TIMER);
+      LIFE_LOOP_TIMER = null;
+    }
+  } catch (err) { /* ignore transient poll */ }
+}
+
+async function startLifeLoop() {
+  const focus_topic = (document.getElementById('reflectFocus')?.value || '').trim();
+  const max_cycles = Number(document.getElementById('lifeCycles')?.value || 3);
+  const max_total_tutor_calls = Number(document.getElementById('lifeBudget')?.value || 8);
+  const max_gaps_per_cycle = Number(document.getElementById('reflectMaxGaps')?.value || 1);
+  try {
+    const res = await api('/api/life-loop/start', 'POST', {
+      focus_topic, max_cycles, max_total_tutor_calls, max_gaps_per_cycle,
+      interval_seconds: 1.0, allow_tutor: max_total_tutor_calls > 0, allow_virtual_experiments: true, allow_sleep: true,
+    });
+    if (res.life_loop) renderLifeLoopStatus(res.life_loop);
+    if (LIFE_LOOP_TIMER) clearInterval(LIFE_LOOP_TIMER);
+    LIFE_LOOP_TIMER = setInterval(pollLifeLoopStatus, 2000);
+    showToast('Started Monty Autonomous Life Loop!');
+  } catch (err) { showToast('Life Loop error: ' + err.message); }
+}
+
+async function stopLifeLoop() {
+  try {
+    const res = await api('/api/life-loop/stop', 'POST', {});
+    if (res.life_loop) renderLifeLoopStatus(res.life_loop);
+  } catch (err) { showToast('Stop error: ' + err.message); }
 }
 
 async function startAutoForager() {

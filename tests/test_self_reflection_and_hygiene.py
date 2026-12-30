@@ -237,3 +237,42 @@ def test_four_organ_self_reflection_and_canary_guard(tmp_path: Path) -> None:
         assert isinstance(log_meta, list) and len(log_meta) == 2
     finally:
         brain.close()
+
+
+def test_autonomous_life_loop_virtual_experiment_and_canary_guard(tmp_path: Path) -> None:
+    """AutonomousLifeLoop chooses 0-LLM Virtual-Touch experiments, tracks efficiency & enforces Canary guard."""
+    from monty_lang.envs.virtual_physics_world import build_virtual_physics_suite
+    from monty_lang.learning.continuous_grid import ContinuousManifoldMemory
+    from monty_lang.learning.self_reflection import AutonomousLifeLoop, LifeLoopConfig
+
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
+    bridge = LLMBridge(cfg)
+    brain = CorticalBrain(bridge, path=tmp_path / "life_loop_brain")
+    try:
+        # Run 2 synchronous autonomous cycles with virtual-touch systems attached and 0 LLM budget
+        loop = AutonomousLifeLoop(
+            brain,
+            tutor_bridge=None,
+            virtual_systems=build_virtual_physics_suite()[:3],
+        )
+        st = loop.run_sync(
+            LifeLoopConfig(
+                max_cycles=2,
+                max_total_tutor_calls=0,
+                max_gaps_per_cycle=1,
+                interval_seconds=0.0,
+                allow_tutor=False,
+                allow_virtual_experiments=True,
+                allow_sleep=True,
+                refresh_predictive_sleep=False,
+            )
+        )
+        assert st.cycles_completed == 2
+        assert st.total_tutor_calls == 0
+        assert st.total_virtual_experiments == 2
+        assert st.total_facts_gained >= 2
+        assert st.canary_pass_rate == 1.0
+        cmem = ContinuousManifoldMemory.from_store(brain.store)
+        assert len(cmem.manifolds) == 2
+    finally:
+        brain.close()

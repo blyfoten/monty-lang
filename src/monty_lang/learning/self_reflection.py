@@ -22,11 +22,15 @@ with strictly zero domain-specific heuristics and built-in anti-self-confirmatio
 
 from __future__ import annotations
 
+import copy
 import math
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from monty_lang.learning.continuous_grid import ContinuousManifoldMemory
 from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.cortical_reader import CorticalGrammarModel
 from monty_lang.learning.dialogue_agency import ActiveDialoguePolicy, HomeostaticDrives
@@ -36,7 +40,11 @@ from monty_lang.learning.lexicon import (
     is_valid_concept_span,
 )
 from monty_lang.learning.nested_frames import NestedPropositionStore
-from monty_lang.learning.predictive_sleep import PredictiveSleepModel
+from monty_lang.learning.predictive_sleep import (
+    PREDICTIVE_SLEEP_META_KEY,
+    PredictiveSleepModel,
+    run_predictive_sleep,
+)
 from monty_lang.llm_bridge.client import LLMBridge
 from monty_lang.naming import slugify
 
@@ -46,6 +54,7 @@ GapKind = Literal[
     "dangling_causal_endpoint",
     "coherence_conflict",
     "unlinked_nested_concept",
+    "unexplored_virtual_system",
 ]
 
 
@@ -92,6 +101,13 @@ class ReflectionCycleReport:
     drives_before: dict[str, float]
     drives_after: dict[str, float]
     actions: list[dict[str, Any]] = field(default_factory=list)
+    virtual_experiments_run: int = 0
+    manifolds_discovered: int = 0
+    predictive_sleep_refreshed: bool = False
+    predictive_top1_after: float | None = None
+    rollback_triggered: bool = False
+    gain_per_tutor_call: float = 0.0
+    self_answer_ratio: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,10 +216,14 @@ class SelfReflectionEngine:
         *,
         grammar: CorticalGrammarModel | None = None,
         max_attempts_per_gap: int = 2,
+        virtual_systems: list[Any] | None = None,
     ) -> None:
         self.brain = brain
         self.grammar = grammar
         self.max_attempts_per_gap = max_attempts_per_gap
+        self._virtual_systems: dict[str, Any] = {
+            str(getattr(s, "name", "")): s for s in (virtual_systems or []) if getattr(s, "name", "")
+        }
         raw_attempts = brain.store.get_meta(self.ATTEMPTS_META_KEY, None)
         self._attempts: dict[str, int] = (
             {str(k): int(v) for k, v in raw_attempts.items()}
@@ -240,6 +260,7 @@ class SelfReflectionEngine:
             "PredictiveSleepModel": 0,
             "CorticalStore": 0,
             "NestedPropositionStore": 0,
+            "ContinuousManifoldMemory": 0,
         }
 
         def _add_gap(
@@ -426,6 +447,28 @@ class SelfReflectionEngine:
                         ),
                     )
 
+        # ------------------------------------------------------------------
+        # Organ 5: ContinuousManifoldMemory -> unexplored Virtual-Touch systems
+        # ------------------------------------------------------------------
+        if self._virtual_systems:
+            cmem = ContinuousManifoldMemory.from_store(store)
+            for sys_name, sys_env in self._virtual_systems.items():
+                if sys_name in cmem.manifolds:
+                    continue
+                n_vars = 1 + len(getattr(sys_env, "input_vars", ()))
+                _add_gap(
+                    kind="unexplored_virtual_system",
+                    subject=sys_name,
+                    relation=str(getattr(sys_env, "output_var", "")),
+                    uncertainty=0.92,
+                    structural_reach=1.0 + 0.4 * n_vars,
+                    source_organ="ContinuousManifoldMemory",
+                    rationale=(
+                        f"External virtual-touch system '{sys_name}' ({n_vars} coupled channels) "
+                        "has no learned continuous phase manifold yet."
+                    ),
+                )
+
         gaps.sort(key=lambda g: (-g.priority, g.gap_id))
         return gaps[:max_gaps], by_organ
 
@@ -468,18 +511,27 @@ class SelfReflectionEngine:
         max_gaps_to_address: int = 2,
         max_turns_per_gap: int = 4,
         allow_sleep: bool = True,
+        allow_virtual_experiments: bool = True,
+        refresh_predictive_sleep: bool = False,
     ) -> ReflectionCycleReport:
-        """Run one complete autonomous Self-Reflection -> Self-Answer -> Budgeted Tutor -> Sleep cycle."""
+        """Run one complete autonomous Self-Reflection -> 4-Action Execution -> Sleep & Canary Rollback cycle."""
+        from monty_lang.eval.continuous_physics_proof import active_discover_system
         from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
 
         store = self.brain.store
         policy = ActiveDialoguePolicy.from_cortical_store(store)
         drives_before = policy.drives.to_dict()
 
-        # Freeze held-out canary set BEFORE any learning or sleep!
+        # Freeze held-out canary set AND pre-cycle Predictive Sleep snapshot for rollback safety!
         canary = snapshot_canary_facts(store, sample_size=20)
+        pre_ps_meta = copy.deepcopy(store.get_meta(PREDICTIVE_SLEEP_META_KEY, None))
+        pre_ps_top1 = (
+            float(pre_ps_meta.get("after_top1_acc", 0.0))
+            if isinstance(pre_ps_meta, dict) and "after_top1_acc" in pre_ps_meta
+            else None
+        )
 
-        # 1. 0-LLM Self-Reflection across all 4 cortical organs
+        # 1. 0-LLM Self-Reflection across all cortical organs
         gaps, by_organ = self.propose_gaps(
             focus_topic=focus_topic,
             drives=policy.drives,
@@ -493,6 +545,8 @@ class SelfReflectionEngine:
         typed_added = 0
         nested_added = 0
         verified_added = 0
+        virtual_exps = 0
+        manifolds_discovered = 0
         actions: list[dict[str, Any]] = []
 
         addressed = 0
@@ -500,7 +554,35 @@ class SelfReflectionEngine:
             if addressed >= max_gaps_to_address:
                 break
 
-            # 2. Try 0-LLM self-answer first!
+            # Action 1: 0-LLM Virtual-Touch Experiment (highest epistemic precision, 0 LLM cost!)
+            if (
+                allow_virtual_experiments
+                and gap.kind == "unexplored_virtual_system"
+                and gap.subject in self._virtual_systems
+            ):
+                sys_env = self._virtual_systems[gap.subject]
+                mf, n_probes = active_discover_system(sys_env)
+                cmem = ContinuousManifoldMemory.from_store(store)
+                cmem.add(mf)
+                cmem.save_to_store(store)
+                self._attempts[gap.gap_id] = self._attempts.get(gap.gap_id, 0) + 1
+                virtual_exps += 1
+                manifolds_discovered += 1
+                addressed += 1
+                policy.drives.on_novel_memory(0.15)
+                actions.append(
+                    {
+                        "gap_id": gap.gap_id,
+                        "action": "VIRTUAL_EXPERIMENT_0LLM",
+                        "system": gap.subject,
+                        "probes_used": n_probes,
+                        "discovered_law": mf.render_law(),
+                        "residual_rmse": round(mf.residual_rmse, 6),
+                    }
+                )
+                continue
+
+            # Action 2: Try 0-LLM self-answer first!
             if self.try_self_answer(gap):
                 self_answered += 1
                 self._attempts[gap.gap_id] = self._attempts.get(gap.gap_id, 0) + 1
@@ -514,7 +596,7 @@ class SelfReflectionEngine:
                 )
                 continue
 
-            # 3. Ask Tutor ONLY when genuinely uncertain and a tutor_bridge is available
+            # Action 3: Ask Tutor ONLY when genuinely uncertain and a tutor_bridge is available
             if tutor_bridge is None or tutor_bridge.config.is_local:
                 actions.append(
                     {
@@ -576,25 +658,71 @@ class SelfReflectionEngine:
                 }
             )
 
-        # 4. Homeostatic Sleep Consolidation (only when pressure high or new causal edges added)
+        # Action 4: Homeostatic Sleep Consolidation + Predictive Sleep Refresh + Canary Rollback Guard
         sleep_triggered = False
-        if allow_sleep and (
-            policy.drives.consolidation_pressure >= 0.72
+        ps_refreshed = False
+        ps_top1_after: float | None = None
+        rollback_triggered = False
+
+        should_sleep = allow_sleep and (
+            policy.drives.consolidation_pressure >= 0.70
             or verified_added >= 2
-        ):
+            or (refresh_predictive_sleep and (typed_added >= 4 or manifolds_discovered > 0))
+        )
+        if should_sleep:
             if 4 <= self.brain.num_concepts <= 50_000:
                 self.brain.run_nrem_sleep()
             if verified_added > 0:
                 self.brain.run_rem_schema_mining()
+            if refresh_predictive_sleep and not getattr(store, "read_only", False):
+                _, ps_rep = run_predictive_sleep(
+                    store,
+                    max_relations=6,
+                    max_facts_per_rel=300,
+                    epochs=2,
+                    save_to_store=True,
+                )
+                ps_refreshed = True
+                ps_top1_after = round(float(ps_rep.after_sleep.top1_acc), 4)
             policy.drives.on_action_executed("SLEEP_CONSOLIDATE")
             sleep_triggered = True
+            actions.append(
+                {
+                    "gap_id": "homeostatic:sleep",
+                    "action": "SLEEP_AND_PREDICTIVE_REFRESH",
+                    "predictive_sleep_refreshed": ps_refreshed,
+                    "predictive_top1_after": ps_top1_after,
+                }
+            )
+
+        # 5. Held-out Canary Integrity Verification & Automatic Rollback Guard!
+        canary_passed, canary_checked = verify_canary_facts(store, canary)
+        canary_ok = (canary_passed == canary_checked) if canary_checked > 0 else True
+        ps_regressed = (
+            ps_refreshed
+            and pre_ps_top1 is not None
+            and ps_top1_after is not None
+            and (pre_ps_top1 - ps_top1_after) > 0.02
+        )
+        if (not canary_ok or ps_regressed) and pre_ps_meta is not None and ps_refreshed:
+            store.set_meta(PREDICTIVE_SLEEP_META_KEY, pre_ps_meta)
+            rollback_triggered = True
+            actions.append(
+                {
+                    "gap_id": "canary:rollback",
+                    "action": "CANARY_ROLLBACK",
+                    "reason": "canary_failed" if not canary_ok else "predictive_sleep_regression",
+                }
+            )
 
         policy.persist_to_cortical_store(store)
         self._save_attempts()
 
-        # 5. Held-out Canary Integrity Verification!
-        canary_passed, canary_checked = verify_canary_facts(store, canary)
-        canary_ok = (canary_passed == canary_checked) if canary_checked > 0 else True
+        # Efficiency telemetry (gain per Tutor call + 0-LLM self-answer ratio)
+        total_gain = typed_added + nested_added + verified_added
+        gain_per_call = round(total_gain / tutor_calls, 3) if tutor_calls > 0 else 0.0
+        total_decisions = self_answered + tutor_asked
+        self_ratio = round(self_answered / total_decisions, 3) if total_decisions > 0 else 0.0
 
         report = ReflectionCycleReport(
             timestamp=time.time(),
@@ -615,6 +743,212 @@ class SelfReflectionEngine:
             drives_before=drives_before,
             drives_after=policy.drives.to_dict(),
             actions=actions,
+            virtual_experiments_run=virtual_exps,
+            manifolds_discovered=manifolds_discovered,
+            predictive_sleep_refreshed=ps_refreshed,
+            predictive_top1_after=ps_top1_after,
+            rollback_triggered=rollback_triggered,
+            gain_per_tutor_call=gain_per_call,
+            self_answer_ratio=self_ratio,
         )
         self._append_log(report)
         return report
+
+
+@dataclass
+class LifeLoopConfig:
+    """Budgeted safety config for Monty's continuous Autonomous Life Loop."""
+
+    max_cycles: int = 3
+    max_total_tutor_calls: int = 12
+    max_gaps_per_cycle: int = 1
+    max_turns_per_gap: int = 4
+    interval_seconds: float = 2.0
+    focus_topic: str = ""
+    allow_tutor: bool = True
+    allow_virtual_experiments: bool = True
+    allow_sleep: bool = True
+    refresh_predictive_sleep: bool = True
+
+
+@dataclass
+class LifeLoopStatus:
+    """Live telemetry snapshot of Monty's continuous self-governing Life Loop."""
+
+    running: bool = False
+    stop_requested: bool = False
+    cycles_completed: int = 0
+    max_cycles: int = 0
+    total_tutor_calls: int = 0
+    max_total_tutor_calls: int = 0
+    total_self_answered: int = 0
+    total_tutor_asked: int = 0
+    total_virtual_experiments: int = 0
+    total_sleep_refreshes: int = 0
+    total_rollbacks: int = 0
+    total_facts_gained: int = 0
+    avg_gain_per_tutor_call: float = 0.0
+    canary_pass_rate: float = 1.0
+    last_message: str = "Idle"
+    recent_cycles: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class AutonomousLifeLoop:
+    """Self-governing background/synchronous cortical heartbeat with strict budget & canary guards."""
+
+    def __init__(
+        self,
+        brain: CorticalBrain,
+        *,
+        tutor_bridge: LLMBridge | None = None,
+        grammar: CorticalGrammarModel | None = None,
+        virtual_systems: list[Any] | None = None,
+        lock: threading.Lock | None = None,
+        on_cycle_complete: Callable[[ReflectionCycleReport], None] | None = None,
+    ) -> None:
+        self.brain = brain
+        self.tutor_bridge = tutor_bridge
+        self.grammar = grammar
+        self.virtual_systems = list(virtual_systems or [])
+        self._lock = lock
+        self._on_cycle_complete = on_cycle_complete
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.status = LifeLoopStatus()
+
+    def run_sync(self, config: LifeLoopConfig) -> LifeLoopStatus:
+        """Execute bounded autonomous life-loop cycles synchronously (ideal for CLI & tests)."""
+        self._stop_event.clear()
+        self.status = LifeLoopStatus(
+            running=True,
+            stop_requested=False,
+            max_cycles=max(1, int(config.max_cycles)),
+            max_total_tutor_calls=max(0, int(config.max_total_tutor_calls)),
+            last_message="Starting autonomous self-reflection loop...",
+        )
+        engine = SelfReflectionEngine(
+            self.brain,
+            grammar=self.grammar,
+            virtual_systems=self.virtual_systems if config.allow_virtual_experiments else [],
+        )
+        canary_checks_total = 0
+        canary_passes_total = 0
+        zero_gain_streak = 0
+
+        try:
+            for c_idx in range(1, self.status.max_cycles + 1):
+                if self._stop_event.is_set():
+                    self.status.last_message = f"Stopped by user after {c_idx - 1} cycle(s)."
+                    break
+                remaining_calls = max(0, self.status.max_total_tutor_calls - self.status.total_tutor_calls)
+                use_tutor = (
+                    self.tutor_bridge
+                    if (config.allow_tutor and self.tutor_bridge is not None and remaining_calls > 0)
+                    else None
+                )
+                turns_cap = min(config.max_turns_per_gap, remaining_calls) if use_tutor is not None else 0
+
+                if self._lock is not None:
+                    with self._lock:
+                        rep = engine.run_cycle(
+                            focus_topic=config.focus_topic,
+                            tutor_bridge=use_tutor,
+                            max_gaps_to_address=config.max_gaps_per_cycle,
+                            max_turns_per_gap=max(1, turns_cap),
+                            allow_sleep=config.allow_sleep,
+                            allow_virtual_experiments=config.allow_virtual_experiments,
+                            refresh_predictive_sleep=config.refresh_predictive_sleep,
+                        )
+                else:
+                    rep = engine.run_cycle(
+                        focus_topic=config.focus_topic,
+                        tutor_bridge=use_tutor,
+                        max_gaps_to_address=config.max_gaps_per_cycle,
+                        max_turns_per_gap=max(1, turns_cap),
+                        allow_sleep=config.allow_sleep,
+                        allow_virtual_experiments=config.allow_virtual_experiments,
+                        refresh_predictive_sleep=config.refresh_predictive_sleep,
+                    )
+
+                self.status.cycles_completed = c_idx
+                self.status.total_tutor_calls += rep.tutor_calls_used
+                self.status.total_self_answered += rep.self_answered_count
+                self.status.total_tutor_asked += rep.tutor_asked_count
+                self.status.total_virtual_experiments += rep.virtual_experiments_run
+                if rep.sleep_triggered:
+                    self.status.total_sleep_refreshes += 1
+                if rep.rollback_triggered:
+                    self.status.total_rollbacks += 1
+                gained = (
+                    rep.typed_synapses_added
+                    + rep.nested_propositions_added
+                    + rep.verified_edges_added
+                    + rep.manifolds_discovered
+                )
+                self.status.total_facts_gained += gained
+                if self.status.total_tutor_calls > 0:
+                    self.status.avg_gain_per_tutor_call = round(
+                        self.status.total_facts_gained / self.status.total_tutor_calls, 3
+                    )
+                canary_checks_total += rep.canary_checked
+                canary_passes_total += rep.canary_passed
+                if canary_checks_total > 0:
+                    self.status.canary_pass_rate = round(canary_passes_total / canary_checks_total, 4)
+
+                self.status.recent_cycles.append(rep.to_dict())
+                self.status.recent_cycles = self.status.recent_cycles[-12:]
+                self.status.last_message = (
+                    f"Cycle {c_idx}/{self.status.max_cycles}: self={rep.self_answered_count}, "
+                    f"vexp={rep.virtual_experiments_run}, tutor={rep.tutor_asked_count} "
+                    f"(+{gained} facts, canary {rep.canary_passed}/{rep.canary_checked})."
+                )
+
+                if self._on_cycle_complete is not None:
+                    self._on_cycle_complete(rep)
+
+                if gained == 0 and rep.self_answered_count == 0:
+                    zero_gain_streak += 1
+                    if zero_gain_streak >= 2:
+                        self.status.last_message = (
+                            f"Converged after {c_idx} cycle(s) (expected gain below threshold)."
+                        )
+                        break
+                else:
+                    zero_gain_streak = 0
+
+                if (
+                    c_idx < self.status.max_cycles
+                    and config.interval_seconds > 0
+                    and self._stop_event.wait(timeout=float(config.interval_seconds))
+                ):
+                    self.status.last_message = f"Stopped by user after {c_idx} cycle(s)."
+                    break
+        finally:
+            self.status.running = False
+            self.status.stop_requested = self._stop_event.is_set()
+        return self.status
+
+    def start_background(self, config: LifeLoopConfig) -> LifeLoopStatus:
+        """Start the budgeted Life Loop in a daemon thread (non-blocking for Playground UI)."""
+        if self._thread is not None and self._thread.is_alive():
+            return self.status
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self.run_sync,
+            args=(config,),
+            name="monty-life-loop",
+            daemon=True,
+        )
+        self._thread.start()
+        time.sleep(0.05)
+        return self.status
+
+    def stop(self) -> LifeLoopStatus:
+        """Request graceful stop of the background Life Loop."""
+        self._stop_event.set()
+        self.status.stop_requested = True
+        self.status.last_message = "Stop requested — finishing current cycle safely..."
+        return self.status

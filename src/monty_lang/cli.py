@@ -2826,5 +2826,66 @@ def physics_proof_cmd(
     output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
 
 
+@app.command("life-loop")
+def life_loop_cmd(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory for autonomous Life Loop."),
+    ],
+    cycles: Annotated[int, typer.Option(help="Max autonomous reflection cycles.")] = 3,
+    tutor_budget: Annotated[
+        int,
+        typer.Option(help="Max total Tutor calls (0 = pure 0-LLM self-reflection & virtual touch)."),
+    ] = 0,
+    focus: Annotated[str, typer.Option(help="Optional focus concept/topic.")] = "",
+    teacher_backend: Annotated[str, typer.Option(help="Teacher backend when tutor_budget > 0.")] = "vertex",
+    teacher_model: Annotated[str, typer.Option(help="Teacher model when tutor_budget > 0.")] = DEFAULT_CHAT_MODEL,
+) -> None:
+    """Run Monty's self-governing 4-action Autonomous Life Loop with Canary Rollback Guard."""
+    from monty_lang.envs.virtual_physics_world import build_virtual_physics_suite
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel
+    from monty_lang.learning.self_reflection import AutonomousLifeLoop, LifeLoopConfig
+
+    local_bridge = LLMBridge(LLMBridgeConfig(backend="local"))
+    tutor = (
+        LLMBridge(LLMBridgeConfig(backend=teacher_backend, chat_model=teacher_model))
+        if tutor_budget > 0
+        else None
+    )
+    gram_path = CorticalGrammarModel.discover_default()
+    grammar = CorticalGrammarModel.load(str(gram_path)) if gram_path is not None else None
+    brain = CorticalBrain(local_bridge, path=store_dir)
+    try:
+        loop = AutonomousLifeLoop(
+            brain,
+            tutor_bridge=tutor,
+            grammar=grammar,
+            virtual_systems=build_virtual_physics_suite(),
+        )
+        st = loop.run_sync(
+            LifeLoopConfig(
+                max_cycles=cycles,
+                max_total_tutor_calls=tutor_budget,
+                interval_seconds=0.0,
+                focus_topic=focus,
+                allow_tutor=tutor_budget > 0,
+                allow_virtual_experiments=True,
+                allow_sleep=True,
+            )
+        )
+    finally:
+        brain.close()
+
+    console.rule("[bold cyan]Monty Autonomous Life Loop Summary")
+    console.print(
+        f"Cycles: {st.cycles_completed}/{st.max_cycles} | Self-Answered: {st.total_self_answered} | "
+        f"Virtual Experiments: {st.total_virtual_experiments} | Tutor Calls: {st.total_tutor_calls}/{st.max_total_tutor_calls} | "
+        f"Facts Gained: +{st.total_facts_gained} ({st.avg_gain_per_tutor_call} facts/call) | "
+        f"Rollbacks: {st.total_rollbacks} | Canary: {st.canary_pass_rate * 100:.1f}%"
+    )
+    console.print(st.last_message)
+
+
 if __name__ == "__main__":
     app()

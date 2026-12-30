@@ -54,7 +54,11 @@ from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
 from monty_lang.learning.nested_frames import NestedPropositionStore
 from monty_lang.learning.predictive_sleep import PredictiveSleepModel
-from monty_lang.learning.self_reflection import SelfReflectionEngine
+from monty_lang.learning.self_reflection import (
+    AutonomousLifeLoop,
+    LifeLoopConfig,
+    SelfReflectionEngine,
+)
 from monty_lang.learning.sleep import SleepConsolidator
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.llm_bridge.config import LLMBridgeConfig
@@ -240,6 +244,7 @@ class PlaygroundSession:
         self.understanding_summary: SwarmFusionSummary | None = None
         self.unified_chat: UnifiedMontyChat | None = None
         self.forager: ContinuousCuriosityForager | None = None
+        self.life_loop: AutonomousLifeLoop | None = None
         self.reader_model_path: Path | None = Path(reader_model_path) if reader_model_path else None
         self.cortical_grammar: CorticalGrammarModel | None = None
         self.reading_session: CorticalReadingSession | None = None
@@ -1305,6 +1310,58 @@ class PlaygroundSession:
             "state": self.get_state(),
         }
 
+    def start_life_loop(
+        self,
+        *,
+        focus_topic: str = "",
+        max_cycles: int = 3,
+        max_total_tutor_calls: int = 10,
+        max_gaps_per_cycle: int = 1,
+        interval_seconds: float = 2.0,
+        allow_tutor: bool = True,
+        allow_virtual_experiments: bool = True,
+        allow_sleep: bool = True,
+    ) -> dict[str, Any]:
+        """Start Monty's budgeted continuous Autonomous Life Loop (4 actions + Canary Rollback)."""
+        from monty_lang.envs.virtual_physics_world import build_virtual_physics_suite
+
+        brain = self._ensure_demo()
+        teacher = self._require_teacher_llm() if allow_tutor else None
+        if self.life_loop is None:
+            self.life_loop = AutonomousLifeLoop(
+                brain,
+                tutor_bridge=teacher,
+                grammar=self.cortical_grammar,
+                virtual_systems=build_virtual_physics_suite(),
+                lock=self._lock,
+                on_cycle_complete=lambda _rep: self._sync_chat_organs(brain),
+            )
+        else:
+            self.life_loop.tutor_bridge = teacher
+            self.life_loop.virtual_systems = build_virtual_physics_suite()
+        cfg = LifeLoopConfig(
+            max_cycles=max(1, min(int(max_cycles), 20)),
+            max_total_tutor_calls=max(0, min(int(max_total_tutor_calls), 60)),
+            max_gaps_per_cycle=max(1, min(int(max_gaps_per_cycle), 3)),
+            interval_seconds=max(0.0, min(float(interval_seconds), 60.0)),
+            focus_topic=focus_topic,
+            allow_tutor=allow_tutor,
+            allow_virtual_experiments=allow_virtual_experiments,
+            allow_sleep=allow_sleep,
+        )
+        st = self.life_loop.start_background(cfg)
+        return {"life_loop": st.to_dict(), "state": self.get_state()}
+
+    def stop_life_loop(self) -> dict[str, Any]:
+        if self.life_loop is None:
+            return {"life_loop": {"running": False, "last_message": "Idle"}}
+        return {"life_loop": self.life_loop.stop().to_dict()}
+
+    def get_life_loop_status(self) -> dict[str, Any]:
+        if self.life_loop is None:
+            return {"life_loop": {"running": False, "last_message": "Idle"}}
+        return {"life_loop": self.life_loop.status.to_dict(), "state": self.get_state()}
+
     def run_hive_mind_merge(
         self,
         *,
@@ -1513,6 +1570,9 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                     if parsed.path == "/api/forager/status":
                         self._send_json(session.get_forager_status())
                         return
+                    if parsed.path == "/api/life-loop/status":
+                        self._send_json(session.get_life_loop_status())
+                        return
                     if parsed.path == "/api/xray":
                         self._send_json(session.get_cortical_xray())
                         return
@@ -1695,6 +1755,23 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                                 max_turns_per_gap=int(payload.get("max_turns_per_gap", 4)),
                             )
                         )
+                        return
+                    if parsed.path == "/api/life-loop/start":
+                        self._send_json(
+                            session.start_life_loop(
+                                focus_topic=str(payload.get("focus_topic", "")),
+                                max_cycles=int(payload.get("max_cycles", 3)),
+                                max_total_tutor_calls=int(payload.get("max_total_tutor_calls", 10)),
+                                max_gaps_per_cycle=int(payload.get("max_gaps_per_cycle", 1)),
+                                interval_seconds=float(payload.get("interval_seconds", 2.0)),
+                                allow_tutor=bool(payload.get("allow_tutor", True)),
+                                allow_virtual_experiments=bool(payload.get("allow_virtual_experiments", True)),
+                                allow_sleep=bool(payload.get("allow_sleep", True)),
+                            )
+                        )
+                        return
+                    if parsed.path == "/api/life-loop/stop":
+                        self._send_json(session.stop_life_loop())
                         return
                     if parsed.path == "/api/hive/merge":
                         self._send_json(
