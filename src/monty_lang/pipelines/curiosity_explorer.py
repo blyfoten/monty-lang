@@ -19,6 +19,7 @@ three built-in scientific guardrails:
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +27,7 @@ from typing import Any, Literal
 import numpy as np
 
 from monty_lang.learning.cortical_brain import CorticalBrain
+from monty_lang.learning.cortical_broca import BrocaFrame, CorticalBrocaModel
 from monty_lang.learning.cortical_intent import Mention, Token, tokenize
 from monty_lang.learning.cortical_reader import (
     CorticalGrammarModel,
@@ -40,8 +42,42 @@ from monty_lang.naming import slugify as _slugify
 # Sleep rewrites the whole mapped base, so larger brains only nap when asked to.
 _MAX_NAP_CONCEPTS = 50_000
 
+# Strict causal-only verbs eligible for flipped scalar counterfactual verification (+1 / -1).
+# Structural/functional verbs (consist, contain, use, translate, be, have) go to native typed synapses!
+_CAUSAL_POS_VERBS: frozenset[str] = frozenset(
+    {
+        "increase", "raise", "boost", "accelerate", "strengthen", "trigger", "cause",
+        "drive", "grow", "elevate", "amplify", "speed", "expand", "intensify", "promote",
+    }
+)
+_CAUSAL_NEG_VERBS: frozenset[str] = frozenset(
+    {
+        "decrease", "lower", "reduce", "slow", "weaken", "inhibit", "prevent",
+        "limit", "drop", "cut", "shrink", "suppress", "diminish", "block",
+    }
+)
+_NON_CAUSAL_REL_STEMS: frozenset[str] = frozenset(
+    {
+        "be", "is", "are", "was", "were", "have", "has", "consist", "consists_of",
+        "contain", "contains", "include", "includes", "has_part", "part_of", "is_a",
+        "use", "uses", "require", "requires", "define", "bridge", "translate",
+        "transform", "represent", "belong", "compose", "composed_of", "made_of",
+    }
+)
+_FRONTIER_STOP: frozenset[str] = frozenset(
+    {
+        "it", "its", "they", "them", "their", "this", "that", "these", "those",
+        "which", "who", "what", "where", "when", "process", "system", "way",
+        "part", "parts", "set", "type", "form", "example", "gap", "level",
+        "order", "time", "state", "change", "changes", "problem", "problems",
+        "task", "tasks", "rule", "rules", "context", "scope", "value", "values",
+        "result", "results", "outcome", "outcomes", "entity", "concept",
+    }
+)
+
 CuriosityDrive = Literal[
     "frontier_gap",
+    "structure_probe",
     "schema_slot_fill",
     "entity_schema_slot",
     "causal_probe",
@@ -78,6 +114,7 @@ class ExplorationTurnLog:
     contradictions_caught: int
     rabbit_holes_pruned: int
     prediction_error: float
+    question_source: str = "template"
 
 
 @dataclass
@@ -104,6 +141,8 @@ class ExplorationReport:
     entity_schema_matched: str = ""
     entity_schema_slots_filled: list[str] = field(default_factory=list)
     wernicke_clauses_parsed: int = 0
+    typed_synapses_added: int = 0
+    broca_questions_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -222,6 +261,7 @@ class CuriosityExplorer:
         tutor_bridge: LLMBridge | None = None,
         brain: CorticalBrain | None = None,
         grammar: CorticalGrammarModel | None = None,
+        broca: CorticalBrocaModel | None = None,
         relevance_threshold: float = 0.36,
         max_depth: int = 3,
         seed: int = 42,
@@ -236,6 +276,11 @@ class CuriosityExplorer:
         else:
             default_g = CorticalGrammarModel.discover_default()
             self.grammar = CorticalGrammarModel.load(default_g) if default_g is not None else None
+        if broca is not None:
+            self.broca: CorticalBrocaModel | None = broca
+        else:
+            default_b = CorticalBrocaModel.discover_default()
+            self.broca = CorticalBrocaModel.load(default_b) if default_b is not None else None
         self.entity_schemas: EntitySchemaIndex | None = EntitySchemaIndex.from_store(self.brain.store)
         self.relevance_threshold = relevance_threshold
         self.max_depth = max_depth
@@ -346,24 +391,196 @@ class CuriosityExplorer:
                     frontier.append(nm)
         return answer_text.strip(), edges, frontier
 
+    def _broca_ask(self, frames: list[BrocaFrame], fallback: str) -> tuple[str, bool]:
+        """Formulate Monty's own question via 0-LLM learned CorticalBrocaModel."""
+        if self.broca is None:
+            return fallback, False
+        parts: list[str] = []
+        for fr in frames:
+            utt = self.broca.generate(fr)
+            txt = utt.text.strip()
+            if txt:
+                parts.append(txt)
+        if parts:
+            return " ".join(parts), True
+        return fallback, False
+
+    def _clean_wernicke_span(self, span: str) -> str:
+        s = re.sub(r"\*+", "", span).strip().strip(".,;:!?\"'()")
+        s = re.sub(r"^(?:the|a|an|its|their|such\s+as)\s+", "", s, flags=re.IGNORECASE)
+        return _slugify(s)
+
+    def _digest_with_wernicke(
+        self,
+        answer_text: str,
+        *,
+        focus_concept: str,
+    ) -> tuple[list[tuple[str, str, str]], list[dict[str, Any]], list[str], int]:
+        """Digest a tutor answer strictly via Monty's 0-LLM Round-2 Wernicke (0 LLM calls!).
+
+        Separates genuine quantitative causal edges (eligible for counterfactual verification)
+        from structural/functional typed synapses (committed directly to ``CorticalStore``).
+        """
+        if self.grammar is None:
+            return [], [], [], 0
+        clean_prose = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", answer_text)
+        clean_prose = re.sub(r"\s+", " ", clean_prose).strip()
+        rsess = CorticalReadingSession(self.grammar)
+        rsess.stm.observe(focus_concept.replace("_", " "), upos="NOUN", role="AGENT", sentence_idx=-1)
+        revents = rsess.read_passage(clean_prose)
+
+        typed_triples: list[tuple[str, str, str]] = []
+        causal_edges: list[dict[str, Any]] = []
+        frontier: list[str] = []
+        seen_typed: set[tuple[str, str, str]] = set()
+        seen_causal: set[tuple[str, str]] = set()
+
+        for rev in revents:
+            act = _slugify(rev.action_stem)
+            if not act or len(act) < 2:
+                continue
+            raw_ag = self._clean_wernicke_span(rev.agent)
+            if not raw_ag or raw_ag in _FRONTIER_STOP or len(raw_ag.split("_")) > 4:
+                src = focus_concept
+            else:
+                src = raw_ag
+
+            # Collect concrete target spans from patient + obliques (splitting simple 'and' lists)
+            raw_spans: list[str] = []
+            if rev.patient:
+                raw_spans.append(rev.patient)
+            for _prep, sp in rev.obliques:
+                if sp:
+                    raw_spans.append(sp)
+
+            targets: list[str] = []
+            for sp in raw_spans:
+                for piece in re.split(r",\s*|\s+and\s+|\s+or\s+", sp):
+                    t_slug = self._clean_wernicke_span(piece)
+                    words = [w for w in t_slug.split("_") if w]
+                    if (
+                        not t_slug
+                        or t_slug == src
+                        or t_slug in _FRONTIER_STOP
+                        or len(words) > 3
+                        or len(t_slug) < 3
+                    ):
+                        continue
+                    if t_slug not in targets:
+                        targets.append(t_slug)
+
+            is_pos_causal = act in _CAUSAL_POS_VERBS
+            is_neg_causal = act in _CAUSAL_NEG_VERBS
+            for tgt in targets[:4]:
+                if (is_pos_causal or is_neg_causal) and (src, tgt) not in seen_causal:
+                    pol = 1 if is_pos_causal else -1
+                    if rev.negated:
+                        pol = -pol
+                    seen_causal.add((src, tgt))
+                    causal_edges.append(
+                        {
+                            "source": src,
+                            "source_type": "",
+                            "source_desc": f"{src.replace('_', ' ')} in the context of {focus_concept.replace('_', ' ')}.",
+                            "relation": act,
+                            "target": tgt,
+                            "target_type": "",
+                            "target_desc": f"{tgt.replace('_', ' ')} related to {src.replace('_', ' ')}.",
+                            "polarity": pol,
+                            "evidence": f"{src.replace('_', ' ')} {act} {tgt.replace('_', ' ')}.",
+                        }
+                    )
+                else:
+                    rel_lbl = "is_a" if act == "be" else act
+                    key = (src, rel_lbl, tgt)
+                    if key not in seen_typed:
+                        seen_typed.add(key)
+                        typed_triples.append(key)
+
+                if tgt != focus_concept and tgt not in frontier and tgt not in _FRONTIER_STOP:
+                    frontier.append(tgt)
+            if (
+                src != focus_concept
+                and src not in frontier
+                and src not in _FRONTIER_STOP
+                and len(src.split("_")) <= 3
+            ):
+                frontier.append(src)
+
+        # Secondary check for 3rd-person singular causal verbs (e.g. "increases", "causes",
+        # "reduces") that UD UPOS occasionally tags as plural nouns ("the increases/causes").
+        if not causal_edges:
+            all_causal = {
+                **{v: 1 for v in _CAUSAL_POS_VERBS},
+                **{v + "s": 1 for v in _CAUSAL_POS_VERBS},
+                **{v + "es": 1 for v in _CAUSAL_POS_VERBS if not v.endswith("e")},
+                **{v: -1 for v in _CAUSAL_NEG_VERBS},
+                **{v + "s": -1 for v in _CAUSAL_NEG_VERBS},
+                **{v + "es": -1 for v in _CAUSAL_NEG_VERBS if not v.endswith("e")},
+            }
+            for sent in re.split(r"(?<=[.!?])\s+", clean_prose):
+                m_c = re.search(
+                    r"\b([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*){0,3})\s+"
+                    r"([a-z]+)\s+"
+                    r"(?:the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*){0,3})",
+                    sent,
+                )
+                if not m_c:
+                    continue
+                verb_low = m_c.group(2).lower()
+                if verb_low not in all_causal:
+                    continue
+                s_slug = self._clean_wernicke_span(m_c.group(1))
+                t_slug = self._clean_wernicke_span(m_c.group(3))
+                if (
+                    s_slug
+                    and t_slug
+                    and s_slug != t_slug
+                    and s_slug not in _FRONTIER_STOP
+                    and t_slug not in _FRONTIER_STOP
+                    and (s_slug, t_slug) not in seen_causal
+                ):
+                    seen_causal.add((s_slug, t_slug))
+                    pol = all_causal[verb_low]
+                    causal_edges.append(
+                        {
+                            "source": s_slug,
+                            "source_type": "",
+                            "source_desc": f"{s_slug.replace('_', ' ')} in {focus_concept.replace('_', ' ')}.",
+                            "relation": verb_low,
+                            "target": t_slug,
+                            "target_type": "",
+                            "target_desc": f"{t_slug.replace('_', ' ')} affected by {s_slug.replace('_', ' ')}.",
+                            "polarity": pol,
+                            "evidence": sent.strip()[:200],
+                        }
+                    )
+
+        return typed_triples, causal_edges, frontier, len(revents)
+
     def _ask_tutor(
         self,
         task: CuriosityTask,
         goal_topic: str,
         *,
         context_hint: str = "",
-    ) -> tuple[str, str]:
-        """Formulate Monty's curious question and query the LLM partner."""
+    ) -> tuple[str, str, str]:
+        """Formulate Monty's curious question via 0-LLM Broca and query the tutor partner."""
         c = task.concept_id.replace("_", " ")
         ctx_clean = context_hint.strip()
         topic_ref = f"{goal_topic} ({ctx_clean})" if ctx_clean else goal_topic
+        used_broca = False
+        extra_sys = ""
+
         if task.drive == "entity_schema_slot" and task.secondary_id:
             slot_clean = task.secondary_id.replace("_", " ")
-            sc_name = str((task.hypothesis or {}).get("schema_name", "entity"))
-            q = (
-                f"Schema-guided curiosity check for '{c}' (matched Level-2 Schema '{sc_name}'): "
-                f"my memory is missing its expected '{slot_clean}' attribute. "
-                f"What is the {slot_clean} of {c}? Answer concisely in 1-2 factual sentences naming the exact entity or value."
+            q, used_broca = self._broca_ask(
+                [BrocaFrame(dialogue_act="ASK_PATIENT", action="be", agent=f"{slot_clean} of {c}", tense="Pres")],
+                fallback=f"What is the {slot_clean} of {c}?",
+            )
+            extra_sys = (
+                f"Monty is filling its missing '{slot_clean}' attribute for '{c}'. "
+                "Answer concisely in 1-2 factual sentences naming the exact entity or value."
             )
         elif task.drive == "schema_slot_fill" and task.hypothesis:
             tmpl = str(task.hypothesis.get("template", ""))
@@ -387,49 +604,98 @@ class CuriosityExplorer:
                 "cause-and-effect chain using those exact names, and note any structural exception."
             )
         elif task.drive == "frontier_gap":
-            q = (
-                f"In the context of {goal_topic}, what is '{c}' (identity), what are its key "
-                f"components, actors, or internal elements (structure), what setting or scope does "
-                f"it operate in (context), and what direct antecedent-to-consequence relationships "
-                "connect it to neighboring concepts?"
+            q, used_broca = self._broca_ask(
+                [
+                    BrocaFrame(dialogue_act="ASK_PATIENT", action="be", agent=c, tense="Pres"),
+                    BrocaFrame(dialogue_act="ASK_PATIENT", action="contain", agent=c, tense="Pres"),
+                ],
+                fallback=f"What is {c}, and what are its main components?",
+            )
+            extra_sys = (
+                f"Explain '{c}' in the context of {topic_ref} in 2-3 clear, concrete subject-verb-object "
+                "sentences: what it is, its main parts or mechanisms, and how it works."
+            )
+        elif task.drive == "structure_probe":
+            q, used_broca = self._broca_ask(
+                [
+                    BrocaFrame(dialogue_act="ASK_PATIENT", action="use", agent=c, tense="Pres"),
+                    BrocaFrame(dialogue_act="ASK_PATIENT", action="do", agent=c, tense="Pres"),
+                ],
+                fallback=f"What does {c} use and do inside {goal_topic}?",
+            )
+            extra_sys = (
+                f"Explain what '{c}' uses, produces, or connects to inside {topic_ref} "
+                "in 2-3 simple, direct subject-verb-object sentences."
             )
         elif task.drive == "causal_probe":
-            q = (
-                f"In {goal_topic}, if '{c}' increases, intensifies, or occurs more strongly, what "
-                "specific downstream outcomes, actors, or quantities directly increase or decrease, and why?"
+            q, used_broca = self._broca_ask(
+                [BrocaFrame(dialogue_act="ASK_PATIENT", action="affect", agent=c, tense="Pres")],
+                fallback=f"What does {c} directly increase or decrease in {goal_topic}?",
+            )
+            extra_sys = (
+                f"In {topic_ref}, state what measurable outcomes '{c}' directly increases or decreases "
+                "in 2 clear sentences."
             )
         elif task.drive == "context_probe":
-            q = (
-                f"In {goal_topic}, under what specific context, era, regime, or boundary conditions "
-                f"does '{c}' hold true — and where does its behavior break down, reverse, or differ "
-                "from its closest lookalike?"
+            q, used_broca = self._broca_ask(
+                [BrocaFrame(dialogue_act="ASK_OBLIQUE", action="operate", agent=c, tense="Pres")],
+                fallback=f"Where and under what conditions does {c} operate?",
+            )
+            extra_sys = (
+                f"Explain in 2 clear sentences the context or boundary conditions where '{c}' applies "
+                f"in {topic_ref} and where it breaks down."
             )
         elif task.drive == "verify_counterfactual" and task.tentative_edge:
             src = task.tentative_edge["source"].replace("_", " ")
             tgt = task.tentative_edge["target"].replace("_", " ")
             pol = int(task.tentative_edge["polarity"])
-            claim_dir = "increases" if pol > 0 else "decreases"
-            opp_dir = "decrease" if pol > 0 else "increase"
-            q = (
-                f"Counterfactual verification check in {goal_topic}: earlier I noted that "
-                f"increasing '{src}' {claim_dir} '{tgt}'. If '{src}' DECREASES instead, "
-                f"does '{tgt}' reliably {opp_dir}? Reply starting with CONFIRMED or CONTRADICTED and explain briefly."
+            opp_verb = "decrease" if pol > 0 else "increase"
+            q, used_broca = self._broca_ask(
+                [
+                    BrocaFrame(
+                        dialogue_act="ASK_VERIFY",
+                        action=opp_verb,
+                        agent=tgt,
+                        oblique=f"if {src} decreases",
+                        tense="Pres",
+                    )
+                ],
+                fallback=f"If {src} decreases, does {tgt} {opp_verb}?",
+            )
+            extra_sys = (
+                f"Counterfactual verification check in {topic_ref}: reply starting with CONFIRMED "
+                "or CONTRADICTED and explain briefly in 1-2 sentences."
             )
         else:
             other = (task.secondary_id or "neighbor").replace("_", " ")
-            q = (
-                f"In {goal_topic}, my memory sees '{c}' and '{other}' as closely related. "
-                f"How do '{c}' and '{other}' strictly contrast in identity, role, or boundary cases?"
+            q, used_broca = self._broca_ask(
+                [
+                    BrocaFrame(
+                        dialogue_act="ASK_OBLIQUE",
+                        action="differ",
+                        agent=c,
+                        oblique=f"from {other}",
+                        tense="Pres",
+                    )
+                ],
+                fallback=f"How does {c} differ from {other} in {goal_topic}?",
+            )
+            extra_sys = (
+                f"In {topic_ref}, contrast '{c}' and '{other}' clearly in 2 short sentences."
             )
 
+        q_source = "broca_0llm" if used_broca else "template"
         if self.tutor_bridge.config.backend == "mock":
-            return q, _mock_explore_answer(task, goal_topic)
+            return q, _mock_explore_answer(task, goal_topic), q_source
 
-        prompt_text = f"[Sense & domain grounding: {ctx_clean}]\n{q}" if ctx_clean else q
+        prompt_text = f"[Topic: {topic_ref}]\n{q}"
         sys_msg = (
-            "You are a precise, clear domain tutor teaching a curious Monty agent. "
-            "Answer accurately in 2-3 crisp, concrete sentences naming specific mechanisms, actors, or quantities."
+            "You are a clear, precise domain tutor teaching a curious Monty agent. "
+            "Monty asks terse questions using its own 0-LLM learned Broca grammar. "
+            "Answer accurately in 2-3 simple, concrete subject-verb-object sentences without markdown bolding."
         )
+        if extra_sys:
+            sys_msg += f" {extra_sys}"
         if ctx_clean:
             sys_msg += (
                 f" Stay strictly within this sense/domain grounding ({topic_ref}); "
@@ -440,7 +706,7 @@ class CuriosityExplorer:
             system_instruction=sys_msg,
             temperature=0.2,
         ).strip()
-        return q, ans
+        return q, ans, q_source
 
     def _discover_new_multihop_chains(self) -> list[dict[str, Any]]:
         """Run 0-LLM spreading activation across newly learned graph to reveal 2+ hop chains."""
@@ -520,6 +786,8 @@ class CuriosityExplorer:
         entity_schema_matched = ""
         entity_schema_slots_filled: list[str] = []
         wernicke_clauses_parsed = 0
+        typed_synapses_added = 0
+        broca_questions_count = 0
 
         # --- LEVEL-2 ENTITY SCHEMA SLOT CHECK (0 LLM!) ---
         # If this entity already matches an unsupervised REM Level-2 Entity Schema (e.g. Country,
@@ -615,12 +883,15 @@ class CuriosityExplorer:
             if task is None:
                 break
 
-            question, answer = self._ask_tutor(task, topic, context_hint=ctx_hint)
+            question, answer, q_source = self._ask_tutor(task, topic, context_hint=ctx_hint)
+            if q_source == "broca_0llm":
+                broca_questions_count += 1
             turn_new: list[str] = []
             turn_tent = 0
             turn_ver = 0
             turn_contra = 0
             turn_pruned = 0
+            turn_typed = 0
 
             # Measure Monty's surprise (prediction error) BEFORE updating LTM
             pred_err = (
@@ -710,6 +981,8 @@ class CuriosityExplorer:
                         new_concepts_total.append(tgt_slug)
                     self.brain.store.add_typed_synapses([(task.concept_id, slot_rel, tgt_slug, 0.92, 1)])
                     typed_added.append(tgt_slug)
+                    typed_synapses_added += 1
+                    turn_typed += 1
                 action_taken = (
                     f"Filled Level-2 Schema slot '{task.concept_id}.{slot_rel}' via 0-LLM Wernicke "
                     + (f"-> typed synapse(s): {', '.join(typed_added)}" if typed_added else "(stored in LTM)")
@@ -729,11 +1002,11 @@ class CuriosityExplorer:
                 action_taken = f"Stored contrast boundary separating {task.concept_id} vs {task.secondary_id}"
 
             else:
-                # frontier_gap, schema_slot_fill, or causal_probe -> Universal Cognitive Coordinates!
+                # frontier_gap, structure_probe, schema_slot_fill, or causal_probe
                 role_name = (
                     "identity"
                     if task.drive in ("frontier_gap", "schema_slot_fill")
-                    else "antecedent"
+                    else ("structure" if task.drive == "structure_probe" else "antecedent")
                 )
                 is_new = self._commit_concept(
                     task.concept_id, role=role_name, text=answer, family=family_tag
@@ -752,10 +1025,50 @@ class CuriosityExplorer:
                         )
                     )
 
-                # Extract causal edges & unknown frontier concepts!
-                _, cand_edges, frontier_names = self._extract_structured_answer(
-                    answer, focus_concept=task.concept_id
+                # Wernicke-First Digestion (0 LLM!) for live prose; keep mock/schema_slot_fill compatible!
+                use_wernicke = (
+                    self.grammar is not None
+                    and self.tutor_bridge.config.backend != "mock"
+                    and task.drive != "schema_slot_fill"
                 )
+                if use_wernicke:
+                    w_typed, cand_edges, frontier_names, n_cl = self._digest_with_wernicke(
+                        answer, focus_concept=task.concept_id
+                    )
+                    wernicke_clauses_parsed += n_cl
+                    for s_slug, rel_lbl, t_slug in w_typed[:8]:
+                        if s_slug not in self.brain.store:
+                            self._commit_concept(
+                                s_slug,
+                                role="identity",
+                                text=f"{s_slug.replace('_', ' ')} in {topic}.",
+                                family=family_tag,
+                            )
+                            turn_new.append(s_slug)
+                            new_concepts_total.append(s_slug)
+                        if t_slug not in self.brain.store:
+                            self._commit_concept(
+                                t_slug,
+                                role="identity",
+                                text=f"{t_slug.replace('_', ' ')} in {topic}.",
+                                family=family_tag,
+                            )
+                            turn_new.append(t_slug)
+                            new_concepts_total.append(t_slug)
+                        self.brain.store.add_typed_synapses([(s_slug, rel_lbl, t_slug, 0.90, 1)])
+                        typed_synapses_added += 1
+                        turn_typed += 1
+                else:
+                    _, raw_edges, frontier_names = self._extract_structured_answer(
+                        answer, focus_concept=task.concept_id
+                    )
+                    # Strict causal gate: never send structural relations (has_part/consists_of/is_a)
+                    # into scalar "If X decreases, does Y decrease?" counterfactual checks!
+                    cand_edges = [
+                        e
+                        for e in raw_edges
+                        if _slugify(str(e.get("relation") or "")) not in _NON_CAUSAL_REL_STEMS
+                    ]
 
                 edge_cap = 4 if task.drive == "schema_slot_fill" else 3
                 for e in cand_edges[:edge_cap]:
@@ -865,6 +1178,7 @@ class CuriosityExplorer:
                                 contradictions_caught=0,
                                 rabbit_holes_pruned=0,
                                 prediction_error=round(float(pred_err), 3),
+                                question_source=q_source,
                             )
                         )
                         continue
@@ -899,20 +1213,27 @@ class CuriosityExplorer:
                                 )
                             )
                         else:
+                            # Use structure_probe for non-causal concepts; causal_probe only when causal edges appeared!
+                            next_drive: CuriosityDrive = (
+                                "causal_probe" if turn_tent > 0 else "structure_probe"
+                            )
                             self._enqueue(
                                 CuriosityTask(
                                     priority=6.5 - 0.5 * task.depth,
-                                    drive="causal_probe",
+                                    drive=next_drive,
                                     concept_id=fname,
                                     depth=task.depth + 1,
                                 )
                             )
 
                 if task.drive == "frontier_gap" and turn_tent == 0:
+                    fallback_drive: CuriosityDrive = (
+                        "structure_probe" if turn_typed > 0 else "causal_probe"
+                    )
                     self._enqueue(
                         CuriosityTask(
                             priority=7.0,
-                            drive="causal_probe",
+                            drive=fallback_drive,
                             concept_id=task.concept_id,
                             depth=task.depth,
                         )
@@ -921,7 +1242,12 @@ class CuriosityExplorer:
                 action_taken = (
                     f"Schema slot-fill for '{task.concept_id}'; queued {turn_tent} filled edge(s) for verification"
                     if task.drive == "schema_slot_fill"
-                    else f"Learned '{task.concept_id}' ({role_name}); queued {turn_tent} tentative edge(s) for verification"
+                    else (
+                        f"Digested '{task.concept_id}' via 0-LLM Wernicke (+{turn_typed} typed synapse(s), "
+                        f"{turn_tent} causal check(s) queued)"
+                        if turn_typed > 0
+                        else f"Learned '{task.concept_id}' ({role_name}); queued {turn_tent} tentative edge(s) for verification"
+                    )
                 )
 
             turn_logs.append(
@@ -938,12 +1264,13 @@ class CuriosityExplorer:
                     contradictions_caught=turn_contra,
                     rabbit_holes_pruned=turn_pruned,
                     prediction_error=round(float(pred_err), 3),
+                    question_source=q_source,
                 )
             )
 
             # Track consecutive low-information-gain exploratory turns for dynamic stopping
-            if task.drive in ("frontier_gap", "causal_probe"):
-                if not turn_new and turn_tent == 0:
+            if task.drive in ("frontier_gap", "structure_probe", "causal_probe"):
+                if not turn_new and turn_tent == 0 and turn_typed == 0:
                     low_gain_streak += 1
                 else:
                     low_gain_streak = 0
@@ -995,4 +1322,6 @@ class CuriosityExplorer:
             entity_schema_matched=entity_schema_matched,
             entity_schema_slots_filled=entity_schema_slots_filled,
             wernicke_clauses_parsed=wernicke_clauses_parsed,
+            typed_synapses_added=typed_synapses_added,
+            broca_questions_count=broca_questions_count,
         )

@@ -68,6 +68,11 @@ def direction_word(polarity: int) -> str:
     return "increases" if polarity > 0 else "decreases" if polarity < 0 else "unknown"
 
 
+_NON_CAUSAL_SYNAPSE_RELATIONS: frozenset[str] = frozenset(
+    {"wikilink", "category", "see_also", "redirect", "is_a", "related"}
+)
+
+
 class SynapticReasoning:
     """Reasoning skills of a brain. Needs ``store`` and ``ground_concept`` from the host class."""
 
@@ -78,8 +83,22 @@ class SynapticReasoning:
 
     # -- waves ---------------------------------------------------------------------------------
 
+    def _non_causal_relation_ids(self) -> frozenset[int]:
+        ids: set[int] = set()
+        for rel in _NON_CAUSAL_SYNAPSE_RELATIONS:
+            rid = self.store.tag_id(rel)
+            if rid is not None:
+                ids.add(rid)
+        return frozenset(ids)
+
     def wave(
-        self, origin: str, *, max_hops: int, backward: bool = False, until: str | None = None
+        self,
+        origin: str,
+        *,
+        max_hops: int,
+        backward: bool = False,
+        until: str | None = None,
+        causal_only: bool = True,
     ) -> dict[int, Arrival]:
         """Spread one unit of excitation from ``origin``; first arrivals in order of activation."""
         store = self.store
@@ -87,10 +106,13 @@ class SynapticReasoning:
         if start is None:
             return {}
         goal = store.id_of(until) if until is not None else None
+        excl = self._non_causal_relation_ids() if causal_only else None
         seen = {start: Arrival(0, 1.0, 0.0, -1)}
         front = (np.array([start], dtype=np.int64), np.ones(1), np.zeros(1))
         for depth in range(1, max_hops + 1):
-            reached, pos, neg, via = store.synapses.step(*front, backward=backward)
+            reached, pos, neg, via = store.synapses.step(
+                *front, backward=backward, exclude_relations=excl
+            )
             fresh = np.array([i for i, c in enumerate(reached.tolist()) if c not in seen], dtype=np.int64)
             if fresh.size == 0:
                 break

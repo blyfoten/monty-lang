@@ -503,3 +503,51 @@ def test_curiosity_explorer_entity_schema_slots_and_decoupled_teacher(tmp_path: 
             assert hits, f"Expected typed synapse for zorblaxia.{filled_slot}"
     finally:
         session.close()
+
+
+def test_causal_wave_filters_wikilinks_and_curiosity_broca_wernicke_gate(tmp_path: Path) -> None:
+    """predict_downstream skips wikilinks; CuriosityExplorer uses 0-LLM Broca & strict causal gate."""
+    from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer
+    from monty_lang.storage import EdgeRecord
+
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
+    bridge = LLMBridge(cfg)
+    brain = CorticalBrain(bridge, path=tmp_path / "causal_gate_brain")
+    try:
+        with brain.store.transaction():
+            for cid in ("syntax", "sentence", "barbados", "ast_depth", "cpu_cost"):
+                brain.store.upsert(cid, description=f"{cid} concept", family="test")
+            # Wikilink chain MUST NOT appear in predict_downstream!
+            brain.store.put_edge(EdgeRecord("syntax", "sentence", relation="wikilink", polarity=1))
+            brain.store.put_edge(EdgeRecord("sentence", "barbados", relation="wikilink", polarity=1))
+            # Genuine causal chain MUST appear!
+            brain.store.put_edge(EdgeRecord("ast_depth", "cpu_cost", relation="increases", polarity=1))
+
+        spread_wiki = brain.predict_downstream("syntax", max_hops=4)
+        assert spread_wiki["effects"] == []
+        spread_causal = brain.predict_downstream("ast_depth", max_hops=4)
+        assert any(e["concept"] == "cpu_cost" for e in spread_causal["effects"])
+
+        exp = CuriosityExplorer(bridge, brain=brain, seed=42)
+        # If local Wernicke & Broca models are available, verify structural vs causal separation & Broca Qs
+        if exp.grammar is not None:
+            typed_s, causal_s, _, n_cl = exp._digest_with_wernicke(
+                "Programming consists of syntax and semantics. Compilers translate source code into binary.",
+                focus_concept="programming",
+            )
+            assert n_cl >= 1
+            assert len(typed_s) >= 1
+            assert causal_s == [], f"Structural prose must not produce scalar causal edges: {causal_s}"
+
+            _, causal_q, _, _ = exp._digest_with_wernicke(
+                "Higher syntax complexity increases AST depth.",
+                focus_concept="syntax_complexity",
+            )
+            assert any(e["polarity"] == 1 for e in causal_q)
+
+        if exp.broca is not None:
+            rep = exp.explore("electric_motor", max_turns=3)
+            assert rep.broca_questions_count == rep.turns_executed
+            assert all(t.question_source == "broca_0llm" for t in rep.turns)
+    finally:
+        brain.close()

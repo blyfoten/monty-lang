@@ -1966,10 +1966,11 @@ async function runCuriousExplore() {
         <div class="muted" style="font-family:var(--mono);margin-top:4px;">
           Tutor: <b>${esc(rep.tutor_model || 'n/a')}</b> |
           Stop: <b>${esc(rep.stop_reason || 'done')}</b> |
-          New Concepts: <b>${rep.new_concepts_learned.length}</b> |
-          Verified Edges: <b>${rep.verified_edges_added}</b> |
-          Contradictions Caught: <b>${rep.self_contradictions_caught}</b> |
-          L2 Entity Slots Filled: <b>${(rep.entity_schema_slots_filled || []).length}</b>
+          Broca 0-LLM Qs: <b>${rep.broca_questions_count || 0}</b> |
+          Wernicke Clauses: <b>${rep.wernicke_clauses_parsed || 0}</b> |
+          Typed Synapses: <b>${rep.typed_synapses_added || 0}</b> |
+          Verified Causal Edges: <b>${rep.verified_edges_added}</b> |
+          Contradictions: <b>${rep.self_contradictions_caught}</b>
         </div>
         <div style="margin-top:6px;font-size:12px;">All verified concepts, typed schema slots &amp; causal links are now live in <b>Chat with Monty</b> (0 LLM)!</div>
       </div>`;
@@ -2010,6 +2011,7 @@ async function runCuriousExplore() {
       entity_schema_slot: '#22d3ee',
       schema_slot_fill: '#c084fc',
       frontier_gap: '#38bdf8',
+      structure_probe: '#60a5fa',
       causal_probe: '#a78bfa',
       verify_counterfactual: '#34d399',
       sibling_disambiguate: '#fbbf24',
@@ -2018,14 +2020,17 @@ async function runCuriousExplore() {
       '<div style="font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px;">AUTONOMOUS Q&amp;A TRANSCRIPT:</div>' +
       (rep.turns || []).map(tr => {
         const col = driveColor[tr.drive] || '#38bdf8';
+        const srcBadge = tr.question_source === 'broca_0llm'
+          ? ' <span class="badge" style="border:1px solid var(--green);color:#6ee7b7;">BROCA 0-LLM</span>'
+          : '';
         return `
           <div class="step-card" style="border-left:3px solid ${col};">
             <div style="font-size:11px;font-family:var(--mono);margin-bottom:4px;">
-              <b>Turn ${tr.turn}</b> <span class="badge" style="border:1px solid ${col};color:${col};">${esc(tr.drive.toUpperCase())}</span>
+              <b>Turn ${tr.turn}</b> <span class="badge" style="border:1px solid ${col};color:${col};">${esc(tr.drive.toUpperCase())}</span>${srcBadge}
               concept=<b>${esc(tr.concept_id)}</b> | surprise=${tr.prediction_error}
             </div>
             <div style="font-size:12.5px;color:#bae6fd;"><b>Monty asks:</b> ${esc(tr.question)}</div>
-            <div style="font-size:12.5px;margin-top:4px;"><b>LLM replies:</b> ${esc(tr.llm_answer)}</div>
+            <div style="font-size:12.5px;margin-top:4px;"><b>Tutor replies:</b> ${esc(tr.llm_answer)}</div>
             <div class="muted" style="font-family:var(--mono);margin-top:5px;color:var(--green);">→ ${esc(tr.action_taken)}</div>
           </div>`;
       }).join('');

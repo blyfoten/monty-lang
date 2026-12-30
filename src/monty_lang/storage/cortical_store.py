@@ -757,6 +757,10 @@ class CorticalStore:
         """Text of a relation or context ID found on a synapse."""
         return self._hot.tag(tag)
 
+    def tag_id(self, text: str) -> int | None:
+        """Read-only lookup of the integer tag ID for a synapse relation or context string."""
+        return self._hot.tag_id(text)
+
     def ids_of(self, concept_ids: Iterable[str]) -> dict[str, int]:
         """Map each known concept label to its ID."""
         hot = self._hot

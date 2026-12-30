@@ -165,7 +165,11 @@ class Synapses:
     # -- spreading activation ------------------------------------------------------------------
 
     def gather(
-        self, nodes: Ints, *, backward: bool = False
+        self,
+        nodes: Ints,
+        *,
+        backward: bool = False,
+        exclude_relations: frozenset[int] | None = None,
     ) -> tuple[Ints, Ints, npt.NDArray[np.int8], npt.NDArray[np.float32]]:
         """Synapses leaving ``nodes``: ``(position in nodes, other end, polarity, weight)``."""
         side = self.base.into if backward else self.base.out
@@ -177,6 +181,10 @@ class Synapses:
         slots = np.repeat(starts - (np.cumsum(counts) - counts), counts) + np.arange(owners.size)
         others = side.indices[slots].astype(np.int64)
         polarity, weights = side.polarity[slots], side.weights[slots]
+        if exclude_relations:
+            rels = side.relation[slots]
+            keep_r = ~np.isin(rels, list(exclude_relations))
+            owners, others, polarity, weights = owners[keep_r], others[keep_r], polarity[keep_r], weights[keep_r]
         hot = self.overlay.into if backward else self.overlay.out
         if not hot:
             return owners, others, polarity, weights
@@ -185,7 +193,7 @@ class Synapses:
             for other in list(hot.get(node) or ()):
                 stale.append(position << 32 | other)
                 syn = self.overlay.edges.get((other, node) if backward else (node, other))
-                if syn is not None:
+                if syn is not None and (not exclude_relations or syn.relation not in exclude_relations):
                     extra.append((position, other, syn.polarity, syn.weight))
         if stale:
             keep = ~np.isin(owners << 32 | others, stale)
@@ -199,16 +207,32 @@ class Synapses:
         return owners, others, polarity, weights
 
     def propagate(
-        self, nodes: Ints, pos: Floats, neg: Floats, *, backward: bool = False
+        self,
+        nodes: Ints,
+        pos: Floats,
+        neg: Floats,
+        *,
+        backward: bool = False,
+        exclude_relations: frozenset[int] | None = None,
     ) -> tuple[Ints, Floats, Floats]:
         """One step of ``W @ s`` (``W.T @ s`` if ``backward``) on a sparse two-channel state."""
-        return self.step(nodes, pos, neg, backward=backward)[:3]
+        return self.step(
+            nodes, pos, neg, backward=backward, exclude_relations=exclude_relations
+        )[:3]
 
     def step(
-        self, nodes: Ints, pos: Floats, neg: Floats, *, backward: bool = False
+        self,
+        nodes: Ints,
+        pos: Floats,
+        neg: Floats,
+        *,
+        backward: bool = False,
+        exclude_relations: frozenset[int] | None = None,
     ) -> tuple[Ints, Floats, Floats, Ints]:
         """Like :meth:`propagate`, plus which of ``nodes`` drove each reached node the most."""
-        owners, others, polarity, weights = self.gather(nodes, backward=backward)
+        owners, others, polarity, weights = self.gather(
+            nodes, backward=backward, exclude_relations=exclude_relations
+        )
         # Reinforcement saturates, so activation always shrinks with distance.
         gain = weights / (weights + 1.0)
         same = polarity > 0
