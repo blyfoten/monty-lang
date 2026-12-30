@@ -115,7 +115,8 @@ NON_CAUSAL_GRAPH_RELATIONS: frozenset[str] = frozenset(
 
 # Abstract / uncountable suffixes where English suppresses bare definite article "the"
 ABSTRACT_NO_DET_SUFFIXES: tuple[str, ...] = (
-    "ity", "tion", "sion", "ism", "ness", "ment", "ance", "ence", "ing", "ship", "hood", "logy", "graphy",
+    "ity", "tion", "sion", "ism", "ness", "ment", "ance", "ence", "ing",
+    "ship", "hood", "logy", "graphy", "sis",
 )
 
 # UPOS tags that cannot serve as the lexical head of a concept node

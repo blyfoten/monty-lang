@@ -2700,5 +2700,60 @@ def abstraction_proof_cmd(
     output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
 
 
+@app.command("reflect")
+def reflect_brain(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory to self-reflect on."),
+    ],
+    focus: Annotated[str, typer.Option(help="Optional concept/topic focus (blank = global LTM).")] = "",
+    ask_tutor: Annotated[
+        bool,
+        typer.Option("--ask-tutor/--reflect-only", help="Whether to query the Tutor on top uncertain gaps."),
+    ] = False,
+    max_gaps: Annotated[int, typer.Option(help="Max gaps to address this cycle.")] = 2,
+    max_turns: Annotated[int, typer.Option(help="Max tutor turns per gap.")] = 4,
+    teacher_backend: Annotated[str, typer.Option(help="Teacher LLM backend when --ask-tutor is set.")] = "vertex",
+    teacher_model: Annotated[str, typer.Option(help="Teacher LLM model when --ask-tutor is set.")] = DEFAULT_CHAT_MODEL,
+) -> None:
+    """Run Monty's 4-organ Self-Reflection cycle (0-LLM introspection or budgeted Tutor asking)."""
+    from monty_lang.learning.cortical_brain import CorticalBrain
+    from monty_lang.learning.cortical_reader import CorticalGrammarModel
+    from monty_lang.learning.self_reflection import SelfReflectionEngine
+
+    local_bridge = LLMBridge(LLMBridgeConfig(backend="local"))
+    tutor_bridge = (
+        LLMBridge(LLMBridgeConfig(backend=teacher_backend, chat_model=teacher_model))
+        if ask_tutor
+        else None
+    )
+    gram_path = CorticalGrammarModel.discover_default()
+    grammar = CorticalGrammarModel.load(str(gram_path)) if gram_path is not None else None
+    brain = CorticalBrain(local_bridge, path=store_dir)
+    try:
+        engine = SelfReflectionEngine(brain, grammar=grammar)
+        rep = engine.run_cycle(
+            focus_topic=focus,
+            tutor_bridge=tutor_bridge,
+            max_gaps_to_address=max_gaps,
+            max_turns_per_gap=max_turns,
+            allow_sleep=ask_tutor,
+        )
+    finally:
+        brain.close()
+
+    console.rule("[bold cyan]Monty 4-Organ Autonomous Self-Reflection Report")
+    console.print(
+        f"Organs: {rep.gaps_proposed_by_organ} | Self-Answered: {rep.self_answered_count} | "
+        f"Tutor Asked: {rep.tutor_asked_count} ({rep.tutor_calls_used} calls) | "
+        f"Canary: {rep.canary_passed}/{rep.canary_checked} ({'PASS' if rep.canary_ok else 'WARN'})"
+    )
+    for g in rep.top_gaps[:6]:
+        console.print(
+            f"  [{g['source_organ']}] {g['kind']} -> {g['subject']}{('.' + g['relation']) if g['relation'] else ''} "
+            f"(prio={g['priority']}, unc={g['uncertainty']}): {g['rationale']}"
+        )
+
+
 if __name__ == "__main__":
     app()

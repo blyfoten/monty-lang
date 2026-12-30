@@ -44,6 +44,7 @@ from monty_lang.llm_bridge.config import LLMBridgeConfig, default_chat_model
 from monty_lang.pipelines.curiosity_explorer import CuriosityExplorer, ExplorationReport
 
 GapSource = Literal[
+    "self_reflection_gap",
     "dangling_causal_node",
     "analogy_sibling",
     "interest_horizon",
@@ -260,6 +261,33 @@ def pick_next_internal_gap(
     prefer_analogy = bool(roots) and (
         forage_mode == "analogy" or (forage_mode == "balanced" and cycle_index % 2 == 0)
     )
+
+    # --- PRIORITY 0: Unified 4-Organ Self-Reflection Gaps (Schema / PredSleep / Conflict / Nested) ---
+    if forage_mode == "balanced":
+        from monty_lang.learning.self_reflection import SelfReflectionEngine
+
+        refl = SelfReflectionEngine(brain)
+        gaps, _ = refl.propose_gaps(focus_topic=focus_topic, max_gaps=8)
+        for g in gaps:
+            pretty = g.subject.replace("_", " ").strip()
+            if (
+                g.subject in visited_topics
+                or pretty.lower() in visited_topics
+                or len(pretty) < 3
+            ):
+                continue
+            if g.kind in ("coherence_conflict", "missing_schema_slot", "high_prediction_error", "unlinked_nested_concept"):
+                return GapPick(
+                    gap_source="self_reflection_gap",
+                    topic=pretty,
+                    reason=f"[{g.source_organ}] {g.rationale}",
+                    context_hint=_context_hint(
+                        g.subject,
+                        brain,
+                        focus_topic,
+                        extra=f"target gap: {g.kind} ({g.relation or 'general'})",
+                    ),
+                )
 
     # --- PRIORITY A (Analogy cycle): Seek parallel sibling to fuel Level-2 REM schemas ---
     if prefer_analogy:

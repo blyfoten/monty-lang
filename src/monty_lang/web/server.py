@@ -53,6 +53,7 @@ from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
 from monty_lang.learning.nested_frames import NestedPropositionStore
 from monty_lang.learning.predictive_sleep import PredictiveSleepModel
+from monty_lang.learning.self_reflection import SelfReflectionEngine
 from monty_lang.learning.sleep import SleepConsolidator
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.llm_bridge.config import LLMBridgeConfig
@@ -1197,11 +1198,21 @@ class PlaygroundSession:
     # -----------------------------------------------------------------------
     # Unified Natural Chat ("Executive Prefrontal Loop")
     # -----------------------------------------------------------------------
+    def _sync_chat_organs(self, brain: CorticalBrain) -> None:
+        """Keep UnifiedMontyChat's cached cortical organs synchronized after exploration/reflection."""
+        if self.unified_chat is None:
+            return
+        self.unified_chat.entity_schemas = EntitySchemaIndex.from_store(brain.store)
+        self.unified_chat.nested_store = NestedPropositionStore.from_store(brain.store)
+        self.unified_chat.grid_memory = CorticalGridMemory.from_store(brain.store)
+        brain.reload_grid_memory()
+
     def _explore_for_chat(self, *, topic: str, max_turns: int = 10) -> dict[str, Any]:
         """Run CuriosityExplorer directly into the live brain without resetting chat history."""
         brain = self._ensure_demo()
-        explorer = CuriosityExplorer(self.bridge, brain=brain, seed=42)
+        explorer = CuriosityExplorer(self.bridge, brain=brain, grammar=self.cortical_grammar, seed=42)
         rep = explorer.explore(topic, max_turns=max_turns)
+        self._sync_chat_organs(brain)
         return rep.to_dict()
 
     def _ensure_unified_chat(self) -> UnifiedMontyChat:
@@ -1261,10 +1272,34 @@ class PlaygroundSession:
             seed=42,
         )
         rep = explorer.explore(topic, max_turns=max_turns)
-        if self.unified_chat is not None:
-            self.unified_chat.entity_schemas = EntitySchemaIndex.from_store(brain.store)
+        self._sync_chat_organs(brain)
         return {
             "report": rep.to_dict(),
+            "state": self.get_state(),
+        }
+
+    def run_self_reflection(
+        self,
+        *,
+        focus_topic: str = "",
+        ask_tutor: bool = False,
+        max_gaps: int = 2,
+        max_turns_per_gap: int = 4,
+    ) -> dict[str, Any]:
+        """Run Monty's 4-organ Self-Reflection cycle (0-LLM introspection or budgeted Tutor asking)."""
+        brain = self._ensure_demo()
+        teacher = self._require_teacher_llm() if ask_tutor else None
+        engine = SelfReflectionEngine(brain, grammar=self.cortical_grammar)
+        rep = engine.run_cycle(
+            focus_topic=focus_topic,
+            tutor_bridge=teacher,
+            max_gaps_to_address=max(1, min(int(max_gaps), 5)),
+            max_turns_per_gap=max(1, min(int(max_turns_per_gap), 8)),
+            allow_sleep=ask_tutor,
+        )
+        self._sync_chat_organs(brain)
+        return {
+            "reflection": rep.to_dict(),
             "state": self.get_state(),
         }
 
@@ -1646,6 +1681,16 @@ def make_playground_handler(session: PlaygroundSession) -> type[BaseHTTPRequestH
                             session.run_curiosity_explore(
                                 topic=str(payload.get("topic", "")),
                                 max_turns=int(payload.get("max_turns", 8)),
+                            )
+                        )
+                        return
+                    if parsed.path == "/api/reflect":
+                        self._send_json(
+                            session.run_self_reflection(
+                                focus_topic=str(payload.get("focus_topic", "")),
+                                ask_tutor=bool(payload.get("ask_tutor", False)),
+                                max_gaps=int(payload.get("max_gaps", 2)),
+                                max_turns_per_gap=int(payload.get("max_turns_per_gap", 4)),
                             )
                         )
                         return

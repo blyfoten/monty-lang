@@ -52,6 +52,10 @@ from monty_lang.learning.cortical_reader import (
     extract_gold_predicates,
     extract_gold_roles,
 )
+from monty_lang.learning.lexicon import (
+    ABSTRACT_NO_DET_SUFFIXES,
+    is_reflexive_or_pronoun,
+)
 from monty_lang.storage.role_binding import DEFAULT_SDR_BITS, RolePermutationTable
 
 DialogueAct = Literal["ASSERT", "DENY", "ASK_AGENT", "ASK_PATIENT", "ASK_OBLIQUE", "ASK_VERIFY"]
@@ -335,6 +339,17 @@ def _det_features(span: str, role: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _is_plural_np(span: str) -> bool:
+    """Lightweight morphological plural check for subject-verb agreement (0 domain lists)."""
+    clean = span.replace("_", " ").strip().lower()
+    if not clean:
+        return False
+    head = clean.split()[-1]
+    if len(head) < 4 or not head.endswith("s"):
+        return False
+    return not head.endswith(("ss", "us", "is", "ics", "news", "ness"))
+
+
 class CorticalBrocaModel:
     """0-LLM Learned Cortical Broca Speech Generator trained strictly on UD_English-EWT."""
 
@@ -571,9 +586,18 @@ class CorticalBrocaModel:
         clean = span.replace("_", " ").strip()
         if not clean or self.det_column is None:
             return clean
-        first_low = clean.split()[0].lower()
+        parts = clean.split()
+        first_low = parts[0].lower()
         if first_low in {"the", "a", "an", "my", "his", "her", "its", "their", "this", "that"}:
             return clean
+        # Never attach "the" to pronouns, proper nouns, or single-word abstract/uncountable nouns
+        if is_reflexive_or_pronoun(clean):
+            return clean
+        if len(parts) == 1:
+            if parts[0][0].isupper():
+                return clean
+            if first_low.endswith(ABSTRACT_NO_DET_SUFFIXES):
+                return clean
         det_lbl, det_p = self.det_column.predict(_det_features(clean, role))
         if det_lbl == "the" and det_p >= 0.50:
             return f"the {clean}"
@@ -619,6 +643,27 @@ class CorticalBrocaModel:
         if has_ob and "OBLIQUE" not in slots:
             slots.append("OBLIQUE")
 
+        # Structural English subject-auxiliary / copula inversion for non-subject questions
+        is_non_subj_ask = (
+            frame.voice == "active"
+            and frame.dialogue_act in ("ASK_PATIENT", "ASK_OBLIQUE", "ASK_VERIFY")
+        )
+        is_copula = frame.action.strip().lower() == "be"
+        if is_non_subj_ask and "AGENT" in slots:
+            if is_copula:
+                # Copula inverts directly without do-support: "What is X?" / "Where is X?"
+                slots = [s for s in slots if s != "AUX"]
+                if "VERB" in slots:
+                    slots.remove("VERB")
+                    ag_pos = slots.index("AGENT")
+                    slots.insert(ag_pos, "VERB")
+            else:
+                # Non-copula active WH/polar question requires do-support before AGENT
+                if "AUX" in slots:
+                    slots.remove("AUX")
+                ag_pos = slots.index("AGENT")
+                slots.insert(ag_pos, "AUX")
+
         has_aux = "AUX" in slots
         # Choose target verb form from grammatical structure (active fin vs passive part vs aux+inf)
         if frame.voice == "passive":
@@ -631,11 +676,19 @@ class CorticalBrocaModel:
             target_vf = "PastFin"
 
         aux_word = self.predict_aux(frame, target_vf) if has_aux else ""
+        plural_subj = _is_plural_np(frame.agent)
+        if is_non_subj_ask and has_aux and not is_copula:
+            # Enforce tense & number agreement on do-support auxiliary ("does"/"do" vs "did")
+            if frame.tense == "Pres" and aux_word in {"", "did", "do", "does"}:
+                aux_word = "do" if plural_subj else "does"
+            elif frame.tense != "Pres" and aux_word in {"", "does", "do", "did"}:
+                aux_word = "did"
         # Perfective auxiliaries ("has"/"have"/"had") learned from UD govern PastPart
         if aux_word in {"has", "have", "had"} and target_vf == "Inf":
             target_vf = "PastPart"
 
         tokens: list[str] = []
+        emitted_ask_wh_oblique = False
         for slot in slots:
             if slot == "AGENT":
                 if frame.dialogue_act == "ASK_AGENT":
@@ -656,10 +709,15 @@ class CorticalBrocaModel:
                 if frame.polarity < 0:
                     tokens.append(self.neg_word if has_aux else self.neg_bare_word)
             elif slot == "VERB":
-                tokens.append(self.inflect_verb(frame.action, target_vf))
+                if is_copula and frame.tense == "Pres" and plural_subj and not has_aux:
+                    tokens.append("are")
+                else:
+                    tokens.append(self.inflect_verb(frame.action, target_vf))
             elif slot == "OBLIQUE":
-                if frame.dialogue_act == "ASK_OBLIQUE":
-                    tokens.append("where")
+                if frame.dialogue_act == "ASK_OBLIQUE" and not emitted_ask_wh_oblique:
+                    wh = "how" if frame.action.strip().lower() == "differ" else "where"
+                    tokens.append(wh)
+                    emitted_ask_wh_oblique = True
                 else:
                     obs = [x.replace("_", " ").strip() for x in (frame.place, frame.time, frame.oblique) if x]
                     # Deduplicate identical obliques
@@ -669,6 +727,13 @@ class CorticalBrocaModel:
                             dedup.append(o)
                     if dedup:
                         tokens.append(" ".join(dedup))
+
+        # Preserve any trailing oblique modifier (e.g. "from X") on ASK_OBLIQUE frames
+        if frame.dialogue_act == "ASK_OBLIQUE" and emitted_ask_wh_oblique and has_ob:
+            obs = [x.replace("_", " ").strip() for x in (frame.place, frame.time, frame.oblique) if x]
+            dedup_tail = list(dict.fromkeys(o for o in obs if o))
+            if dedup_tail:
+                tokens.append(" ".join(dedup_tail))
 
         if not tokens:
             return ""

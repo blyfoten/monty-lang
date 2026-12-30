@@ -759,6 +759,27 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
     <div id="tabExplore" class="tab-pane">
       <div class="card">
         <h3>
+          <span>Autonomous Self-Reflection &amp; Homeostatic Tutor Loop</span>
+          <span class="badge badge-fam" style="color:#34d399;border:1px solid var(--green);">4-ORGAN GAP REFLECTION · CANARY GUARD</span>
+        </h3>
+        <div class="muted" style="margin-bottom:8px;">
+          Monty inspects all 4 cortical layers with <b>0 LLM</b> (<code>EntitySchemaIndex</code> missing slots, <code>PredictiveSleepModel</code> prediction errors, <code>CorticalStore</code> causal gaps/contradictions, and <code>NestedPropositionStore</code> ungrounded concepts), attempts internal self-answering first, and only asks the Tutor when genuinely uncertain — guarded by a held-out canary set.
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="reflectFocus" class="grow" placeholder="Optional focus concept/theme (leave blank to self-reflect across LTM)..." />
+          <select id="reflectMaxGaps" style="width:110px;">
+            <option value="1" selected>1 gap</option>
+            <option value="2">2 gaps</option>
+            <option value="3">3 gaps</option>
+          </select>
+          <button id="btnReflectOnly" class="purple" onclick="runSelfReflection(false)">Self-Reflect (0 LLM)</button>
+          <button id="btnReflectTutor" class="green" onclick="runSelfReflection(true)">Reflect &amp; Ask Tutor</button>
+        </div>
+        <div id="reflectionResult" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>
           <span>Autonomous Curious Monty (Self-Directed Q&amp;A + Level-2 Entity Schema Slots)</span>
           <span class="badge badge-fam" id="teacherStatusBadge">Checking teacher...</span>
         </h3>
@@ -1972,6 +1993,7 @@ async function runCuriousExplore() {
           Broca 0-LLM Qs: <b>${rep.broca_questions_count || 0}</b> |
           Wernicke Clauses: <b>${rep.wernicke_clauses_parsed || 0}</b> |
           Typed Synapses: <b>${rep.typed_synapses_added || 0}</b> |
+          Nested Rules: <b>${rep.nested_propositions_added || 0}</b> |
           Verified Causal Edges: <b>${rep.verified_edges_added}</b> |
           Contradictions: <b>${rep.self_contradictions_caught}</b>
         </div>
@@ -2135,6 +2157,67 @@ async function pollForagerStatus() {
       FORAGER_TIMER = null;
     }
   } catch (err) { /* ignore transient poll error */ }
+}
+
+async function runSelfReflection(askTutor) {
+  const focus_topic = (document.getElementById('reflectFocus')?.value || '').trim();
+  const max_gaps = Number(document.getElementById('reflectMaxGaps')?.value || 1);
+  const box = document.getElementById('reflectionResult');
+  const btn1 = document.getElementById('btnReflectOnly');
+  const btn2 = document.getElementById('btnReflectTutor');
+  if (btn1) btn1.disabled = true;
+  if (btn2) btn2.disabled = true;
+  if (box) {
+    box.innerHTML = `<div class="muted">${askTutor ? 'Monty is self-reflecting across all 4 cortical organs, trying to self-answer, and querying the Tutor where uncertain...' : 'Monty is self-reflecting across all 4 cortical organs (0 LLM)...'}</div>`;
+  }
+  try {
+    const res = await api('/api/reflect', 'POST', {
+      focus_topic, ask_tutor: askTutor, max_gaps, max_turns_per_gap: 4,
+    });
+    const r = res.reflection || {};
+    const org = r.gaps_proposed_by_organ || {};
+    const dr = r.drives_after || {};
+    const canaryBadge = r.canary_ok
+      ? `<span class="badge" style="background:rgba(52,211,153,0.16);color:#34d399;border:1px solid #34d399;">Canary ${r.canary_passed}/${r.canary_checked} PASS</span>`
+      : `<span class="badge" style="background:rgba(251,113,133,0.16);color:#fb7185;border:1px solid #fb7185;">Canary ${r.canary_passed}/${r.canary_checked} WARN</span>`;
+    const gapsHtml = (r.top_gaps || []).slice(0, 6).map(g => `
+      <div style="padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-top:5px;font-size:12px;">
+        <b>${esc(g.kind)}</b> · <code>${esc(g.subject)}${g.relation ? '.' + esc(g.relation) : ''}</code>
+        <span class="muted">(${esc(g.source_organ)} · prio=${g.priority} · unc=${g.uncertainty})</span>
+        <div class="muted" style="margin-top:2px;">${esc(g.rationale)}</div>
+      </div>
+    `).join('');
+    const actsHtml = (r.actions || []).map(a => `
+      <div style="padding:5px 8px;border-left:3px solid ${a.action === 'SELF_ANSWERED_0LLM' ? '#38bdf8' : a.action === 'ASKED_TUTOR' ? '#34d399' : '#94a3b8'};margin-top:5px;font-size:12px;">
+        <b>${esc(a.action)}</b> on <code>${esc(a.gap_id)}</code>
+        ${a.turns_used ? ` · ${a.turns_used} turn(s), +${a.typed_synapses_added || 0} typed, +${a.nested_propositions_added || 0} nested, +${a.verified_edges_added || 0} causal (${esc(a.stop_reason || '')})` : ''}
+        ${a.prediction ? ` · self-predicted: <b>${esc(a.prediction)}</b> (conf=${a.confidence})` : ''}
+      </div>
+    `).join('');
+    if (box) {
+      box.innerHTML = `
+        <div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.55);">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <b>Self-Reflection Complete (${askTutor ? `${r.tutor_calls_used || 0} Tutor call(s)` : '0 LLM'})</b>
+            ${canaryBadge}
+          </div>
+          <div class="muted" style="font-family:var(--mono);font-size:11px;">
+            Organs: Schema=${org.EntitySchemaIndex || 0} · PredSleep=${org.PredictiveSleepModel || 0} · Graph=${org.CorticalStore || 0} · Nested=${org.NestedPropositionStore || 0} |
+            Self-Answered: <b>${r.self_answered_count || 0}</b> | Tutor Asked: <b>${r.tutor_asked_count || 0}</b> |
+            Drives[ep=${(dr.epistemic_pressure || 0).toFixed(2)}, cons=${(dr.consolidation_pressure || 0).toFixed(2)}, coh=${(dr.coherence_tension || 0).toFixed(2)}]
+          </div>
+          ${actsHtml}
+          <div style="margin-top:6px;">${gapsHtml || '<span class="muted">No open gaps above threshold.</span>'}</div>
+        </div>
+      `;
+    }
+    if (res.state) renderState(res.state);
+  } catch (err) {
+    if (box) box.innerHTML = `<div style="color:var(--red);">Reflection error: ${esc(err.message)}</div>`;
+  } finally {
+    if (btn1) btn1.disabled = false;
+    if (btn2) btn2.disabled = false;
+  }
 }
 
 async function startAutoForager() {

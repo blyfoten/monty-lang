@@ -28,6 +28,7 @@ import numpy as np
 
 from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.cortical_broca import BrocaFrame, CorticalBrocaModel
+from monty_lang.learning.cortical_grid import CorticalGridMemory
 from monty_lang.learning.cortical_intent import Mention, Token, tokenize
 from monty_lang.learning.cortical_reader import (
     CorticalGrammarModel,
@@ -36,6 +37,15 @@ from monty_lang.learning.cortical_reader import (
 from monty_lang.learning.cortical_views import CausalEdge
 from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import _parse_json_list
+from monty_lang.learning.lexicon import (
+    is_valid_concept_span,
+    parse_counterfactual_verdict,
+    resolve_reflexive_span,
+)
+from monty_lang.learning.nested_frames import (
+    NestedPropositionStore,
+    extract_nested_propositions,
+)
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.naming import slugify as _slugify
 
@@ -62,16 +72,6 @@ _NON_CAUSAL_REL_STEMS: frozenset[str] = frozenset(
         "contain", "contains", "include", "includes", "has_part", "part_of", "is_a",
         "use", "uses", "require", "requires", "define", "bridge", "translate",
         "transform", "represent", "belong", "compose", "composed_of", "made_of",
-    }
-)
-_FRONTIER_STOP: frozenset[str] = frozenset(
-    {
-        "it", "its", "they", "them", "their", "this", "that", "these", "those",
-        "which", "who", "what", "where", "when", "process", "system", "way",
-        "part", "parts", "set", "type", "form", "example", "gap", "level",
-        "order", "time", "state", "change", "changes", "problem", "problems",
-        "task", "tasks", "rule", "rules", "context", "scope", "value", "values",
-        "result", "results", "outcome", "outcomes", "entity", "concept",
     }
 )
 
@@ -115,6 +115,7 @@ class ExplorationTurnLog:
     rabbit_holes_pruned: int
     prediction_error: float
     question_source: str = "template"
+    nested_propositions_added: int = 0
 
 
 @dataclass
@@ -143,6 +144,8 @@ class ExplorationReport:
     wernicke_clauses_parsed: int = 0
     typed_synapses_added: int = 0
     broca_questions_count: int = 0
+    nested_propositions_added: int = 0
+    grid_transitions_added: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -439,8 +442,8 @@ class CuriosityExplorer:
             act = _slugify(rev.action_stem)
             if not act or len(act) < 2:
                 continue
-            raw_ag = self._clean_wernicke_span(rev.agent)
-            if not raw_ag or raw_ag in _FRONTIER_STOP or len(raw_ag.split("_")) > 4:
+            raw_ag = resolve_reflexive_span(self._clean_wernicke_span(rev.agent), focus_concept)
+            if not raw_ag or not is_valid_concept_span(raw_ag, grammar=self.grammar, max_words=4):
                 src = focus_concept
             else:
                 src = raw_ag
@@ -456,14 +459,11 @@ class CuriosityExplorer:
             targets: list[str] = []
             for sp in raw_spans:
                 for piece in re.split(r",\s*|\s+and\s+|\s+or\s+", sp):
-                    t_slug = self._clean_wernicke_span(piece)
-                    words = [w for w in t_slug.split("_") if w]
+                    t_slug = resolve_reflexive_span(self._clean_wernicke_span(piece), focus_concept)
                     if (
                         not t_slug
                         or t_slug == src
-                        or t_slug in _FRONTIER_STOP
-                        or len(words) > 3
-                        or len(t_slug) < 3
+                        or not is_valid_concept_span(t_slug, grammar=self.grammar, max_words=3)
                     ):
                         continue
                     if t_slug not in targets:
@@ -497,13 +497,16 @@ class CuriosityExplorer:
                         seen_typed.add(key)
                         typed_triples.append(key)
 
-                if tgt != focus_concept and tgt not in frontier and tgt not in _FRONTIER_STOP:
+                if (
+                    tgt != focus_concept
+                    and tgt not in frontier
+                    and is_valid_concept_span(tgt, grammar=self.grammar, max_words=3)
+                ):
                     frontier.append(tgt)
             if (
                 src != focus_concept
                 and src not in frontier
-                and src not in _FRONTIER_STOP
-                and len(src.split("_")) <= 3
+                and is_valid_concept_span(src, grammar=self.grammar, max_words=3)
             ):
                 frontier.append(src)
 
@@ -530,14 +533,14 @@ class CuriosityExplorer:
                 verb_low = m_c.group(2).lower()
                 if verb_low not in all_causal:
                     continue
-                s_slug = self._clean_wernicke_span(m_c.group(1))
-                t_slug = self._clean_wernicke_span(m_c.group(3))
+                s_slug = resolve_reflexive_span(self._clean_wernicke_span(m_c.group(1)), focus_concept)
+                t_slug = resolve_reflexive_span(self._clean_wernicke_span(m_c.group(3)), focus_concept)
                 if (
                     s_slug
                     and t_slug
                     and s_slug != t_slug
-                    and s_slug not in _FRONTIER_STOP
-                    and t_slug not in _FRONTIER_STOP
+                    and is_valid_concept_span(s_slug, grammar=self.grammar, max_words=3)
+                    and is_valid_concept_span(t_slug, grammar=self.grammar, max_words=3)
                     and (s_slug, t_slug) not in seen_causal
                 ):
                     seen_causal.add((s_slug, t_slug))
@@ -788,6 +791,10 @@ class CuriosityExplorer:
         wernicke_clauses_parsed = 0
         typed_synapses_added = 0
         broca_questions_count = 0
+        nested_props_added = 0
+        grid_transitions_added = 0
+        nested_store = NestedPropositionStore.from_store(self.brain.store)
+        grid_memory = CorticalGridMemory.from_store(self.brain.store)
 
         # --- LEVEL-2 ENTITY SCHEMA SLOT CHECK (0 LLM!) ---
         # If this entity already matches an unsupervised REM Level-2 Entity Schema (e.g. Country,
@@ -892,6 +899,24 @@ class CuriosityExplorer:
             turn_contra = 0
             turn_pruned = 0
             turn_typed = 0
+            turn_nested = 0
+
+            # Always attempt 0-LLM Stage 4 Nested EventFrame & Grid-Cell extraction on live Tutor replies!
+            if self.tutor_bridge.config.backend != "mock":
+                extracted_props = extract_nested_propositions(answer, grammar=self.grammar)
+                if extracted_props:
+                    n_add = nested_store.add(extracted_props)
+                    if n_add > 0:
+                        turn_nested += n_add
+                        nested_props_added += n_add
+                if re.search(r"\b(?:comes?\s+after|follows?|precedes?)\b", answer.lower()):
+                    g_out = grid_memory.ingest_english_rules(
+                        answer,
+                        frame_name=f"explored_{seed_id[:24]}",
+                        grammar=self.grammar,
+                    )
+                    if g_out.transitions_added > 0:
+                        grid_transitions_added += g_out.transitions_added
 
             # Measure Monty's surprise (prediction error) BEFORE updating LTM
             pred_err = (
@@ -905,11 +930,8 @@ class CuriosityExplorer:
                 te = task.tentative_edge
                 src, tgt = te["source"], te["target"]
                 pol = int(te["polarity"])
-                head = answer.upper().strip()
-                confirmed = ("CONTRADICT" not in head[:30]) and (
-                    "CONFIRMED" in head[:30] or "YES" in head[:20] or "OPPOSITE" in head[:80]
-                )
-                if confirmed:
+                verdict, v_reason = parse_counterfactual_verdict(answer)
+                if verdict == "CONFIRMED":
                     # Promote tentative edge -> Verified Monty Signed LTM!
                     existing = self.brain.edges.get((src, tgt))
                     if existing is not None and existing.polarity != pol:
@@ -931,13 +953,27 @@ class CuriosityExplorer:
                         self._tentative_edges.pop((src, tgt), None)
                         verified_added += 1
                         turn_ver += 1
-                        action_taken = f"PROMOTED verified edge: {src} --[{te['relation']}, {pol:+d}]--> {tgt}"
+                        action_taken = (
+                            f"PROMOTED verified edge ({v_reason}): "
+                            f"{src} --[{te['relation']}, {pol:+d}]--> {tgt}"
+                        )
+                elif verdict == "CONDITIONAL":
+                    self._tentative_edges.pop((src, tgt), None)
+                    action_taken = (
+                        f"Conditional causal link ({v_reason}): kept qualified in Stage 4 Nested EventFrames "
+                        f"(+{turn_nested}) rather than flattening {src} -> {tgt}"
+                    )
+                elif verdict == "UNKNOWN":
+                    self._tentative_edges.pop((src, tgt), None)
+                    action_taken = (
+                        f"LEFT UNVERIFIED ({v_reason}): did not promote {src} -> {tgt}"
+                    )
                 else:
                     # LLM contradicted its own earlier claim -> Quarantine!
                     self._tentative_edges.pop((src, tgt), None)
                     contradictions_caught += 1
                     turn_contra += 1
-                    action_taken = f"REJECTED self-contradicting claim: {src} -> {tgt}"
+                    action_taken = f"REJECTED self-contradicting claim ({v_reason}): {src} -> {tgt}"
 
             elif task.drive == "entity_schema_slot" and task.secondary_id:
                 slot_rel = task.secondary_id
@@ -1078,7 +1114,15 @@ class CuriosityExplorer:
                     t_desc = str(e.get("target_desc") or raw_tgt).strip()
                     src = self.brain._canonicalize_entity(raw_src, s_desc)
                     tgt = self.brain._canonicalize_entity(raw_tgt, t_desc)
-                    if not src or not tgt or src == tgt or src == "unknown_entity" or tgt == "unknown_entity":
+                    if (
+                        not src
+                        or not tgt
+                        or src == tgt
+                        or src == "unknown_entity"
+                        or tgt == "unknown_entity"
+                        or not is_valid_concept_span(src, grammar=self.grammar, allow_generic_nouns=True)
+                        or not is_valid_concept_span(tgt, grammar=self.grammar, allow_generic_nouns=True)
+                    ):
                         continue
                     s_type = str(e.get("source_type") or "").strip()
                     t_type = str(e.get("target_type") or "").strip()
@@ -1199,6 +1243,8 @@ class CuriosityExplorer:
                         )
                 elif task.depth < self.max_depth:
                     for fname in frontier_names[:3]:
+                        if not is_valid_concept_span(fname, grammar=self.grammar, max_words=3):
+                            continue
                         if self._topic_relevance(fname, fname) < self.relevance_threshold:
                             pruned_total += 1
                             turn_pruned += 1
@@ -1239,14 +1285,15 @@ class CuriosityExplorer:
                         )
                     )
 
+                nested_suffix = f", +{turn_nested} Stage-4 nested rule(s)" if turn_nested > 0 else ""
                 action_taken = (
-                    f"Schema slot-fill for '{task.concept_id}'; queued {turn_tent} filled edge(s) for verification"
+                    f"Schema slot-fill for '{task.concept_id}'; queued {turn_tent} filled edge(s) for verification{nested_suffix}"
                     if task.drive == "schema_slot_fill"
                     else (
                         f"Digested '{task.concept_id}' via 0-LLM Wernicke (+{turn_typed} typed synapse(s), "
-                        f"{turn_tent} causal check(s) queued)"
+                        f"{turn_tent} causal check(s) queued{nested_suffix})"
                         if turn_typed > 0
-                        else f"Learned '{task.concept_id}' ({role_name}); queued {turn_tent} tentative edge(s) for verification"
+                        else f"Learned '{task.concept_id}' ({role_name}); queued {turn_tent} tentative edge(s) for verification{nested_suffix}"
                     )
                 )
 
@@ -1265,12 +1312,13 @@ class CuriosityExplorer:
                     rabbit_holes_pruned=turn_pruned,
                     prediction_error=round(float(pred_err), 3),
                     question_source=q_source,
+                    nested_propositions_added=turn_nested,
                 )
             )
 
             # Track consecutive low-information-gain exploratory turns for dynamic stopping
             if task.drive in ("frontier_gap", "structure_probe", "causal_probe"):
-                if not turn_new and turn_tent == 0 and turn_typed == 0:
+                if not turn_new and turn_tent == 0 and turn_typed == 0 and turn_nested == 0:
                     low_gain_streak += 1
                 else:
                     low_gain_streak = 0
@@ -1279,6 +1327,13 @@ class CuriosityExplorer:
             if turn_idx % 6 == 0 and 4 <= self.brain.num_concepts <= _MAX_NAP_CONCEPTS:
                 self.brain.run_nrem_sleep()
                 nrem_naps += 1
+
+        # Persist any newly bound Stage 4 Nested EventFrames & Grid-Cell transitions
+        if nested_props_added > 0:
+            nested_store.save_to_store(self.brain.store)
+        if grid_transitions_added > 0:
+            grid_memory.save_to_store(self.brain.store)
+            self.brain.reload_grid_memory()
 
         # Final consolidation nap + 0-LLM REM Schema Mining (only when causal edges were added)!
         if 4 <= self.brain.num_concepts <= _MAX_NAP_CONCEPTS:
@@ -1324,4 +1379,6 @@ class CuriosityExplorer:
             wernicke_clauses_parsed=wernicke_clauses_parsed,
             typed_synapses_added=typed_synapses_added,
             broca_questions_count=broca_questions_count,
+            nested_propositions_added=nested_props_added,
+            grid_transitions_added=grid_transitions_added,
         )
