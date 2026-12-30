@@ -559,3 +559,321 @@ class ContinuousManifoldMemory:
                         "law_b": mb.render_law(),
                     }
         return None
+
+    def compose_scaling_chain(
+        self,
+        target_var: str,
+        interventions_ratio: dict[str, float],
+        *,
+        held_constant: set[str] | None = None,
+        max_hops: int = 4,
+    ) -> dict[str, Any] | None:
+        """Path-integrate scaling ratios across MULTIPLE coupled manifolds (0 LLM, 0 SymPy).
+
+        Supports:
+        1. **Downstream coupled propagation** (e.g. ``voltage × 2`` with ``resistance`` held fixed
+           propagates via ``ohms_law`` -> ``current × 2``, then via ``electrical_power`` ->
+           ``power × 4``!).
+        2. **Multi-hop law chaining & conservation transfer** (e.g. ``height × 2`` ->
+           ``potential_energy × 2`` -> ``energy_conservation`` -> ``kinetic_energy × 2`` ->
+           ``velocity × √2 ≈ 1.4142``!).
+        """
+        if not interventions_ratio or not self.manifolds:
+            return None
+        ax = ContinuousPhaseAxis(scale="log")
+        known_du: dict[str, float] = {
+            v: ax.measure_delta_coord(ax.encode(1.0), ax.encode(mult))
+            for v, mult in interventions_ratio.items()
+        }
+        explicit_fixed = set(held_constant or set())
+
+        # Collect all variables across manifolds
+        all_vars: set[str] = set()
+        for mf in self.manifolds.values():
+            all_vars.update(mf.variables)
+        if target_var not in all_vars:
+            return None
+
+        # Check if a single manifold directly links target_var to all intervened vars AND
+        # none of its OTHER variables is driven by another manifold from the intervened vars.
+        # To capture coupled paths like voltage -> current -> power cleanly, first propagate
+        # any 1-unknown log_power_law / conservation-transfer steps from known_du!
+        log_mfs = [mf for mf in self.manifolds.values() if mf.kind == "log_power_law"]
+        lin_mfs = [mf for mf in self.manifolds.values() if mf.kind == "linear_conservation"]
+
+        # Identify which variables are directly intervened on vs exogenous constants
+        intervened_set = set(interventions_ratio.keys())
+
+        # Build shortest propagation frontier via iterative constraint firing:
+        # A variable v is "fixed=0" if it is NOT target_var, NOT in known_du, NOT the output of any
+        # manifold whose inputs intersect known_du, and either explicitly held fixed or exogenous.
+        def _is_exogenous(var: str, current_known: set[str], consumed_mfs: set[str]) -> bool:
+            if var == target_var or var in current_known:
+                return False
+            if var in explicit_fixed:
+                return True
+            # If another UNUSED manifold can derive `var` from `current_known`, do NOT freeze `var` at 0!
+            for m in log_mfs:
+                if m.name in consumed_mfs:
+                    continue
+                if var in m.variables:
+                    others = set(m.variables) - {var}
+                    if others & current_known and var == m.variables[0]:
+                        return False
+                    if (
+                        others & current_known
+                        and var != m.variables[0]
+                        and m.variables[0] in current_known
+                        and var not in intervened_set
+                        and not any(
+                            lm.variables[0] == var for lm in log_mfs if lm.name != m.name
+                        )
+                        and any(
+                            (var in om.variables and target_var in om.variables)
+                            for om in log_mfs
+                            if om.name != m.name and om.name not in consumed_mfs
+                        )
+                    ):
+                        return False
+            for lm in lin_mfs:
+                if lm.name in consumed_mfs:
+                    continue
+                if var in lm.variables[1:] and (set(lm.variables[1:]) & current_known):
+                    return False
+            return True
+
+        steps: list[dict[str, Any]] = []
+        used_mfs: set[str] = set()
+
+        for _hop in range(max_hops):
+            progressed = False
+            candidates: list[tuple[int, CoupledPhaseManifold, str]] = []
+            for mf in log_mfs:
+                if mf.name in used_mfs:
+                    continue
+                if not (set(mf.variables) & set(known_du)):
+                    continue
+                unknowns = [
+                    v
+                    for v in mf.variables
+                    if v not in known_du and not _is_exogenous(v, set(known_du), used_mfs)
+                ]
+                if len(unknowns) == 1:
+                    u = unknowns[0]
+                    # Priority 0: intermediate variable (derive before final target!); Priority 1: target_var
+                    prio = 1 if u == target_var else 0
+                    candidates.append((prio, mf, u))
+
+            candidates.sort(key=lambda x: (x[0], len(x[1].variables), x[1].name))
+            if candidates:
+                _, mf, derived_var = candidates[0]
+                in_ratios = {
+                    v: math.exp(known_du[v])
+                    for v in mf.variables
+                    if v != derived_var and v in known_du
+                }
+                ratio = mf.predict_scaling_ratio(derived_var, in_ratios)
+                du_val = ax.measure_delta_coord(ax.encode(1.0), ax.encode(ratio))
+                known_du[derived_var] = du_val
+                used_mfs.add(mf.name)
+                steps.append(
+                    {
+                        "manifold": mf.name,
+                        "kind": mf.kind,
+                        "derived_var": derived_var,
+                        "inputs_ratio": {k: round(v, 5) for k, v in in_ratios.items()},
+                        "ratio": round(float(ratio), 6),
+                        "law": mf.render_law(derived_var),
+                    }
+                )
+                progressed = True
+                if derived_var == target_var:
+                    break
+
+            # 2. Try conservation energy/quantity transfer bridge (e.g. potential_energy -> kinetic_energy)
+            if not progressed:
+                for lm in lin_mfs:
+                    if lm.name in used_mfs:
+                        continue
+                    terms = lm.variables[1:]  # conserved additive components (e.g. kinetic, potential)
+                    active_terms = [t for t in terms if t in known_du]
+                    inactive_terms = [t for t in terms if t not in known_du]
+                    if len(active_terms) == 1 and len(inactive_terms) == 1:
+                        src_t = active_terms[0]
+                        dst_t = inactive_terms[0]
+                        # Full conservation conversion transfers scaling ratio 1:1 between conserved forms!
+                        known_du[dst_t] = known_du[src_t]
+                        used_mfs.add(lm.name)
+                        ratio = math.exp(known_du[dst_t])
+                        steps.append(
+                            {
+                                "manifold": lm.name,
+                                "kind": "conservation_transfer",
+                                "derived_var": dst_t,
+                                "inputs_ratio": {src_t: round(ratio, 5)},
+                                "ratio": round(float(ratio), 6),
+                                "law": f"{dst_t} ⇐ {src_t} via {lm.render_law()}",
+                            }
+                        )
+                        progressed = True
+                        if dst_t == target_var:
+                            break
+            if not progressed or target_var in known_du:
+                break
+
+        if target_var not in known_du or not steps:
+            return None
+
+        final_du = known_du[target_var]
+        final_ratio = math.exp(final_du)
+        return {
+            "target_var": target_var,
+            "interventions_ratio": dict(interventions_ratio),
+            "hops": len(steps),
+            "predicted_ratio": round(float(final_ratio), 6),
+            "delta_log": round(float(final_du), 6),
+            "steps": steps,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Orthogonal Dimensional Reference Frame ([L, M, T, I, Θ, N]) — 0 LLM, 0 SymPy
+# ---------------------------------------------------------------------------
+
+DIM_AXES: tuple[str, ...] = ("L", "M", "T", "I", "Θ", "N")
+
+
+@dataclass(frozen=True)
+class DimensionVector:
+    """Point on the 6-axis orthogonal Dimensional Reference Frame ``(L, M, T, I, Θ, N)``."""
+
+    exponents: tuple[float, float, float, float, float, float]
+
+    def __add__(self, other: DimensionVector) -> DimensionVector:
+        return DimensionVector(
+            tuple(round(a + b, 4) for a, b in zip(self.exponents, other.exponents, strict=True))  # type: ignore[arg-type]
+        )
+
+    def __sub__(self, other: DimensionVector) -> DimensionVector:
+        return DimensionVector(
+            tuple(round(a - b, 4) for a, b in zip(self.exponents, other.exponents, strict=True))  # type: ignore[arg-type]
+        )
+
+    def scale(self, k: float) -> DimensionVector:
+        return DimensionVector(tuple(round(a * k, 4) for a in self.exponents))  # type: ignore[arg-type]
+
+    def is_compatible_with(self, other: DimensionVector, tol: float = 1e-3) -> bool:
+        """Additive/equality compatibility: two quantities can be added iff on the exact same grid point."""
+        return all(abs(a - b) <= tol for a, b in zip(self.exponents, other.exponents, strict=True))
+
+    def render(self) -> str:
+        bits: list[str] = []
+        for sym, exp in zip(DIM_AXES, self.exponents, strict=True):
+            if abs(exp) < 1e-4:
+                continue
+            if abs(exp - 1.0) < 1e-4:
+                bits.append(sym)
+            else:
+                e_str = str(round(exp)) if abs(exp - round(exp)) < 1e-4 else f"{exp:g}"
+                bits.append(f"{sym}^{e_str}")
+        return "[" + " · ".join(bits) + "]" if bits else "[dimensionless]"
+
+
+# Base SI / physical-quantity coordinates on the orthogonal 6-axis Dimensional Grid
+BASE_DIMENSIONS: dict[str, DimensionVector] = {
+    # Base axes
+    "length": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "distance": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "height": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "extension": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "meter": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "meters": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "kilometer": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "kilometers": DimensionVector((1, 0, 0, 0, 0, 0)),
+    "mass": DimensionVector((0, 1, 0, 0, 0, 0)),
+    "mass_a": DimensionVector((0, 1, 0, 0, 0, 0)),
+    "mass_b": DimensionVector((0, 1, 0, 0, 0, 0)),
+    "kilogram": DimensionVector((0, 1, 0, 0, 0, 0)),
+    "kilograms": DimensionVector((0, 1, 0, 0, 0, 0)),
+    "time": DimensionVector((0, 0, 1, 0, 0, 0)),
+    "second": DimensionVector((0, 0, 1, 0, 0, 0)),
+    "seconds": DimensionVector((0, 0, 1, 0, 0, 0)),
+    "hour": DimensionVector((0, 0, 1, 0, 0, 0)),
+    "hours": DimensionVector((0, 0, 1, 0, 0, 0)),
+    "current": DimensionVector((0, 0, 0, 1, 0, 0)),
+    "ampere": DimensionVector((0, 0, 0, 1, 0, 0)),
+    "amperes": DimensionVector((0, 0, 0, 1, 0, 0)),
+    "temperature": DimensionVector((0, 0, 0, 0, 1, 0)),
+    "kelvin": DimensionVector((0, 0, 0, 0, 1, 0)),
+    "moles": DimensionVector((0, 0, 0, 0, 0, 1)),
+    "mole": DimensionVector((0, 0, 0, 0, 0, 1)),
+    # Derived compound quantities (all linear combinations on the 6-axis grid!)
+    "area": DimensionVector((2, 0, 0, 0, 0, 0)),
+    "volume": DimensionVector((3, 0, 0, 0, 0, 0)),
+    "speed": DimensionVector((1, 0, -1, 0, 0, 0)),
+    "velocity": DimensionVector((1, 0, -1, 0, 0, 0)),
+    "acceleration": DimensionVector((1, 0, -2, 0, 0, 0)),
+    "momentum": DimensionVector((1, 1, -1, 0, 0, 0)),
+    "force": DimensionVector((1, 1, -2, 0, 0, 0)),
+    "gravity": DimensionVector((1, 1, -2, 0, 0, 0)),
+    "newton": DimensionVector((1, 1, -2, 0, 0, 0)),
+    "newtons": DimensionVector((1, 1, -2, 0, 0, 0)),
+    "pressure": DimensionVector((-1, 1, -2, 0, 0, 0)),
+    "energy": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "kinetic_energy": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "potential_energy": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "spring_energy": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "total_energy": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "joule": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "joules": DimensionVector((2, 1, -2, 0, 0, 0)),
+    "stiffness": DimensionVector((0, 1, -2, 0, 0, 0)),
+    "power": DimensionVector((2, 1, -3, 0, 0, 0)),
+    "watt": DimensionVector((2, 1, -3, 0, 0, 0)),
+    "watts": DimensionVector((2, 1, -3, 0, 0, 0)),
+    "voltage": DimensionVector((2, 1, -3, -1, 0, 0)),
+    "volt": DimensionVector((2, 1, -3, -1, 0, 0)),
+    "volts": DimensionVector((2, 1, -3, -1, 0, 0)),
+    "resistance": DimensionVector((2, 1, -3, -2, 0, 0)),
+    "ohm": DimensionVector((2, 1, -3, -2, 0, 0)),
+    "ohms": DimensionVector((2, 1, -3, -2, 0, 0)),
+}
+
+
+def resolve_dimension(label: str) -> DimensionVector | None:
+    """Resolve a quantity or unit label to its 6-axis Dimensional Grid coordinate."""
+    norm = label.strip().lower().replace(" ", "_")
+    return BASE_DIMENSIONS.get(norm)
+
+
+def check_dimensional_compatibility(label_a: str, label_b: str) -> dict[str, Any] | None:
+    """Check whether two quantities share the exact same Dimensional Grid point (0 LLM, 0 SymPy)."""
+    da = resolve_dimension(label_a)
+    db = resolve_dimension(label_b)
+    if da is None or db is None:
+        return None
+    compat = da.is_compatible_with(db)
+    return {
+        "var_a": label_a,
+        "var_b": label_b,
+        "dim_a": da.render(),
+        "dim_b": db.render(),
+        "compatible": compat,
+        "verdict": "DIMENSIONALLY_COMPATIBLE" if compat else "DIMENSION_MISMATCH",
+    }
+
+
+def derive_manifold_target_dimension(
+    manifold: CoupledPhaseManifold,
+    target_var: str,
+) -> DimensionVector | None:
+    """Derive ``target_var``'s compound dimension purely by summing scaled input DimensionVectors!"""
+    if manifold.kind != "log_power_law":
+        return None
+    exps = manifold.exponent_map(target_var)
+    acc = DimensionVector((0, 0, 0, 0, 0, 0))
+    for var, alpha in exps.items():
+        dv = resolve_dimension(var)
+        if dv is None:
+            return None
+        acc = acc + dv.scale(alpha)
+    return acc

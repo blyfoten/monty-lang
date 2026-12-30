@@ -33,6 +33,8 @@ from monty_lang.learning.continuous_grid import (
     ContinuousManifoldMemory,
     CoupledPhaseManifold,
     TemporalPhaseRollout,
+    check_dimensional_compatibility,
+    derive_manifold_target_dimension,
     discover_coupled_manifold,
 )
 
@@ -82,6 +84,8 @@ class ContinuousPhysicsProofReport:
     systems_discovered: list[dict[str, Any]]
     blind_anonymized_check: dict[str, Any]
     isomorphic_pairs: list[dict[str, Any]]
+    compositional_chains: dict[str, Any]
+    dimensional_checks: dict[str, Any]
     oscillator_rollout: dict[str, Any]
     passed: bool
 
@@ -168,7 +172,52 @@ def run_continuous_physics_proof(
         and frozenset(("newton_second_law", "ohms_law")) in pair_names
     )
 
-    # 4. Continuous Time-Stepped Dynamics Rollout (Harmonic Oscillator)
+    # 4. Compositional Multi-Manifold Chaining (0 LLM, 0 SymPy!)
+    # Chain A: double drop height -> potential_energy x2 -> energy_conservation -> kinetic_energy x2 -> velocity x sqrt(2)
+    ch_drop = memory.compose_scaling_chain("velocity", {"height": 2.0})
+    drop_ok = (
+        ch_drop is not None
+        and ch_drop["hops"] == 3
+        and abs(ch_drop["predicted_ratio"] - math.sqrt(2.0)) < 1e-3
+    )
+    # Chain B: double voltage (holding resistance constant) -> ohms_law current x2 -> electrical_power x4!
+    ch_elec = memory.compose_scaling_chain("power", {"voltage": 2.0}, held_constant={"resistance"})
+    elec_ok = (
+        ch_elec is not None
+        and ch_elec["hops"] == 2
+        and abs(ch_elec["predicted_ratio"] - 4.0) < 1e-3
+    )
+    comp_ok = drop_ok and elec_ok
+    comp_out = {
+        "height_to_velocity": ch_drop,
+        "voltage_to_power": ch_elec,
+        "passed": comp_ok,
+    }
+
+    # 5. Orthogonal Dimensional Reference Frame Checks ([L, M, T, I, Θ, N])
+    dim_ke = derive_manifold_target_dimension(memory.manifolds["kinetic_energy"], "kinetic_energy")
+    dim_pow = derive_manifold_target_dimension(memory.manifolds["electrical_power"], "power")
+    chk_bad = check_dimensional_compatibility("meters", "seconds")
+    chk_good = check_dimensional_compatibility("kinetic_energy", "potential_energy")
+    dim_ok = (
+        dim_ke is not None
+        and dim_ke.render() == "[L^2 · M · T^-2]"
+        and dim_pow is not None
+        and dim_pow.render() == "[L^2 · M · T^-3]"
+        and chk_bad is not None
+        and chk_bad["compatible"] is False
+        and chk_good is not None
+        and chk_good["compatible"] is True
+    )
+    dim_out = {
+        "derived_kinetic_energy_dim": dim_ke.render() if dim_ke else None,
+        "derived_power_dim": dim_pow.render() if dim_pow else None,
+        "meters_plus_seconds": chk_bad,
+        "kinetic_plus_potential": chk_good,
+        "passed": dim_ok,
+    }
+
+    # 6. Continuous Time-Stepped Dynamics Rollout (Harmonic Oscillator)
     osc = ExternalHarmonicOscillator(stiffness=4.0, mass=1.0, damping=0.0)
     # 4 tiny local sensor probes -> learn TemporalPhaseRollout
     probe_pts = [(1.0, 0.0), (-0.5, 1.0), (0.0, -1.5), (2.0, 0.5)]
@@ -196,7 +245,7 @@ def run_continuous_physics_proof(
     if persist_to_store and store is not None:
         memory.save_to_store(store)
 
-    passed = all_systems_ok and blind_ok and iso_ok and osc_ok
+    passed = all_systems_ok and blind_ok and iso_ok and comp_ok and dim_ok and osc_ok
     return ContinuousPhysicsProofReport(
         elapsed_seconds=round(time.perf_counter() - t0, 3),
         llm_calls=0,
@@ -204,6 +253,8 @@ def run_continuous_physics_proof(
         systems_discovered=systems_out,
         blind_anonymized_check=blind_check,
         isomorphic_pairs=iso_pairs,
+        compositional_chains=comp_out,
+        dimensional_checks=dim_out,
         oscillator_rollout=osc_out,
         passed=passed,
     )

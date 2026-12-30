@@ -48,12 +48,14 @@ def test_blind_virtual_touch_continuous_physics_proof(tmp_path: Path) -> None:
         assert rep.passed is True
         assert all(s["passed"] for s in rep.systems_discovered)
         assert rep.blind_anonymized_check["passed"] is True
+        assert rep.compositional_chains["passed"] is True
+        assert rep.dimensional_checks["passed"] is True
         assert rep.oscillator_rollout["passed"] is True
         assert len(rep.isomorphic_pairs) >= 2
 
         # Verify persistence across reload
         reloaded = ContinuousManifoldMemory.from_store(brain.store)
-        assert len(reloaded.manifolds) == 7
+        assert len(reloaded.manifolds) == 9
     finally:
         brain.close()
 
@@ -106,7 +108,31 @@ def test_continuous_log_manifolds_in_live_0llm_chat_and_compare(tmp_path: Path) 
         assert r_rad.organ == "continuous_phase_manifold"
         assert abs(r_rad.brain_trace["predicted_ratio"] - 0.5) < 1e-3
 
-        # 6. Cross-domain manifold isomorphism in Compare organ!
+        # 6. Multi-manifold compositional chaining (3-hop drop: double height -> velocity x sqrt(2)!)
+        r_drop = chat.handle_message("What happens to velocity if height doubles?", raw_mode=True)
+        assert r_drop.organ == "continuous_phase_manifold"
+        assert r_drop.brain_trace["hops"] == 3
+        assert abs(r_drop.brain_trace["predicted_ratio"] - math.sqrt(2.0)) < 1e-3
+
+        # 7. Multi-manifold coupled propagation (2-hop circuit: double voltage -> power x 4!)
+        r_pow = chat.handle_message(
+            "What happens to power if voltage doubles and resistance stays constant?", raw_mode=True
+        )
+        assert r_pow.organ == "continuous_phase_manifold"
+        assert r_pow.brain_trace["hops"] == 2
+        assert abs(r_pow.brain_trace["predicted_ratio"] - 4.0) < 1e-3
+
+        # 8. Orthogonal Dimensional Reference Frame checks (reject meters + seconds, accept kinetic + potential)
+        r_bad_dim = chat.handle_message("Can you add meters and seconds?", raw_mode=True)
+        assert r_bad_dim.organ == "continuous_phase_manifold"
+        assert r_bad_dim.brain_trace["dimensional_check"]["compatible"] is False
+        assert "DIMENSION_MISMATCH" in r_bad_dim.reply
+
+        r_good_dim = chat.handle_message("Can you add kinetic energy and potential energy?", raw_mode=True)
+        assert r_good_dim.organ == "continuous_phase_manifold"
+        assert r_good_dim.brain_trace["dimensional_check"]["compatible"] is True
+
+        # 9. Cross-domain manifold isomorphism in Compare organ!
         r_cmp = chat.handle_message("Compare kinetic energy and spring energy.", raw_mode=True)
         assert r_cmp.organ == "cross_domain_compare"
         assert r_cmp.llm_chat_calls_this_turn == 0

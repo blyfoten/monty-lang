@@ -29,6 +29,7 @@ from monty_lang.learning.continuous_grid import (
     ContinuousManifoldMemory,
     ContinuousPhaseAxis,
     CoupledPhaseManifold,
+    check_dimensional_compatibility,
 )
 from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.cortical_broca import (
@@ -74,6 +75,14 @@ from monty_lang.learning.nested_frames import (
 )
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
+from monty_lang.pipelines.cortical_router import (
+    classify_turn_route,
+    extract_dimensional_pair,
+    extract_scaling_query,
+    parse_scale_factor,
+    verbalize_dimensional_reply,
+    verbalize_scaling_reply,
+)
 
 CognitiveOrgan = Literal[
     "ltm_lookup",
@@ -462,31 +471,43 @@ class UnifiedMontyChat:
             percept = follow_up(self.brain, percept, stm)
         self._percept = percept
 
+        # 1b. Wernicke-driven general route classification (replaces ad-hoc cascading checks)
+        route = classify_turn_route(
+            clean,
+            grammar=self.grammar,
+            has_continuous_manifolds=bool(self.continuous_manifolds.manifolds),
+            has_nested_props=bool(self.nested_store.propositions),
+            has_grid_frames=bool(self.grid_memory.frames),
+        )
+
         # Direct imperative teaching & cortical grid-cell / continuous-manifold / nested rules & queries
-        grid_taught = self._try_grid_frame_teach(clean, raw_mode)
-        if grid_taught is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return grid_taught
-        cont_taught = self._try_continuous_manifold_teach(clean, raw_mode)
-        if cont_taught is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return cont_taught
-        nested_taught = self._try_nested_proposition_teach(clean, raw_mode)
-        if nested_taught is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return nested_taught
+        if route.intent == "TEACH_GRID":
+            grid_taught = self._try_grid_frame_teach(clean, raw_mode)
+            if grid_taught is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return grid_taught
+        if route.intent == "TEACH_SCALING":
+            cont_taught = self._try_continuous_manifold_teach(clean, raw_mode)
+            if cont_taught is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return cont_taught
+        if route.intent == "TEACH_NESTED":
+            nested_taught = self._try_nested_proposition_teach(clean, raw_mode)
+            if nested_taught is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return nested_taught
         if percept.action == "teach":
             self.agency.drives.on_novel_memory(0.22)
             self._last_decision = self.agency.select_action(
@@ -496,30 +517,33 @@ class UnifiedMontyChat:
             )
             self.agency.persist_to_cortical_store(self.brain.store)
             return self._teach(clean, percept, raw_mode)
-        grid_ans = self._try_grid_frame_query(clean, raw_mode)
-        if grid_ans is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return grid_ans
-        cont_ans = self._try_continuous_manifold_query(clean, raw_mode)
-        if cont_ans is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return cont_ans
-        nested_ans = self._try_nested_proposition_query(clean, raw_mode)
-        if nested_ans is not None:
-            self._last_decision = self.agency.select_action(
-                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
-                allowed_actions=("ANSWER",),
-                apply_drives=False,
-            )
-            return nested_ans
+        if route.intent in ("QUERY_DIMENSION", "QUERY_SCALING"):
+            cont_ans = self._try_continuous_manifold_query(clean, raw_mode)
+            if cont_ans is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return cont_ans
+        if route.intent in ("QUERY_GRID", "GENERAL"):
+            grid_ans = self._try_grid_frame_query(clean, raw_mode)
+            if grid_ans is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return grid_ans
+        if route.intent in ("QUERY_NESTED", "GENERAL"):
+            nested_ans = self._try_nested_proposition_query(clean, raw_mode)
+            if nested_ans is not None:
+                self._last_decision = self.agency.select_action(
+                    TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                    allowed_actions=("ANSWER",),
+                    apply_drives=False,
+                )
+                return nested_ans
         equation = extract_equation(clean)
         if equation and self.solve_fn is not None:
             solved = self._solve(clean, *equation, raw_mode)
@@ -924,27 +948,6 @@ class UnifiedMontyChat:
 
         return None
 
-    @staticmethod
-    def _parse_scaling_word(word_or_phrase: str) -> float | None:
-        import re
-
-        low = word_or_phrase.strip().lower()
-        table = {
-            "double": 2.0, "doubles": 2.0, "doubled": 2.0, "doubling": 2.0,
-            "triple": 3.0, "triples": 3.0, "tripled": 3.0, "tripling": 3.0,
-            "quadruple": 4.0, "quadruples": 4.0, "quadrupled": 4.0, "quadrupling": 4.0,
-            "halve": 0.5, "halves": 0.5, "halved": 0.5, "halving": 0.5, "half": 0.5,
-            "quarter": 0.25, "quarters": 0.25, "quartered": 0.25, "quartering": 0.25,
-        }
-        if low in table:
-            return table[low]
-        m_num = re.search(r"(\d+(?:\.\d+)?)\s*(?:x|times|fold)\b", low)
-        if m_num:
-            val = float(m_num.group(1))
-            if val > 0:
-                return val
-        return None
-
     def _try_continuous_manifold_teach(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
         """Bind a quantitative scaling observation directly onto a log-scale phase manifold (0 LLM, 0 SymPy)."""
         import re
@@ -970,7 +973,7 @@ class UnifiedMontyChat:
         )
         if not m:
             return None
-        in_mult = self._parse_scaling_word(m.group(1))
+        in_mult = parse_scale_factor(m.group(1))
         in_var = _slugify(m.group(2))
         dir_verb = m.group(3).lower()
         out_var = _slugify(m.group(4))
@@ -1001,8 +1004,7 @@ class UnifiedMontyChat:
         self.continuous_manifolds.add(mf)
         self.continuous_manifolds.save_to_store(self.brain.store)
         reply = (
-            f"[Continuous Log-Scale Phase Manifold '{mf_name}' · 0 LLM, 0 SymPy] "
-            f"Learned scaling law {mf.render_law()} "
+            f"Learned continuous log-phase scaling law {mf.render_law()} "
             f"(Δlog({out_var})/Δlog({in_var}) = {alpha:g})."
         )
         return self._answer(
@@ -1015,118 +1017,82 @@ class UnifiedMontyChat:
         )
 
     def _try_continuous_manifold_query(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
-        """Evaluate forward OR bidirectional inverse counterfactual scaling via continuous log-phase rings."""
-        import math
-        import re
+        """Evaluate dimensional compatibility, single-manifold, OR multi-manifold compositional scaling (0 LLM, 0 SymPy)."""
+        # 1. Orthogonal Dimensional Reference Frame compatibility check (e.g. "Can you add meters and seconds?")
+        dim_pair = extract_dimensional_pair(text)
+        if dim_pair is not None:
+            chk = check_dimensional_compatibility(dim_pair[0], dim_pair[1])
+            if chk is not None:
+                return self._answer(
+                    text,
+                    verbalize_dimensional_reply(chk),
+                    "continuous_phase_manifold",
+                    raw_mode,
+                    f"Dimensional Grid ({chk['verdict']})",
+                    {"dimensional_check": chk},
+                )
 
         if not self.continuous_manifolds.manifolds:
             return None
-        clean = text.strip().rstrip("?!.")
-        low = clean.lower()
 
-        # Must contain an explicit quantitative scaling cue (prevents colliding with qualitative causal queries!)
-        if not re.search(
-            r"\b(?:doubl\w*|tripl\w*|quadrupl\w*|halv\w*|quarter\w*|\d+(?:\.\d+)?\s*(?:x|times|fold))\b",
-            low,
-        ):
-            return None
-
-        # Split into target part & intervention condition around "if" / "when"
-        m_split = re.search(r"\b(?:if|when)\s+(.+)$", low)
-        if not m_split:
-            return None
-        prefix = low[: m_split.start()]
-        cond_str = m_split.group(1)
-
-        # Match candidate manifolds whose variables appear in prefix (target) AND cond_str (interventions)
-        best_match: tuple[int, CoupledPhaseManifold, str, dict[str, float]] | None = None
+        # 2. Extract target, interventions, and explicitly held-constant variables via cortical_router
+        known_vars: set[str] = set()
         for mf in self.continuous_manifolds.manifolds.values():
-            if mf.kind != "log_power_law":
-                continue
-            # Match target variable in prefix (longest variable name match wins)
-            target_var: str | None = None
-            for v in sorted(mf.variables, key=len, reverse=True):
-                v_pat = re.escape(v.replace("_", " "))
-                if re.search(rf"\b{v_pat}\b", prefix):
-                    target_var = v
-                    break
-            if target_var is None:
-                continue
-
-            # Parse every quantitative intervention on other variables in cond_str
-            interventions: dict[str, float] = {}
-            clauses = re.split(r"\s+and\s+|,\s*", cond_str)
-            for cl in clauses:
-                cl_s = cl.strip()
-                if not cl_s:
-                    continue
-                if re.search(r"\b(?:stays?\s+constant|remains?\s+(?:constant|fixed|unchanged)|is\s+constant)\b", cl_s):
-                    continue
-                matched_v: str | None = None
-                for v in sorted(mf.variables, key=len, reverse=True):
-                    if v == target_var:
-                        continue
-                    v_pat = re.escape(v.replace("_", " "))
-                    if re.search(rf"\b{v_pat}\b", cl_s):
-                        matched_v = v
-                        break
-                if matched_v is None:
-                    continue
-                # Extract multiplier word or numeric factor
-                m_w = re.search(
-                    r"\b(doubles?|triples?|quadruples?|halves?|quarters?|doubled|tripled|quadrupled|halved|"
-                    r"doubling|tripling|quadrupling|halving|\d+(?:\.\d+)?\s*(?:x|times|fold))\b",
-                    cl_s,
-                )
-                if not m_w:
-                    continue
-                mult = self._parse_scaling_word(m_w.group(1))
-                if mult is None:
-                    continue
-                if re.search(r"\b(?:reduc\w*|decreas\w*|drop\w*|divid\w*)\b", cl_s) and mult > 1.0:
-                    mult = 1.0 / mult
-                interventions[matched_v] = mult
-
-            if interventions:
-                score = len(interventions) * 10 + len(mf.variables)
-                if best_match is None or score > best_match[0]:
-                    best_match = (score, mf, target_var, interventions)
-
-        if best_match is None:
+            known_vars.update(mf.variables)
+        parsed = extract_scaling_query(text, known_vars)
+        if parsed is None:
             return None
+        target_var, interventions, held_constant = parsed
 
-        _, mf, target_var, interventions = best_match
-        ratio = mf.predict_scaling_ratio(target_var, interventions)
-        delta_log = math.log(ratio) if ratio > 0 else 0.0
-        # Nice reciprocal annotation when ratio < 1 (e.g., 0.111x = 1/9x)
-        recip_txt = ""
-        if 0.0 < ratio < 0.99:
-            inv = 1.0 / ratio
-            if abs(inv - round(inv)) < 0.02:
-                recip_txt = f" (1/{round(inv)}×)"
-        int_desc = ", ".join(f"{k.replace('_', ' ')} × {v:g}" for k, v in interventions.items())
-        direction_mode = "forward" if target_var == mf.variables[0] else "bidirectional inverse"
-        reply = (
-            f"[Continuous Log-Scale Phase Manifold '{mf.name}' · {direction_mode} phase shift, 0 LLM, 0 SymPy] "
-            f"Under ({int_desc}), '{target_var.replace('_', ' ')}' scales by {ratio:.4g}×{recip_txt} "
-            f"(Δlog = {delta_log:+.3f}; law: {mf.render_law(target_var)})."
+        # 3. Compositional Multi-Manifold Chaining (handles 1-hop direct, 2-hop voltage->current->power,
+        #    AND 3-hop height->potential_energy->energy_conservation->kinetic_energy->velocity!)
+        chain = self.continuous_manifolds.compose_scaling_chain(
+            target_var,
+            interventions,
+            held_constant=held_constant,
         )
-        return self._answer(
-            text,
-            reply,
-            "continuous_phase_manifold",
-            raw_mode,
-            f"Log-Phase Scaling ({mf.name}, {direction_mode})",
-            {
-                "manifold": mf.name,
-                "mode": direction_mode,
-                "target_var": target_var,
-                "interventions_ratio": interventions,
-                "predicted_ratio": round(float(ratio), 6),
-                "delta_log": round(float(delta_log), 6),
-                "law": mf.render_law(target_var),
-            },
-        )
+        if chain is not None:
+            steps = chain["steps"]
+            ratio = float(chain["predicted_ratio"])
+            delta_log = float(chain["delta_log"])
+            if len(steps) == 1:
+                mf_name = steps[0]["manifold"]
+                mf_obj = self.continuous_manifolds.manifolds.get(mf_name)
+                mode = (
+                    "forward"
+                    if (mf_obj is not None and target_var == mf_obj.variables[0])
+                    else "bidirectional inverse"
+                )
+            else:
+                mf_name = " -> ".join(s["manifold"] for s in steps)
+                mode = f"{len(steps)}-manifold chain"
+
+            reply = verbalize_scaling_reply(
+                target_var=target_var,
+                interventions_ratio=interventions,
+                ratio=ratio,
+                steps=steps,
+                mode=mode,
+            )
+            return self._answer(
+                text,
+                reply,
+                "continuous_phase_manifold",
+                raw_mode,
+                f"Log-Phase Scaling ({mf_name}, {mode})",
+                {
+                    "manifold": mf_name,
+                    "mode": mode,
+                    "hops": len(steps),
+                    "target_var": target_var,
+                    "interventions_ratio": interventions,
+                    "predicted_ratio": round(ratio, 6),
+                    "delta_log": round(delta_log, 6),
+                    "steps": steps,
+                },
+            )
+
+        return None
 
     def _try_nested_proposition_teach(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
         """Bind multi-clause conditional/epistemic/rule sentences into Stage 4 Nested EventFrames (0 LLM)."""

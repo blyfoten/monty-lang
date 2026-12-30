@@ -158,6 +158,34 @@ def build_virtual_physics_suite() -> list[MysteryPhysicalSystem]:
             ),
             expected_kind="linear_conservation",
         ),
+        MysteryPhysicalSystem(
+            name="potential_energy",
+            domain="mechanics",
+            output_var="potential_energy",
+            input_vars=("mass", "height"),
+            baseline_inputs={"mass": 2.0, "height": 5.0},
+            evaluator=lambda d: 9.81 * d["mass"] * d["height"],
+            heldout_inputs=(
+                {"mass": 4.0, "height": 10.0},
+                {"mass": 0.5, "height": 12.0},
+                {"mass": 7.5, "height": 3.2},
+            ),
+            expected_kind="log_power_law",
+        ),
+        MysteryPhysicalSystem(
+            name="electrical_power",
+            domain="electromagnetism",
+            output_var="power",
+            input_vars=("voltage", "current"),
+            baseline_inputs={"voltage": 12.0, "current": 2.0},
+            evaluator=lambda d: d["voltage"] * d["current"],
+            heldout_inputs=(
+                {"voltage": 24.0, "current": 3.5},
+                {"voltage": 5.0, "current": 0.4},
+                {"voltage": 120.0, "current": 1.25},
+            ),
+            expected_kind="log_power_law",
+        ),
     ]
 
 

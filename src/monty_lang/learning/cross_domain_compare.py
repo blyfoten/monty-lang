@@ -202,12 +202,7 @@ class CrossDomainComparison:
         """Render a concise, glass-box English synthesis across all active cortical layers (0 LLM)."""
         name_a = _pretty(self.cid_a) if self.cid_a else self.raw_a
         name_b = _pretty(self.cid_b) if self.cid_b else self.raw_b
-        layers = self.active_layers
-        header = (
-            f"[Cross-Domain Cortical Comparison · {', '.join(layers)} · 0 LLM] "
-            f"{name_a} ↔ {name_b}:"
-        )
-        lines: list[str] = [header]
+        lines: list[str] = [f"Comparison of {name_a} and {name_b}:"]
 
         # Layer 1: Shared typed facts & cross-relation bridges
         if self.shared_facts:
