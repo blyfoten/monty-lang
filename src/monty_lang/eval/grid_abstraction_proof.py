@@ -342,7 +342,10 @@ def run_grid_abstraction_proof(
     homing_disp = room.invert_displacement_vec(disp) if disp is not None else None
     home_st = room.apply_displacement(st, homing_disp) if homing_disp is not None else None
     returned = room.decode(home_st) if home_st is not None else None
-    nav_ok = arrived == "cell_3_4" and returned == "cell_0_0"
+    nav_ok = (
+        (arrived or "").replace(" ", "_") == "cell_3_4"
+        and (returned or "").replace(" ", "_") == "cell_0_0"
+    )
     rep.spatial_2d_navigation = {
         "start": "cell_0_0",
         "walked_to": arrived,

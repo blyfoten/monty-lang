@@ -460,6 +460,7 @@ class PlaygroundSession:
                 for s in ent_schemas[:16]
             ],
             "grid_frames_count": len(grid_mem.frames),
+            "grid_anchored_concepts": grid_mem.total_anchored_concepts(),
             "grid_frames": [
                 {
                     "name": fr.name,
@@ -467,8 +468,10 @@ class PlaygroundSession:
                     "periods": list(fr.axis_periods),
                     "operators": list(fr.operators.keys()),
                 }
-                for fr in grid_mem.frames.values()
+                for fr in list(grid_mem.frames.values())[:20]
             ],
+            "synapses_count": store.count("synapses"),
+            "typed_synapses_count": store.count("typed_synapses"),
             "sympy_chat_enabled": self.enable_sympy_chat,
         }
 

@@ -140,7 +140,7 @@ def is_same_grid_state(a: list[list[np.ndarray]], b: list[list[np.ndarray]]) -> 
 
 
 def _norm_label(label: str) -> str:
-    return re.sub(r"\s+", " ", label.strip().lower())
+    return re.sub(r"\s+", " ", label.strip().lower().replace("_", " "))
 
 
 # ---------------------------------------------------------------------------
@@ -912,6 +912,31 @@ class CorticalGridMemory:
 
     def __init__(self, frames: dict[str, CorticalGridFrame] | None = None) -> None:
         self.frames: dict[str, CorticalGridFrame] = dict(frames or {})
+        self._label_index: dict[str, list[str]] | None = None
+
+    def _invalidate_index(self) -> None:
+        self._label_index = None
+
+    def _ensure_label_index(self) -> dict[str, list[str]]:
+        if self._label_index is None:
+            idx: dict[str, list[str]] = {}
+            for fname, fr in self.frames.items():
+                for lbl in fr.label_to_state:
+                    idx.setdefault(lbl, []).append(fname)
+            self._label_index = idx
+        return self._label_index
+
+    def frames_of(self, label: str) -> list[CorticalGridFrame]:
+        """O(1) lookup of all Grid-Cell Reference Frames anchoring ``label``."""
+        norm = _norm_label(label)
+        if not norm:
+            return []
+        fnames = self._ensure_label_index().get(norm, ())
+        return [self.frames[fn] for fn in fnames if fn in self.frames]
+
+    def total_anchored_concepts(self) -> int:
+        """Total distinct concepts anchored across all Grid-Cell Reference Frames."""
+        return len(self._ensure_label_index())
 
     def get_or_create_frame(
         self,
@@ -920,9 +945,10 @@ class CorticalGridMemory:
         axis_names: tuple[str, ...] = ("axis_0",),
         scales: tuple[int, ...] = DEFAULT_GRID_SCALES,
     ) -> CorticalGridFrame:
-        key = _norm_label(name)
+        key = _norm_label(name).replace(" ", "_")
         if key not in self.frames:
             self.frames[key] = CorticalGridFrame(key, axis_names=axis_names, scales=scales)
+            self._invalidate_index()
         return self.frames[key]
 
     def find_frame_for_concepts(self, *labels: str) -> CorticalGridFrame | None:
@@ -930,18 +956,80 @@ class CorticalGridMemory:
         norms = [_norm_label(x) for x in labels if x and x.strip()]
         if not norms:
             return None
-        for fr in self.frames.values():
-            if all(n in fr.label_to_state for n in norms):
+        idx = self._ensure_label_index()
+        cand_names = idx.get(norms[0])
+        if not cand_names:
+            return None
+        for fn in cand_names:
+            fr = self.frames.get(fn)
+            if fr is not None and all(n in fr.label_to_state for n in norms[1:]):
                 return fr
         return None
 
     def find_frame_with_operator(self, op_name: str, *labels: str) -> CorticalGridFrame | None:
         key = _norm_label(op_name)
         norms = [_norm_label(x) for x in labels if x and x.strip()]
-        for fr in self.frames.values():
-            if key in fr.operators and all(n in fr.label_to_state for n in norms):
+        if not norms:
+            return None
+        idx = self._ensure_label_index()
+        for fn in idx.get(norms[0], ()):
+            fr = self.frames.get(fn)
+            if fr is not None and key in fr.operators and all(n in fr.label_to_state for n in norms[1:]):
                 return fr
         return None
+
+    def lateral_grid_votes(
+        self,
+        anchor_labels: list[str],
+        candidate_labels: list[str],
+        *,
+        max_radius: int = 8,
+        max_vote: float = 0.30,
+    ) -> dict[str, float]:
+        """Compute TBP grid-cell-to-LM lateral votes for candidates near active grid anchors.
+
+        Concepts sharing a :class:`CorticalGridFrame` with an active episode anchor receive a
+        smoothly decaying reference-frame neighborhood vote based on symmetric grid-cell step
+        distance (zero LLM, zero SymPy).
+        """
+        if not anchor_labels or not candidate_labels or not self.frames:
+            return {}
+        idx = self._ensure_label_index()
+        # Collect active frames from anchors
+        anchor_frames: dict[str, list[str]] = {}
+        for anc in anchor_labels:
+            na = _norm_label(anc)
+            for fn in idx.get(na, ()):
+                anchor_frames.setdefault(fn, []).append(na)
+        if not anchor_frames:
+            return {}
+
+        votes: dict[str, float] = {}
+        for cand in candidate_labels:
+            nc = _norm_label(cand)
+            c_frames = idx.get(nc)
+            if not c_frames:
+                continue
+            best_v = 0.0
+            for fn in c_frames:
+                ancs = anchor_frames.get(fn)
+                if not ancs:
+                    continue
+                fr = self.frames[fn]
+                for na in ancs:
+                    if na == nc:
+                        continue
+                    d_fwd = fr.distance_steps(na, nc)
+                    d_bwd = fr.distance_steps(nc, na)
+                    dists = [d for d in (d_fwd, d_bwd) if d is not None]
+                    if not dists:
+                        continue
+                    d_min = min(dists)
+                    if 1 <= d_min <= max_radius:
+                        best_v = max(best_v, max_vote / (1.0 + 0.35 * d_min))
+            if best_v > 0.0:
+                votes[cand] = round(best_v, 4)
+        return votes
 
     def ingest_english_rules(
         self,
@@ -1012,6 +1100,7 @@ class CorticalGridMemory:
                     out.operators_grounded.append(op_name)
 
         out.cycle_period_detected = frame.axis_periods[axis]
+        self._invalidate_index()
         return out
 
     def save_to_store(self, store: Any) -> None:
@@ -1028,3 +1117,256 @@ class CorticalGridMemory:
             if isinstance(fr_d, dict):
                 frames[str(k)] = CorticalGridFrame.from_dict(fr_d)
         return cls(frames)
+
+
+# ---------------------------------------------------------------------------
+# 6. REM Auto-Mining of Ordered Grid-Cell Reference Frames from CorticalStore
+# ---------------------------------------------------------------------------
+
+# Generic directional ordering relation pairs (forward, backward) — zero hardcoded entities!
+_ORDERING_RELATION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("successor", "predecessor"),
+    ("next_title", "prev_title"),
+    ("nextseason", "prevseason"),
+    ("nextevent", "lastevent"),
+    ("after_election", "before_election"),
+    ("next", "previous"),
+    ("next", "prev"),
+    ("next", "preceded_by"),
+)
+
+
+@dataclass
+class GridMiningStats:
+    """Telemetry from one 0-LLM REM pass mining Cortical Grid-Cell Frames from typed synapses."""
+
+    relation_pairs_scanned: int = 0
+    candidate_edges_scanned: int = 0
+    chains_discovered: int = 0
+    frames_mined: int = 0
+    cyclic_frames_mined: int = 0
+    concepts_anchored: int = 0
+    manual_frames_preserved: int = 0
+    elapsed_seconds: float = 0.0
+    sample_frames: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "relation_pairs_scanned": self.relation_pairs_scanned,
+            "candidate_edges_scanned": self.candidate_edges_scanned,
+            "chains_discovered": self.chains_discovered,
+            "frames_mined": self.frames_mined,
+            "cyclic_frames_mined": self.cyclic_frames_mined,
+            "concepts_anchored": self.concepts_anchored,
+            "manual_frames_preserved": self.manual_frames_preserved,
+            "elapsed_seconds": self.elapsed_seconds,
+            "sample_frames": self.sample_frames,
+        }
+
+
+def mine_grid_frames_from_store(
+    store: Any,
+    *,
+    min_chain_len: int = 4,
+    max_frames: int = 250,
+    keep_manual_frames: bool = True,
+) -> tuple[CorticalGridMemory, GridMiningStats]:
+    """REM consolidation pass: mine ordered & cyclic Grid-Cell Frames from ``typed_synapses`` (0 LLM).
+
+    Scans directional ordering relation pairs (e.g. ``successor``/``predecessor``,
+    ``next_title``/``prev_title``, ``nextseason``/``prevseason``, ``after_election``/
+    ``before_election``), enforces mutual 1-to-1 chain consistency (preferring reciprocated
+    edges) to eliminate branching noise, and crystallizes clean 1D linear and cyclic
+    :class:`CorticalGridFrame` spaces persisted directly in ``store`` meta (``grid_frames_v1``).
+    """
+    import time
+
+    t0 = time.perf_counter()
+    stats = GridMiningStats()
+
+    existing = CorticalGridMemory.from_store(store)
+    kept_frames: dict[str, CorticalGridFrame] = {}
+    if keep_manual_frames:
+        for k, fr in existing.frames.items():
+            if not k.startswith("rem_"):
+                kept_frames[k] = fr
+        stats.manual_frames_preserved = len(kept_frames)
+
+    raw_rels = store.typed_relations()
+    rel_map: dict[str, int] = {}
+    if isinstance(raw_rels, dict):
+        for rid, r in raw_rels.items():
+            lbl = r["label"] if isinstance(r, dict) else r.label
+            rel_map[str(lbl).lower()] = int(rid)
+    else:
+        for r in raw_rels:
+            lbl = r["label"] if isinstance(r, dict) else r.label
+            rid = r["id"] if isinstance(r, dict) else r.id
+            rel_map[str(lbl).lower()] = int(rid)
+    if not rel_map:
+        mem = CorticalGridMemory(kept_frames)
+        stats.elapsed_seconds = round(time.perf_counter() - t0, 3)
+        return mem, stats
+
+    # Vectorized expansion of all base typed edges + hot overlay edges
+    ts = store.typed_synapses
+    b_src, b_rel, b_dst, b_w, _, _ = ts.base.out.to_arrays()
+    overlay_edges = getattr(ts.overlay, "edges", {})
+
+    discovered: list[tuple[int, float, bool, str, list[int]]] = []
+
+    for fwd_rel, bwd_rel in _ORDERING_RELATION_PAIRS:
+        fwd_id = rel_map.get(fwd_rel)
+        bwd_id = rel_map.get(bwd_rel)
+        if fwd_id is None and bwd_id is None:
+            continue
+        stats.relation_pairs_scanned += 1
+
+        # Build directed (u -> v) score map: u --fwd--> v and v --bwd--> u
+        fwd_set: set[tuple[int, int]] = set()
+        bwd_set: set[tuple[int, int]] = set()
+        edge_weights: dict[tuple[int, int], float] = {}
+
+        if b_rel.size > 0:
+            if fwd_id is not None:
+                m_f = b_rel == fwd_id
+                for u, v, w in zip(
+                    b_src[m_f].tolist(), b_dst[m_f].tolist(), b_w[m_f].tolist(), strict=True
+                ):
+                    if u != v:
+                        pair = (int(u), int(v))
+                        fwd_set.add(pair)
+                        edge_weights[pair] = max(edge_weights.get(pair, 0.0), float(w) / 32767.0)
+            if bwd_id is not None:
+                m_b = b_rel == bwd_id
+                for v, u, w in zip(
+                    b_src[m_b].tolist(), b_dst[m_b].tolist(), b_w[m_b].tolist(), strict=True
+                ):
+                    if u != v:
+                        pair = (int(u), int(v))
+                        bwd_set.add(pair)
+                        edge_weights[pair] = max(edge_weights.get(pair, 0.0), float(w) / 32767.0)
+
+        for (s_id, r_id, d_id), edge_val in overlay_edges.items():
+            if edge_val is None or s_id == d_id:
+                continue
+            w_f = float(getattr(edge_val, "weight", 0.5))
+            if fwd_id is not None and r_id == fwd_id:
+                pair = (int(s_id), int(d_id))
+                fwd_set.add(pair)
+                edge_weights[pair] = max(edge_weights.get(pair, 0.0), w_f)
+            elif bwd_id is not None and r_id == bwd_id:
+                pair = (int(d_id), int(s_id))
+                bwd_set.add(pair)
+                edge_weights[pair] = max(edge_weights.get(pair, 0.0), w_f)
+
+        all_pairs = fwd_set | bwd_set
+        stats.candidate_edges_scanned += len(all_pairs)
+        if not all_pairs:
+            continue
+
+        # Mutual 1-to-1 best-neighbor filtering (reciprocated edges strongly preferred!)
+        best_out: dict[int, tuple[float, int]] = {}
+        best_in: dict[int, tuple[float, int]] = {}
+        recip_pairs = fwd_set & bwd_set
+        for u, v in all_pairs:
+            sc = (10.0 if (u, v) in recip_pairs else 0.0) + edge_weights.get((u, v), 0.5)
+            prev_o = best_out.get(u)
+            if prev_o is None or sc > prev_o[0]:
+                best_out[u] = (sc, v)
+            prev_i = best_in.get(v)
+            if prev_i is None or sc > prev_i[0]:
+                best_in[v] = (sc, u)
+
+        nxt_map: dict[int, int] = {}
+        prv_map: dict[int, int] = {}
+        for u, (_, v) in best_out.items():
+            bi = best_in.get(v)
+            if bi is not None and bi[1] == u:
+                nxt_map[u] = v
+                prv_map[v] = u
+
+        visited: set[int] = set()
+        # 1. Walk linear chains from chain heads (in_degree == 0)
+        for u in list(nxt_map):
+            if u in prv_map or u in visited:
+                continue
+            chain: list[int] = []
+            cur: int | None = u
+            while cur is not None and cur not in visited:
+                visited.add(cur)
+                chain.append(cur)
+                cur = nxt_map.get(cur)
+            if len(chain) >= min_chain_len:
+                recip_cnt = sum(1 for a, b in itertools.pairwise(chain) if (a, b) in recip_pairs)
+                recip_ratio = recip_cnt / max(1, len(chain) - 1)
+                discovered.append((len(chain), recip_ratio, False, fwd_rel, chain))
+
+        # 2. Walk pure cycles (remaining unvisited nodes)
+        for u in list(nxt_map):
+            if u in visited:
+                continue
+            chain = []
+            cur = u
+            while cur is not None and cur not in visited:
+                visited.add(cur)
+                chain.append(cur)
+                cur = nxt_map.get(cur)
+            is_cyc = cur == u and len(chain) >= min_chain_len
+            if len(chain) >= min_chain_len:
+                recip_cnt = sum(1 for a, b in itertools.pairwise(chain) if (a, b) in recip_pairs)
+                recip_ratio = recip_cnt / max(1, len(chain) - 1)
+                discovered.append((len(chain), recip_ratio, is_cyc, fwd_rel, chain))
+
+    stats.chains_discovered = len(discovered)
+    # Sort longest & cleanest chains first; deduplicate overlapping chains
+    discovered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected_node_sets: list[set[int]] = []
+    mined_count = 0
+
+    for _clen, recip_ratio, is_cyc, fwd_rel, node_chain in discovered:
+        if mined_count >= max_frames:
+            break
+        nset = set(node_chain)
+        if any(len(nset & prev) / max(1, len(nset)) >= 0.6 for prev in selected_node_sets):
+            continue
+        labels = [store.label_of(nid) for nid in node_chain]
+        clean_labels = [lbl for lbl in labels if lbl]
+        if len(clean_labels) < min_chain_len:
+            continue
+
+        selected_node_sets.append(nset)
+        head_slug = re.sub(r"[^a-z0-9_]+", "_", clean_labels[0].lower()).strip("_")[:24]
+        fname = f"rem_{fwd_rel}_{head_slug}"
+        suffix = 2
+        while fname in kept_frames:
+            fname = f"rem_{fwd_rel}_{head_slug}_{suffix}"
+            suffix += 1
+
+        fr = CorticalGridFrame(fname, axis_names=(fwd_rel,))
+        fr.observe_chain(clean_labels, axis=0)
+        if is_cyc and len(clean_labels) >= 2:
+            fr.observe_transition(clean_labels[-1], clean_labels[0], axis=0)
+            stats.cyclic_frames_mined += 1
+
+        kept_frames[fname] = fr
+        mined_count += 1
+        if len(stats.sample_frames) < 12:
+            stats.sample_frames.append(
+                {
+                    "frame_name": fname,
+                    "relation": fwd_rel,
+                    "length": len(clean_labels),
+                    "cyclic_period": fr.axis_periods[0],
+                    "reciprocated_ratio": round(recip_ratio, 3),
+                    "head": clean_labels[:3],
+                    "tail": clean_labels[-3:],
+                }
+            )
+
+    mem = CorticalGridMemory(kept_frames)
+    mem.save_to_store(store)
+    stats.frames_mined = mined_count
+    stats.concepts_anchored = mem.total_anchored_concepts()
+    stats.elapsed_seconds = round(time.perf_counter() - t0, 3)
+    return mem, stats

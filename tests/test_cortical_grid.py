@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 
 from monty_lang.eval.grid_abstraction_proof import run_grid_abstraction_proof
@@ -100,3 +101,94 @@ def test_grid_memory_persistence_and_zero_sympy_chat_teaching(tmp_path: Path) ->
         assert fr_num is not None and fr_num.execute("multiply", "4", "5").output == "20"
     finally:
         brain2.close()
+
+
+def test_rem_mine_grid_frames_and_multiword_chat_queries(tmp_path: Path) -> None:
+    """REM auto-mines clean linear & cyclic Grid-Cell Frames from typed_synapses (0 LLM, 0 SymPy)."""
+    from monty_lang.learning.cortical_grid import mine_grid_frames_from_store
+
+    cfg = LLMBridgeConfig(backend="mock", embedding_dim=64)
+    bridge = LLMBridge(cfg)
+    brain = CorticalBrain(bridge, path=tmp_path / "rem_grid_brain")
+    try:
+        store = brain.store
+        pres = ["bill_clinton", "george_w_bush", "barack_obama", "donald_trump", "joe_biden"]
+        seasons = ["spring", "summer", "autumn", "winter"]
+        with store.transaction():
+            for cid in [*pres, *seasons]:
+                store.upsert(cid, description=f"{cid.replace('_', ' ')} entity", family="wikipedia")
+            edges = []
+            for a, b in itertools.pairwise(pres):
+                edges.append((a, "successor", b, 0.98, 1))
+                edges.append((b, "predecessor", a, 0.98, 1))
+            for i in range(len(seasons)):
+                a, b = seasons[i], seasons[(i + 1) % len(seasons)]
+                edges.append((a, "next", b, 0.98, 1))
+                edges.append((b, "previous", a, 0.98, 1))
+            store.add_typed_synapses(edges)
+
+        _, stats = mine_grid_frames_from_store(store, min_chain_len=4, max_frames=20)
+        assert stats.frames_mined == 2
+        assert stats.cyclic_frames_mined == 1
+        assert stats.concepts_anchored == 9
+
+        # Multi-word natural queries over REM-mined Wikipedia chain in Chat (0 LLM, 0 SymPy)
+        chat = UnifiedMontyChat(brain, solve_fn=None, sleep_fn=dict, use_default_grammar=False)
+        q1 = chat.handle_message("Who came 2 presidents before Barack Obama?", raw_mode=True)
+        assert q1.organ == "grid_reference_frame"
+        assert "bill clinton" in q1.reply.lower()
+
+        q2 = chat.handle_message("How many presidents from Bill Clinton to Joe Biden?", raw_mode=True)
+        assert q2.organ == "grid_reference_frame"
+        assert "4 forward step" in q2.reply
+
+        q3 = chat.handle_message("What is 2 seasons after autumn?", raw_mode=True)
+        assert q3.organ == "grid_reference_frame"
+        assert "spring" in q3.reply.lower()
+    finally:
+        brain.close()
+
+
+def test_grid_cell_lateral_voting_into_sensory_lms(tmp_path: Path) -> None:
+    """Active Grid-Cell Reference Frames cast lateral neighborhood votes into the 3 sensory LMs."""
+    cfg = LLMBridgeConfig(backend="local", embedding_dim=64)
+    bridge = LLMBridge(cfg)
+    brain = CorticalBrain(bridge, path=tmp_path / "grid_vote_brain")
+    try:
+        # Two concepts with identical sensory descriptions -> indistinguishable by text alone!
+        shared_desc = "An elected political leader who served as head of state."
+        with brain.store.transaction():
+            for cid, desc in (
+                ("leader_alpha", "First leader in the chronological succession."),
+                ("leader_beta", shared_desc),
+                ("distractor_gamma", shared_desc),
+            ):
+                brain.start_episode(mode="train", target_name=cid)
+                brain.step_text("define", desc)
+                brain.end_episode()
+                brain.store.upsert(cid, description=desc, facts={"define": desc}, family="test")
+
+        # Anchor leader_alpha -> leader_beta on a Grid-Cell Reference Frame (distractor_gamma is NOT on it)
+        gmem = CorticalGridMemory()
+        fr = gmem.get_or_create_frame("rem_leaders")
+        fr.observe_chain(["leader_alpha", "leader_beta", "leader_delta", "leader_omega"])
+        gmem.save_to_store(brain.store)
+        brain.reload_grid_memory()
+
+        # Baseline without grid context: identical evidence for leader_beta and distractor_gamma
+        brain.start_episode(mode="eval")
+        base_snap = brain.step_text("define", shared_desc)
+        ev_beta_0 = base_snap.all_evidences.get("leader_beta", 0.0)
+        ev_dist_0 = base_snap.all_evidences.get("distractor_gamma", 0.0)
+        assert abs(ev_beta_0 - ev_dist_0) < 1e-4
+
+        # With grid context anchored at leader_alpha: Grid-Cell lateral vote boosts leader_beta!
+        brain.start_episode(mode="eval")
+        brain.set_grid_context("leader_alpha")
+        grid_snap = brain.step_text("define", shared_desc)
+        ev_beta_1 = grid_snap.all_evidences.get("leader_beta", 0.0)
+        ev_dist_1 = grid_snap.all_evidences.get("distractor_gamma", 0.0)
+        assert ev_beta_1 > ev_dist_1
+        assert grid_snap.top_concept == "leader_beta"
+    finally:
+        brain.close()

@@ -2565,5 +2565,54 @@ def grid_proof_cmd(
     output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
 
 
+@app.command("mine-grid-frames")
+def mine_grid_frames_cmd(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory (e.g. runs/brains/simplewiki-prose-full)."),
+    ],
+    min_chain_len: Annotated[int, typer.Option(help="Minimum ordered chain length to crystallize.")] = 4,
+    max_frames: Annotated[int, typer.Option(help="Maximum REM Grid-Cell Frames to persist.")] = 250,
+) -> None:
+    """REM consolidation: auto-mine ordered & cyclic Grid-Cell Frames from typed synapses (0 LLM, 0 SymPy)."""
+    from monty_lang.learning.cortical_grid import mine_grid_frames_from_store
+    from monty_lang.storage import CorticalStore
+
+    store = CorticalStore(store_dir)
+    try:
+        _, stats = mine_grid_frames_from_store(
+            store,
+            min_chain_len=min_chain_len,
+            max_frames=max_frames,
+        )
+    finally:
+        store.close()
+
+    console.rule("[bold cyan]REM Auto-Mining of Cortical Grid-Cell Reference Frames (0 LLM, 0 SymPy)")
+    console.print(
+        f"Scanned [bold]{stats.relation_pairs_scanned}[/bold] directional relation pairs "
+        f"([bold]{stats.candidate_edges_scanned:,}[/bold] edges) -> "
+        f"discovered [bold]{stats.chains_discovered:,}[/bold] clean 1D chains/cycles -> "
+        f"persisted [bold green]{stats.frames_mined}[/bold green] REM frames "
+        f"(+{stats.manual_frames_preserved} manual preserved, {stats.cyclic_frames_mined} cyclic) "
+        f"anchoring [bold green]{stats.concepts_anchored:,}[/bold green] concepts in {stats.elapsed_seconds:.2f}s!"
+    )
+    t = Table(title="Sample REM-Mined Cortical Grid-Cell Reference Frames")
+    t.add_column("Frame Name")
+    t.add_column("Relation")
+    t.add_column("Len", justify="right")
+    t.add_column("Recip%", justify="right")
+    t.add_column("Head -> Tail")
+    for s in stats.sample_frames:
+        t.add_row(
+            s["frame_name"],
+            s["relation"],
+            str(s["length"]),
+            f"{s['reciprocated_ratio']*100:.0f}%",
+            f"{' -> '.join(s['head'])} ... {' -> '.join(s['tail'])}",
+        )
+    console.print(t)
+
+
 if __name__ == "__main__":
     app()

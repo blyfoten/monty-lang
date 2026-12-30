@@ -707,6 +707,7 @@ class UnifiedMontyChat:
             return None
 
         self.grid_memory.save_to_store(self.brain.store)
+        self.brain.reload_grid_memory()
         fr = self.grid_memory.frames[outcome.frame_name]
         parts: list[str] = []
         if outcome.transitions_added:
@@ -792,20 +793,22 @@ class UnifiedMontyChat:
                             {"grid_trace": tr.to_dict()},
                         )
 
-        # 2. Relative motor stepping: "What is 3 days after Friday?" / "What is 4 steps before B4?"
+        # 2. Relative motor stepping (single- or multi-word anchors!):
+        #    e.g. "What is 3 days after Friday?", "Who came 2 presidents before Barack Obama?"
         m_step = re.search(
-            r"\b(\d+)\s+(?:[a-z]+\s+)?(after|past|ahead\s+of|from|before|earlier\s+than)\s+([a-z0-9_]+)\b",
+            r"\b(\d+)\s+(?:[a-z]+\s+){0,2}(after|past|ahead\s+of|from|before|earlier\s+than)\s+([a-z0-9_ ]{1,48})$",
             low,
         )
         if m_step:
             steps = int(m_step.group(1))
             dir_word = m_step.group(2)
-            anchor = m_step.group(3)
+            anchor = re.sub(r"^(?:the)\s+", "", m_step.group(3).strip())
             fr = self.grid_memory.find_frame_for_concepts(anchor)
             if fr is not None:
                 signed = -steps if dir_word.startswith(("before", "earlier")) else steps
                 tr = fr.walk_steps(anchor, signed)
                 if tr.output is not None:
+                    self.brain.set_grid_context(anchor, tr.output)
                     reply = (
                         f"[Cortical Grid Frame '{fr.name}' · grid-cell motor walk, 0 LLM, 0 SymPy] "
                         f"{steps} step(s) {dir_word} '{anchor}' -> {tr.output} "
@@ -820,17 +823,20 @@ class UnifiedMontyChat:
                         {"grid_trace": tr.to_dict()},
                     )
 
-        # 3. Distance / interval between two anchored concepts: "How many days from Tuesday to Saturday?"
+        # 3. Distance / interval between two anchored concepts (single- or multi-word!):
+        #    e.g. "How many days from Tuesday to Saturday?", "How many presidents from Abraham Lincoln to Barack Obama?"
         m_dist = re.search(
-            r"\b(?:how\s+many|distance|interval|steps?)\b.*?\bfrom\s+([a-z0-9_]+)\s+to\s+([a-z0-9_]+)\b",
+            r"\b(?:how\s+many|distance|interval|steps?)\b.*?\bfrom\s+([a-z0-9_ ]{1,48}?)\s+to\s+([a-z0-9_ ]{1,48})$",
             low,
         )
         if m_dist:
-            src_lbl, dst_lbl = m_dist.group(1), m_dist.group(2)
+            src_lbl = re.sub(r"^(?:the)\s+", "", m_dist.group(1).strip())
+            dst_lbl = re.sub(r"^(?:the)\s+", "", m_dist.group(2).strip())
             fr = self.grid_memory.find_frame_for_concepts(src_lbl, dst_lbl)
             if fr is not None:
                 dist = fr.distance_steps(src_lbl, dst_lbl)
                 if dist is not None:
+                    self.brain.set_grid_context(src_lbl, dst_lbl)
                     reply = (
                         f"[Cortical Grid Frame '{fr.name}' · grid displacement distance, 0 LLM, 0 SymPy] "
                         f"From '{src_lbl}' to '{dst_lbl}' is {dist} forward step(s)."

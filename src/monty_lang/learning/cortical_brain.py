@@ -195,6 +195,8 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         self.quarantined_contradictions = ContradictionLog(store)
         self.read_docs_log: list[dict[str, Any]] = []
         self._schemas: tuple[int, dict[str, Level2Schema]] | None = None
+        self._grid_memory: Any | None = None
+        self._active_grid_anchors: list[str] = []
         self._resident_at: int | None = None  # vector revision the columns mirror completely
         self._mode, self._target = "eval", None
         self._episode: dict[str, npt.NDArray[np.float32]] = {}
@@ -337,9 +339,48 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
 
     def start_episode(self, *, mode: str = "eval", target_name: str | None = None) -> None:
         self._target, self._episode = target_name, {}
+        self._active_grid_anchors = []
         if mode == "eval" and not self._sync():
             self._clear_columns()
         super().start_episode(mode=mode, target_name=target_name)
+
+    def grid_memory(self) -> Any:
+        """Lazily load the store's :class:`CorticalGridMemory` (0 LLM, 0 SymPy)."""
+        if self._grid_memory is None:
+            from monty_lang.learning.cortical_grid import CorticalGridMemory
+
+            self._grid_memory = CorticalGridMemory.from_store(self.store)
+        return self._grid_memory
+
+    def reload_grid_memory(self) -> Any:
+        """Refresh cached :class:`CorticalGridMemory` after REM mining or teaching."""
+        from monty_lang.learning.cortical_grid import CorticalGridMemory
+
+        self._grid_memory = CorticalGridMemory.from_store(self.store)
+        return self._grid_memory
+
+    def set_grid_context(self, *anchors: str) -> None:
+        """Anchor active sensory episodes to one or more concepts' Grid-Cell Reference Frames."""
+        gmem = self.grid_memory()
+        for anc in anchors:
+            if anc and gmem.frames_of(anc) and anc not in self._active_grid_anchors:
+                self._active_grid_anchors.append(anc)
+        self._active_grid_anchors = self._active_grid_anchors[-4:]
+
+    def grid_locations_of(self, concept_id: str) -> list[dict[str, Any]]:
+        """Return every Grid-Cell Reference Frame anchoring ``concept_id``."""
+        gmem = self.grid_memory()
+        out: list[dict[str, Any]] = []
+        for fr in gmem.frames_of(concept_id):
+            out.append(
+                {
+                    "frame_name": fr.name,
+                    "locations": len(fr.label_to_state),
+                    "cyclic_period": fr.axis_periods[0] if fr.axis_periods else None,
+                    "operators": list(fr.operators.keys()),
+                }
+            )
+        return out
 
     def end_episode(self) -> None:
         """Imprint what was studied; repeated study moves a prototype instead of replacing it."""
@@ -373,7 +414,41 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
             mode = "auto" if use_sparse_index else "exact"
             hits = self.store.search(embedding, top_k=_PAGED, role=slot, trust_top=2, mode=mode)
             self.page_in([h.concept_id for h in hits])
-        return super().step_embedding(slot, embedding, use_sparse_index=use_sparse_index)
+        snap = super().step_embedding(slot, embedding, use_sparse_index=use_sparse_index)
+
+        # TBP Grid-Cell <-> Sensory LM Lateral Voting: concepts on the same Grid-Cell Reference
+        # Frame as an active episode anchor receive a smooth reference-frame neighborhood vote!
+        active_lms = self._active_lms()
+        if (
+            self._active_grid_anchors
+            and active_lms
+            and getattr(active_lms[0], "enable_lateral_voting", True)
+        ):
+            gmem = self.grid_memory()
+            if gmem.frames:
+                cand_names = list(active_lms[0].name_to_id.keys())
+                g_votes = gmem.lateral_grid_votes(self._active_grid_anchors, cand_names)
+                if g_votes:
+                    for lm in active_lms:
+                        vote_ids = {
+                            lm.name_to_id[nm]: score
+                            for nm, score in g_votes.items()
+                            if nm in lm.name_to_id
+                        }
+                        if vote_ids:
+                            lm.receive_votes([vote_ids])
+                    snap = self.inspect_hypotheses()
+
+        if snap.top_concept:
+            gmem = self.grid_memory()
+            if (
+                gmem.frames
+                and gmem.frames_of(snap.top_concept)
+                and snap.top_concept not in self._active_grid_anchors
+            ):
+                self._active_grid_anchors.append(snap.top_concept)
+                self._active_grid_anchors = self._active_grid_anchors[-4:]
+        return snap
 
     # -- claims and corrections ----------------------------------------------------------------
 
