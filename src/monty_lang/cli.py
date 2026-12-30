@@ -2755,5 +2755,76 @@ def reflect_brain(
         )
 
 
+@app.command("physics-proof")
+def physics_proof_cmd(
+    store_dir: Annotated[
+        Path | None,
+        typer.Argument(help="Optional CorticalStore brain directory to persist discovered continuous manifolds into."),
+    ] = None,
+    persist: Annotated[
+        bool,
+        typer.Option("--persist/--no-persist", help="Persist discovered manifolds into store_dir."),
+    ] = True,
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON report output path."),
+    ] = Path("runs/continuous_physics_proof.json"),
+) -> None:
+    """Prove blind continuous/log-scale phase-frame physics discovery via Virtual Touch (0 LLM, 0 SymPy)."""
+    from monty_lang.eval.continuous_physics_proof import run_continuous_physics_proof
+
+    store = CorticalStore(store_dir) if store_dir is not None else None
+    try:
+        rep = run_continuous_physics_proof(store, persist_to_store=(persist and store is not None))
+    finally:
+        if store is not None:
+            store.close()
+
+    console.rule("[bold cyan]Falsifiable Proof: Continuous & Log-Scale Cortical Phase Frames (0 LLM, 0 SymPy)")
+    t = Table(title="Blind Virtual-Touch Discovery (7 External Systems)")
+    t.add_column("System")
+    t.add_column("Probes")
+    t.add_column("Discovered Manifold")
+    t.add_column("Fwd Err")
+    t.add_column("Inv Err")
+    t.add_column("Result")
+    for s in rep.systems_discovered:
+        badge = "[bold green]PASS[/bold green]" if s["passed"] else "[bold red]FAIL[/bold red]"
+        t.add_row(
+            s["name"],
+            str(s["probes_used"]),
+            s["discovered_law"],
+            f"{s['max_heldout_forward_rel_err']:.2e}",
+            f"{s['max_heldout_inverse_rel_err']:.2e}",
+            badge,
+        )
+    console.print(t)
+
+    bc = rep.blind_anonymized_check
+    osc = rep.oscillator_rollout
+    console.print(
+        f"[bold]Blind Anonymized Channels:[/bold] {bc['discovered_law']} | "
+        f"triple ch_3 -> {bc['triple_ch3_predicted_ratio']:.6f} (expected {bc['expected_ratio']:.6f}, "
+        f"{'[green]PASS[/green]' if bc['passed'] else '[red]FAIL[/red]'})"
+    )
+    console.print(
+        f"[bold]Cross-Domain Isomorphisms Discovered (0 Domain Labels):[/bold] {len(rep.isomorphic_pairs)} pair(s)"
+    )
+    for p in rep.isomorphic_pairs:
+        console.print(f"  - {p['manifold_a']} ↔ {p['manifold_b']} (signature={p['signature']})")
+    console.print(
+        f"[bold]Continuous Oscillator Rollout ({osc['steps_simulated']} steps):[/bold] "
+        f"corr={osc['trajectory_correlation']:.6f}, rmse={osc['position_rmse']:.5f} "
+        f"({'[green]PASS[/green]' if osc['passed'] else '[red]FAIL[/red]'})"
+    )
+    console.print(
+        f"\n[bold]OVERALL CONTINUOUS PHYSICS PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'} "
+        f"({rep.elapsed_seconds:.3f}s, 0 LLM, 0 SymPy)"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
 if __name__ == "__main__":
     app()

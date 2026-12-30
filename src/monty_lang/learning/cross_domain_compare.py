@@ -31,6 +31,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from monty_lang.learning.continuous_grid import ContinuousManifoldMemory
 from monty_lang.learning.cortical_grid import CorticalGridMemory
 from monty_lang.learning.cortical_reader import CorticalGrammarModel
 from monty_lang.learning.entity_schemas import EntitySchemaIndex
@@ -153,8 +154,9 @@ class CrossDomainComparison:
     shared_inner_content: list[dict[str, Any]] = field(default_factory=list)
     structural_analogies: list[dict[str, Any]] = field(default_factory=list)
     causal_chain: dict[str, Any] | None = None
-    # Layer 4: Cortical Grid-Cell Reference Frame
+    # Layer 4: Cortical Grid-Cell Reference Frame & Continuous Phase Manifolds
     shared_grid_frame: dict[str, Any] | None = None
+    isomorphic_manifold: dict[str, Any] | None = None
 
     @property
     def active_layers(self) -> list[str]:
@@ -167,6 +169,8 @@ class CrossDomainComparison:
             layers.append("L3:NestedEventFrames")
         if self.shared_grid_frame is not None:
             layers.append("L4:GridReferenceFrame")
+        if self.isomorphic_manifold is not None:
+            layers.append("L4:ContinuousPhaseManifold")
         return layers
 
     @property
@@ -191,6 +195,7 @@ class CrossDomainComparison:
             "structural_analogies": self.structural_analogies,
             "causal_chain": self.causal_chain,
             "shared_grid_frame": self.shared_grid_frame,
+            "isomorphic_manifold": self.isomorphic_manifold,
         }
 
     def render_summary(self) -> str:
@@ -270,6 +275,14 @@ class CrossDomainComparison:
                 f"forward displacement Δ({gf['src']} → {gf['dst']}) = {gf['forward_steps']} step(s){rev}."
             )
 
+        # Layer 4b: Continuous/Log-Scale Phase Manifold Isomorphism
+        if self.isomorphic_manifold is not None:
+            im = self.isomorphic_manifold
+            lines.append(
+                f"• Isomorphic continuous phase manifold ({im['kind']}, dimensionless signature={im['signature']}): "
+                f"[{im['law_a']}] ↔ [{im['law_b']}]."
+            )
+
         # Contrasting dimensions (gives clean symmetry for "Compare A and B")
         if self.contrasting_facts:
             diff_bits = [
@@ -290,6 +303,7 @@ def compare_concepts_multilayer(
     entity_schemas: EntitySchemaIndex | None = None,
     nested_store: NestedPropositionStore | None = None,
     grid_memory: CorticalGridMemory | None = None,
+    continuous_manifolds: ContinuousManifoldMemory | None = None,
     grammar: CorticalGrammarModel | None = None,
 ) -> CrossDomainComparison:
     """Intersect two concepts across all 4 cortical layers (0 LLM, 0 SymPy, 0 SQLite)."""
@@ -409,5 +423,13 @@ def compare_concepts_multilayer(
                         "backward_steps": bwd,
                     }
                     break
+
+    # ------------------------------------------------------------------
+    # Layer 4b: Continuous/Log-Scale Phase Manifold Isomorphism
+    # ------------------------------------------------------------------
+    if continuous_manifolds is not None and continuous_manifolds.manifolds:
+        res.isomorphic_manifold = continuous_manifolds.compare_manifolds(
+            cid_a or raw_a, cid_b or raw_b
+        )
 
     return res

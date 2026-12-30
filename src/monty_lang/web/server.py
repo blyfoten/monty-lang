@@ -43,6 +43,7 @@ from monty_lang.learning.cognitive_roles import (
     UNIVERSAL_SOCRATIC_QUESTIONS,
     lead_fact_from_card,
 )
+from monty_lang.learning.continuous_grid import ContinuousManifoldMemory
 from monty_lang.learning.cortical_brain import CorticalBrain, canonical_role
 from monty_lang.learning.cortical_grid import CorticalGridMemory
 from monty_lang.learning.cortical_reader import (
@@ -1205,6 +1206,7 @@ class PlaygroundSession:
         self.unified_chat.entity_schemas = EntitySchemaIndex.from_store(brain.store)
         self.unified_chat.nested_store = NestedPropositionStore.from_store(brain.store)
         self.unified_chat.grid_memory = CorticalGridMemory.from_store(brain.store)
+        self.unified_chat.continuous_manifolds = ContinuousManifoldMemory.from_store(brain.store)
         brain.reload_grid_memory()
 
     def _explore_for_chat(self, *, topic: str, max_turns: int = 10) -> dict[str, Any]:
