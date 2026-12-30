@@ -69,6 +69,20 @@ _REL_TO_INNER_ROLE: dict[FrameRelation, int] = {
     "ALTHOUGH": ROLE_ID_FRAME_CONTRAST,
 }
 
+# Canonical epistemic & speech-report verbs taking a finite "that" complement clause
+EPISTEMIC_THAT_VERBS_PATTERN = (
+    r"prove[ds]?|believe[ds]?|show(?:ed|s|n)?|know[ns]?|knew|state[ds]?|"
+    r"claim(?:ed|s)?|discover(?:ed|s)?|mean[st]?|predict(?:ed|s)?|"
+    r"propose[ds]?|hypothesize[ds]?|suggest(?:ed|s)?|argue[ds]?|"
+    r"observe[ds]?|theorize[ds]?|conclude[ds]?|demonstrate[ds]?|"
+    r"warn(?:ed|s)?|report(?:ed|s)?"
+)
+EPISTEMIC_THAT_QUERY_VERBS_PATTERN = (
+    r"prove|believe|show|know|state|claim|discover|predict|mean|"
+    r"propose|hypothesize|suggest|argue|observe|theorize|conclude|"
+    r"demonstrate|warn|report"
+)
+
 _STOP_STEMS: frozenset[str] = frozenset(
     {
         "the", "a", "an", "to", "of", "in", "on", "at", "by", "for", "with", "that",
@@ -296,6 +310,9 @@ def _parse_single_clause(
                 "increases", "increase", "decreases", "decrease", "rises", "rise",
                 "falls", "fall", "drops", "drop", "stops", "stop", "opens", "open",
                 "closes", "close", "calls", "call", "orbits", "orbit", "proved", "prove",
+                "proposed", "propose", "proposes", "hypothesized", "hypothesize",
+                "suggested", "suggest", "argued", "argue", "observed", "observe",
+                "theorized", "theorize", "concluded", "conclude", "demonstrated", "demonstrate",
                 "believes", "believe", "showed", "show", "causes", "cause", "reduces",
                 "reduce", "raises", "raise", "happens", "happen", "occurs", "occur",
                 "executes", "execute", "prevents", "prevent", "triggers", "trigger",
@@ -385,9 +402,9 @@ def extract_nested_propositions(
                 out.append(NestedProposition(pid, "ALTHOUGH", p, s, guard_kind, guard_clause))
                 continue
 
-        # 5. Epistemic / Speech Complement: "<Agent> <proved/believes/showed/knows/stated/means> that <Content>"
+        # 5. Epistemic / Speech Complement: "<Agent> <proved/proposed/believes/showed/...> that <Content>"
         m_that = re.match(
-            r"^(.+?\b(?:prove[ds]?|believe[ds]?|show(?:ed|s|n)?|know[ns]?|knew|state[ds]?|claim(?:ed|s)?|discover(?:ed|s)?|mean[st]?|predict(?:ed|s)?))\s+that\s+(.+)$",
+            rf"^(.+?\b(?:{EPISTEMIC_THAT_VERBS_PATTERN}))\s+that\s+(.+)$",
             core,
             flags=re.IGNORECASE,
         )
@@ -477,12 +494,13 @@ class NestedPropositionStore:
         self,
         condition_text: str,
         *,
+        start_clause: AtomicClause | None = None,
         active_context_text: str = "",
         grammar: CorticalGrammarModel | None = None,
         max_hops: int = 4,
     ) -> dict[str, Any]:
         """Forward-chain across ``IF_THEN`` propositions with ``UNLESS`` inhibitor gating (0 LLM)."""
-        cond_clause = _parse_single_clause(condition_text, grammar)
+        cond_clause = start_clause if start_clause is not None else _parse_single_clause(condition_text, grammar)
         ctx_clause = _parse_single_clause(active_context_text, grammar) if active_context_text else None
         if_props = [p for p in self.propositions if p.relation == "IF_THEN"]
 
@@ -602,4 +620,176 @@ class NestedPropositionStore:
             "guard": prop.guard.render() if prop.guard else None,
             "score": round(sc, 3),
             "sdr_unbinding": prop.verify_sdr_unbinding(self.role_table),
+        }
+
+    def find_propositions_for_concept(self, label: str) -> list[NestedProposition]:
+        """Return Stage 4 propositions whose primary (topic/agent) clause mentions ``label``."""
+        q_stems = _phrase_stems(label.replace("_", " "))
+        if not q_stems:
+            return []
+        matches: list[NestedProposition] = []
+        for p in self.propositions:
+            p_stems = p.primary.content_stems()
+            if q_stems & p_stems:
+                matches.append(p)
+        return matches
+
+    def compare_propositions(
+        self,
+        label_a: str,
+        label_b: str,
+        *,
+        grammar: CorticalGrammarModel | None = None,
+    ) -> dict[str, Any]:
+        """Intersect Stage 4 propositions for two concepts (0 LLM, 65k-bit SDR unbinding).
+
+        Discovers three distinct higher-order relationships:
+        1. ``shared_inner_content``: Two agents/perspectives bound to the *same* inner
+           proposition (e.g. ``Copernicus proposed THAT [Earth orbit the Sun]`` vs
+           ``Galileo proved THAT [Earth orbit the Sun]``) verified by 65k-bit SDR containment.
+        2. ``structural_analogies``: Cross-domain Gentner structure-mapping between two
+           propositions sharing an identical relational skeleton (e.g. both ``WHEN + UNTIL``),
+           explicitly aligning trigger/terminator/condition/inhibitor roles.
+        3. ``causal_chain``: A directed multi-hop ``IF_THEN`` chain connecting ``label_a``
+           to ``label_b`` (or ``label_b`` to ``label_a``).
+        """
+        props_a = self.find_propositions_for_concept(label_a)
+        props_b = self.find_propositions_for_concept(label_b)
+        rt = self.role_table
+
+        shared_inner: list[dict[str, Any]] = []
+        structural_analogies: list[dict[str, Any]] = []
+        seen_shared_pairs: set[tuple[str, str]] = set()
+
+        for pa in props_a:
+            for pb in props_b:
+                if pa.prop_id == pb.prop_id:
+                    continue
+                pair_key = (pa.prop_id, pb.prop_id)
+                if pair_key in seen_shared_pairs:
+                    continue
+
+                # 1. Shared inner proposition (same object/claim viewed from two angles!)
+                if pa.relation == pb.relation == "CONTENT_THAT":
+                    sdr_a = pa.secondary.encode_sdr(rt)
+                    sdr_b = pb.secondary.encode_sdr(rt)
+                    sdr_sim = min(
+                        rt.containment(sdr_a, sdr_b),
+                        rt.containment(sdr_b, sdr_a),
+                    )
+                    stem_sim = _clause_match_score(pa.secondary, pb.secondary)
+                    if sdr_sim >= 0.65 or stem_sim >= 0.70:
+                        seen_shared_pairs.add(pair_key)
+                        shared_inner.append(
+                            {
+                                "relation": pa.relation,
+                                "prop_a": pa.render(),
+                                "prop_b": pb.render(),
+                                "shared_clause": pa.secondary.render(),
+                                "agent_a": pa.primary.agent or label_a,
+                                "agent_b": pb.primary.agent or label_b,
+                                "action_a": pa.primary.action,
+                                "action_b": pb.primary.action,
+                                "sdr_containment": round(float(sdr_sim), 4),
+                                "stem_similarity": round(float(stem_sim), 3),
+                            }
+                        )
+                        continue
+
+                # 2. Cross-domain structural isomorphism (same relational skeleton across domains!)
+                if (
+                    pa.relation == pb.relation
+                    and pa.guard_kind == pb.guard_kind
+                    and pa.relation in ("WHEN", "IF_THEN", "BECAUSE", "ALTHOUGH")
+                ):
+                    # Ensure distinct inner content (cross-domain analogy, not identical rule)
+                    inner_sim = _clause_match_score(pa.secondary, pb.secondary)
+                    if inner_sim >= 0.85:
+                        continue
+                    alignments: list[dict[str, str]] = []
+                    if pa.relation == "WHEN":
+                        alignments.append(
+                            {"role": "trigger (WHEN)", "a": pa.secondary.render(), "b": pb.secondary.render()}
+                        )
+                    elif pa.relation == "IF_THEN":
+                        alignments.append(
+                            {"role": "condition (IF)", "a": pa.primary.render(), "b": pb.primary.render()}
+                        )
+                        alignments.append(
+                            {"role": "effect (THEN)", "a": pa.secondary.render(), "b": pb.secondary.render()}
+                        )
+                    elif pa.relation == "BECAUSE":
+                        alignments.append(
+                            {"role": "cause (BECAUSE)", "a": pa.secondary.render(), "b": pb.secondary.render()}
+                        )
+                    elif pa.relation == "ALTHOUGH":
+                        alignments.append(
+                            {"role": "concession (ALTHOUGH)", "a": pa.secondary.render(), "b": pb.secondary.render()}
+                        )
+                    if pa.guard is not None and pb.guard is not None and pa.guard_kind:
+                        g_role = (
+                            "terminator (UNTIL)"
+                            if pa.guard_kind == "UNTIL"
+                            else "inhibitor (UNLESS)"
+                        )
+                        alignments.append(
+                            {"role": g_role, "a": pa.guard.render(), "b": pb.guard.render()}
+                        )
+                    skeleton = f"{pa.relation}+{pa.guard_kind}" if pa.guard_kind else pa.relation
+                    seen_shared_pairs.add(pair_key)
+                    structural_analogies.append(
+                        {
+                            "skeleton": skeleton,
+                            "prop_a": pa.render(),
+                            "prop_b": pb.render(),
+                            "role_alignments": alignments,
+                        }
+                    )
+
+        # 3. Directed multi-hop IF_THEN chain connecting label_a -> label_b or label_b -> label_a
+        causal_chain: dict[str, Any] | None = None
+        if_props = [p for p in self.propositions if p.relation == "IF_THEN"]
+        for src_lbl, dst_lbl in ((label_a, label_b), (label_b, label_a)):
+            src_stems = _phrase_stems(src_lbl.replace("_", " "))
+            dst_stems = _phrase_stems(dst_lbl.replace("_", " "))
+            if not src_stems or not dst_stems:
+                continue
+            # Find IF_THEN entry propositions whose condition matches src_lbl
+            seed_props = [
+                p
+                for p in if_props
+                if len(src_stems & p.primary.content_stems()) / len(src_stems) >= 0.5
+            ]
+            for seed in seed_props:
+                ch = self.forward_chain_if(
+                    "",
+                    start_clause=seed.primary,
+                    grammar=grammar,
+                    max_hops=5,
+                )
+                if not ch["found"]:
+                    continue
+                matched_idx: int | None = None
+                for idx, step in enumerate(ch["chain"]):
+                    eff_stems = _phrase_stems(step["effect"])
+                    if len(dst_stems & eff_stems) / len(dst_stems) >= 0.5:
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    trimmed = ch["chain"][: matched_idx + 1]
+                    causal_chain = {
+                        "direction": f"{src_lbl} -> {dst_lbl}",
+                        "hops": len(trimmed),
+                        "chain": trimmed,
+                    }
+                    break
+            if causal_chain is not None:
+                break
+
+        return {
+            "props_a": [p.render() for p in props_a],
+            "props_b": [p.render() for p in props_b],
+            "shared_inner_content": shared_inner,
+            "structural_analogies": structural_analogies,
+            "causal_chain": causal_chain,
         }

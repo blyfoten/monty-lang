@@ -50,6 +50,10 @@ from monty_lang.learning.cortical_reader import (
     _simple_stem,
     encode_phrase_sdr,
 )
+from monty_lang.learning.cross_domain_compare import (
+    compare_concepts_multilayer,
+    extract_comparison_pair,
+)
 from monty_lang.learning.dialogue_agency import (
     ActiveDialoguePolicy,
     PolicyDecision,
@@ -57,6 +61,8 @@ from monty_lang.learning.dialogue_agency import (
 )
 from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.nested_frames import (
+    EPISTEMIC_THAT_QUERY_VERBS_PATTERN,
+    EPISTEMIC_THAT_VERBS_PATTERN,
     NestedPropositionStore,
     extract_nested_propositions,
 )
@@ -82,6 +88,7 @@ CognitiveOrgan = Literal[
     "root_cause_diagnosis",
     "competing_causes",
     "structural_analogy",
+    "cross_domain_compare",
     "claim_verification",
 ]
 
@@ -514,9 +521,10 @@ class UnifiedMontyChat:
         verify_event_candidate: ChatTurnResult | None = None
 
         if not explicit_sleep:
+            is_compare_prompt = extract_comparison_pair(clean) is not None
             # Always let calibrated factual organs (Graph Sets, Typed Synapses, Stage 3 EventFrames)
             # compete on recall/diagnose/predict/clue turns so low-confidence intent guesses never mask facts.
-            if percept.action not in ("verify", "analogy", "compare"):
+            if percept.action not in ("verify", "analogy", "compare") and not is_compare_prompt:
                 direct_candidate = (
                     self._try_graph_set_lookup(clean, percept, raw_mode)
                     or self._try_typed_fact_lookup(clean, percept, raw_mode)
@@ -551,16 +559,29 @@ class UnifiedMontyChat:
                                 answer.trace,
                             )
                     else:
-                        direct_candidate = self._try_typed_fact_lookup(
-                            clean, percept, raw_mode
-                        ) or self._try_event_frame_lookup(
-                            clean, percept, raw_mode, polar_verify=(percept.action == "verify")
-                        )
+                        if not is_compare_prompt:
+                            direct_candidate = self._try_typed_fact_lookup(
+                                clean, percept, raw_mode
+                            ) or self._try_event_frame_lookup(
+                                clean, percept, raw_mode, polar_verify=(percept.action == "verify")
+                            )
                         if direct_candidate is not None:
                             signals.clear_memory_score = 0.92
                         else:
                             signals.unknown_score = 0.95
                             unknown_trace = dict(answer.trace)
+
+                if (
+                    is_compare_prompt
+                    and direct_candidate is None
+                    and multihop_candidate is None
+                    and contradiction_candidate is None
+                ):
+                    cmp_ans = self._try_cross_domain_compare(clean, raw_mode, stm)
+                    if cmp_ans is not None:
+                        signals.multihop_score = 0.96
+                        signals.unknown_score = 0.0
+                        multihop_candidate = cmp_ans
 
                 if direct_candidate is None and multihop_candidate is None and contradiction_candidate is None:
                     checked = self._check_law(clean, raw_mode) if percept.action == "verify" else None
@@ -888,8 +909,8 @@ class UnifiedMontyChat:
         has_teach_prefix = bool(re.match(r"^(?:please\s+)?(?:remember|learn|note)\s+(?:that\s+)?", low))
         has_subord = bool(
             re.search(
-                r"\b(?:if\s+.+(?:,|then)|when|until|unless|because|although|"
-                r"(?:prove[ds]?|believe[ds]?|show(?:ed|s|n)?|know[ns]?|knew|claim(?:ed|s)?|discover(?:ed|s)?)\s+that)\b",
+                rf"\b(?:if\s+.+(?:,|then)|when|until|unless|because|although|"
+                rf"(?:{EPISTEMIC_THAT_VERBS_PATTERN})\s+that)\b",
                 low,
             )
         )
@@ -966,9 +987,9 @@ class UnifiedMontyChat:
                     {"nested_eval": res},
                 )
 
-        # 2. Epistemic THAT content unbinding: "What did Galileo prove?"
+        # 2. Epistemic THAT content unbinding: "What did Galileo prove?" / "What did Copernicus propose?"
         m_that = re.match(
-            r"^(?:what\s+(?:did|does|do)\s+(.+?)\s+(prove|believe|show|know|state|claim|discover|predict|mean))\b",
+            rf"^(?:what\s+(?:did|does|do)\s+(.+?)\s+({EPISTEMIC_THAT_QUERY_VERBS_PATTERN}))\b",
             low,
         )
         if m_that:
@@ -1015,6 +1036,48 @@ class UnifiedMontyChat:
                 )
 
         return None
+
+    def _try_cross_domain_compare(
+        self,
+        text: str,
+        raw_mode: bool,
+        stm: WorkingMemory,
+    ) -> ChatTurnResult | None:
+        """Intersect two concepts across all 4 cortical layers (0 LLM, 0 SymPy, 0 SQLite)."""
+        pair = extract_comparison_pair(text)
+        if pair is None:
+            return None
+        raw_a, raw_b = pair
+        cmp = compare_concepts_multilayer(
+            self.brain.store,
+            raw_a,
+            raw_b,
+            entity_schemas=self.entity_schemas,
+            nested_store=self.nested_store,
+            grid_memory=self.grid_memory,
+            grammar=self.grammar,
+        )
+        if not cmp.has_findings:
+            return None
+        if cmp.cid_a:
+            stm.excite(cmp.cid_a, cause=1.0)
+        if cmp.cid_b:
+            stm.excite(cmp.cid_b, cause=1.0)
+        if cmp.cid_a and cmp.cid_b:
+            stm.focus = None
+        if cmp.shared_grid_frame is not None:
+            self.brain.set_grid_context(
+                cmp.shared_grid_frame["src"],
+                cmp.shared_grid_frame["dst"],
+            )
+        return self._answer(
+            text,
+            cmp.render_summary(),
+            "cross_domain_compare",
+            raw_mode,
+            f"Cross-Domain Comparison ({', '.join(cmp.active_layers)}, 0 LLM)",
+            {"comparison": cmp.to_dict()},
+        )
 
     def _teach(self, text: str, percept: Percept, raw_mode: bool) -> ChatTurnResult:
         """One-shot learning, with contradictions quarantined instead of overwriting memory."""
