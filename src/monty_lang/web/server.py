@@ -44,6 +44,7 @@ from monty_lang.learning.cognitive_roles import (
     lead_fact_from_card,
 )
 from monty_lang.learning.cortical_brain import CorticalBrain, canonical_role
+from monty_lang.learning.cortical_grid import CorticalGridMemory
 from monty_lang.learning.cortical_reader import (
     CorticalGrammarModel,
     CorticalReadingSession,
@@ -206,11 +207,13 @@ class PlaygroundSession:
         initial_brain: str | Path | None = None,
         runs_root: str | Path = Path("runs"),
         auto_load_understanding: bool = True,
+        enable_sympy_chat: bool = True,
         reader_model_path: str | Path | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.base_cfg = bridge_cfg
         self.teacher_cfg = teacher_cfg
+        self.enable_sympy_chat = enable_sympy_chat
         self.runs_root = Path(runs_root)
         self.bridge = LLMBridge(bridge_cfg)
         self.teacher_bridge: LLMBridge | None = (
@@ -413,6 +416,7 @@ class PlaygroundSession:
         schemas = [s.to_summary_dict() for s in self.brain.schemas.values()]
         ent_idx = EntitySchemaIndex.from_store(store)
         ent_schemas = ent_idx.schemas if ent_idx is not None else []
+        grid_mem = CorticalGridMemory.from_store(store)
         return {
             "brain_path": self.brain_path,
             "available_brains": _discover_brain_files(self.runs_root),
@@ -455,6 +459,17 @@ class PlaygroundSession:
                 }
                 for s in ent_schemas[:16]
             ],
+            "grid_frames_count": len(grid_mem.frames),
+            "grid_frames": [
+                {
+                    "name": fr.name,
+                    "locations": len(fr.label_to_state),
+                    "periods": list(fr.axis_periods),
+                    "operators": list(fr.operators.keys()),
+                }
+                for fr in grid_mem.frames.values()
+            ],
+            "sympy_chat_enabled": self.enable_sympy_chat,
         }
 
     def _local_encoder_status(self) -> dict[str, Any] | None:
@@ -1184,7 +1199,7 @@ class PlaygroundSession:
         brain = self._ensure_demo()
         self.unified_chat = UnifiedMontyChat(
             brain,
-            solve_fn=self.solve_equation,
+            solve_fn=self.solve_equation if self.enable_sympy_chat else None,
             sleep_fn=self.run_nrem_sleep,
             explore_fn=self._explore_for_chat,
         )

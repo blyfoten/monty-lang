@@ -1063,6 +1063,10 @@ def playground(
         bool,
         typer.Option(help="Auto-load the swarm-fused causal + REM schema brain on first chat."),
     ] = True,
+    sympy_chat: Annotated[
+        bool,
+        typer.Option(help="Allow external SymPy solver inside Chat (default False: 0 SymPy inside brain)."),
+    ] = False,
     host: Annotated[str, typer.Option(help="Bind address.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="HTTP port.")] = 8765,
 ) -> None:
@@ -1106,6 +1110,7 @@ def playground(
             teacher_cfg=teacher_cfg,
             initial_brain=brain,
             auto_load_understanding=understanding,
+            enable_sympy_chat=sympy_chat,
         )
     except (LocalEncoderUnavailableError, IncompatibleBrainError, StorageError, ValueError) as exc:
         console.print(f"[red]Cannot start playground:[/red] {escape(str(exc))}")
@@ -2460,6 +2465,101 @@ def schema_proof_cmd(
     console.print(
         f"\n[bold]OVERALL LEVEL-2 SCHEMA PROOF:[/bold] "
         f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+@app.command("grid-proof")
+def grid_proof_cmd(
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the Multi-Domain Grid-Cell Abstraction Proof."),
+    ] = Path("runs/grid_abstraction_proof_report.json"),
+) -> None:
+    """Run the 0-LLM, 0-SymPy Multi-Domain Cortical Grid-Cell Abstraction Proof."""
+    from monty_lang.eval.grid_abstraction_proof import run_grid_abstraction_proof
+
+    rep = run_grid_abstraction_proof()
+    console.rule("[bold cyan]Falsifiable Proof: Cortical Grid-Cell Reference Frames (0 LLM, 0 SymPy)")
+    t = Table(title="Multi-Domain Abstraction Results (Exact Same CorticalGridFrame)")
+    t.add_column("Proof Section")
+    t.add_column("Result")
+    t.add_column("Key Evidence")
+    rows = [
+        (
+            "0. Zero-SymPy Invariant",
+            rep.zero_sympy_in_brain,
+            "cortical_grid.py has 0 sympy imports, 0 LLM calls",
+        ),
+        (
+            "1-L1. Unseen Sums (trained <=5)",
+            rep.arithmetic_l1_unseen_sums["passed"],
+            (
+                f"{rep.arithmetic_l1_unseen_sums['passed_count']}/{rep.arithmetic_l1_unseen_sums['total']} "
+                f"(grid roll + motor loop agree; Wernicke={rep.arithmetic_l1_unseen_sums['wernicke_events_parsed']} evs)"
+            ),
+        ),
+        (
+            "1-L2. Emergent Axioms (untaught)",
+            rep.arithmetic_l2_emergent_axioms["passed"],
+            (
+                f"comm={rep.arithmetic_l2_emergent_axioms['commutativity_passed']}, "
+                f"id={rep.arithmetic_l2_emergent_axioms['identity_passed']}, "
+                f"assoc={rep.arithmetic_l2_emergent_axioms['associativity_passed']}"
+            ),
+        ),
+        (
+            "1-L3. Zero-Shot Subtraction",
+            rep.arithmetic_l3_zero_shot_inverse["passed"],
+            (
+                f"{rep.arithmetic_l3_zero_shot_inverse['passed_count']}/{rep.arithmetic_l3_zero_shot_inverse['total']} "
+                "(0 subtraction training examples)"
+            ),
+        ),
+        (
+            "1-L4. Hierarchical Multiply",
+            rep.arithmetic_l4_hierarchical_multiply["passed"],
+            (
+                f"{rep.arithmetic_l4_hierarchical_multiply['passed_count']}/{rep.arithmetic_l4_hierarchical_multiply['total']} "
+                "(English-grounded + blind 'blix' calling Level-1 'add')"
+            ),
+        ),
+        (
+            "2A. Cyclic Calendar (English)",
+            rep.calendar_cyclic_frame["passed"],
+            (
+                f"auto period={rep.calendar_cyclic_frame['auto_detected_cycle_period']}, "
+                f"Fri+3={rep.calendar_cyclic_frame['friday_plus_3']}, "
+                f"Mon-2={rep.calendar_cyclic_frame['monday_minus_2']}"
+            ),
+        ),
+        (
+            "2B. Musical Scale (English)",
+            rep.musical_scale_frame["passed"],
+            (
+                f"C+4={rep.musical_scale_frame['c_plus_4_steps']}, "
+                f"B-3={rep.musical_scale_frame['b_minus_3_steps']}, "
+                f"dist(D->A)={rep.musical_scale_frame['interval_d_to_a']}"
+            ),
+        ),
+        (
+            "2C. 2D Spatial Navigation",
+            rep.spatial_2d_navigation["passed"],
+            (
+                f"{rep.spatial_2d_navigation['start']} -> {rep.spatial_2d_navigation['walked_to']} "
+                f"-> homing {rep.spatial_2d_navigation['homing_returned_to']}"
+            ),
+        ),
+    ]
+    for name, ok, ev in rows:
+        badge = "[bold green]PASS[/bold green]" if ok else "[bold red]FAIL[/bold red]"
+        t.add_row(name, badge, ev)
+    console.print(t)
+    console.print(
+        f"\n[bold]OVERALL GRID-CELL ABSTRACTION PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'} "
+        f"({rep.elapsed_seconds:.2f}s, 0 LLM calls)"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")

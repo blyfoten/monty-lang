@@ -29,6 +29,7 @@ from monty_lang.learning.cortical_broca import (
     BrocaFrame,
     CorticalBrocaModel,
 )
+from monty_lang.learning.cortical_grid import CorticalGridMemory
 from monty_lang.learning.cortical_intent import (
     Mention,
     Percept,
@@ -68,6 +69,7 @@ CognitiveOrgan = Literal[
     "contradiction_blocked",
     "multihop_reason",
     "tactile_check",
+    "grid_reference_frame",
     "sympy_solver",
     "auto_curiosity_learn",
     "honest_unknown",
@@ -174,7 +176,7 @@ class UnifiedMontyChat:
         self,
         brain: CorticalBrain,
         *,
-        solve_fn: Callable[..., dict[str, Any]],
+        solve_fn: Callable[..., dict[str, Any]] | None = None,
         sleep_fn: Callable[[], dict[str, Any]],
         explore_fn: Callable[..., dict[str, Any]] | None = None,
         grammar: CorticalGrammarModel | None = None,
@@ -198,6 +200,7 @@ class UnifiedMontyChat:
         self.agency = ActiveDialoguePolicy.from_cortical_store(self.brain.store)
         self._last_decision: PolicyDecision | None = None
         self.entity_schemas: EntitySchemaIndex | None = EntitySchemaIndex.from_store(self.brain.store)
+        self.grid_memory: CorticalGridMemory = CorticalGridMemory.from_store(self.brain.store)
         self.working_memory = WorkingMemory()
         self.facts_taught_since_sleep: int = 0
         self.reset_conversation()
@@ -436,7 +439,15 @@ class UnifiedMontyChat:
             percept = follow_up(self.brain, percept, stm)
         self._percept = percept
 
-        # Direct imperative teaching & symbolic equation solving
+        # Direct imperative teaching & cortical grid-cell reference frame rules/queries
+        grid_taught = self._try_grid_frame_teach(clean, raw_mode)
+        if grid_taught is not None:
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                allowed_actions=("ANSWER",),
+                apply_drives=False,
+            )
+            return grid_taught
         if percept.action == "teach":
             self.agency.drives.on_novel_memory(0.22)
             self._last_decision = self.agency.select_action(
@@ -446,8 +457,16 @@ class UnifiedMontyChat:
             )
             self.agency.persist_to_cortical_store(self.brain.store)
             return self._teach(clean, percept, raw_mode)
+        grid_ans = self._try_grid_frame_query(clean, raw_mode)
+        if grid_ans is not None:
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                allowed_actions=("ANSWER",),
+                apply_drives=False,
+            )
+            return grid_ans
         equation = extract_equation(clean)
-        if equation:
+        if equation and self.solve_fn is not None:
             solved = self._solve(clean, *equation, raw_mode)
             if solved is not None:
                 self._last_decision = self.agency.select_action(
@@ -628,7 +647,9 @@ class UnifiedMontyChat:
         return self._answer(text, reply, "sleep_consolidate", raw_mode, note, trace)
 
     def _solve(self, text: str, equation: str, symbol: str, raw_mode: bool) -> ChatTurnResult | None:
-        """Zero-LLM SymPy motor solver; ``None`` if this was not an equation after all."""
+        """Optional external SymPy motor solver; ``None`` when decoupled or not an equation."""
+        if self.solve_fn is None:
+            return None
         try:
             sol = self.solve_fn(equation=equation, target=symbol)
         except ValueError:
@@ -641,6 +662,189 @@ class UnifiedMontyChat:
         note = f"{'Exact SymPy Goal' if sol['solved'] else 'Incomplete'} ({sol['steps_taken']} steps)"
         trace = {"final_equation": sol["final_equation"], "solved": sol["solved"], "steps": actions}
         return self._answer(text, reply, "sympy_solver", raw_mode, note, trace)
+
+    def _try_grid_frame_teach(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
+        """Learn ordered conceptual spaces & procedural operator rules into Grid-Cell Frames (0 LLM, 0 SymPy)."""
+        import re
+
+        body = re.sub(
+            r"^\s*(?:please\s+)?(?:remember|learn|note)\s+(?:that\s+)?",
+            "",
+            text.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+        if not body or body.endswith("?"):
+            return None
+        low = body.lower()
+        has_order_cue = bool(re.search(r"\b(?:comes?\s+after|follows?|precedes?)\b", low))
+        has_proc_cue = bool(
+            re.match(r"^\s*to\s+[a-z][a-z0-9_-]*\b", low)
+            and re.search(r"\b(?:forward|backward|repeat|times|step|move)\b", low)
+        )
+        if not has_order_cue and not has_proc_cue:
+            return None
+
+        # Pick an existing grid frame that shares any concept/operator, or allocate a domain-agnostic frame
+        words = set(re.findall(r"[a-z0-9_]+", low))
+        chosen_name: str | None = None
+        for fname, fr in self.grid_memory.frames.items():
+            if any(w in fr.label_to_state or w in fr.operators for w in words):
+                chosen_name = fname
+                break
+        if chosen_name is None:
+            if has_proc_cue and not has_order_cue and self.grid_memory.frames:
+                # Attach procedural rule to the most recently created frame
+                chosen_name = list(self.grid_memory.frames.keys())[-1]
+            else:
+                chosen_name = f"grid_frame_{len(self.grid_memory.frames) + 1}"
+
+        outcome = self.grid_memory.ingest_english_rules(
+            body,
+            frame_name=chosen_name,
+            grammar=self.grammar,
+        )
+        if outcome.transitions_added == 0 and not outcome.operators_grounded:
+            return None
+
+        self.grid_memory.save_to_store(self.brain.store)
+        fr = self.grid_memory.frames[outcome.frame_name]
+        parts: list[str] = []
+        if outcome.transitions_added:
+            parts.append(f"+{outcome.transitions_added} ordered transition(s)")
+        if outcome.cycle_period_detected:
+            parts.append(f"auto-detected cyclic period={outcome.cycle_period_detected}")
+        if outcome.operators_grounded:
+            parts.append(f"grounded operator(s): {', '.join(outcome.operators_grounded)}")
+        reply = (
+            f"[Cortical Grid Frame '{fr.name}' · 0 LLM, 0 SymPy] Learned "
+            + "; ".join(parts)
+            + f" (total anchored locations={len(fr.label_to_state)}, Wernicke events={outcome.wernicke_events_parsed})."
+        )
+        return self._answer(
+            text,
+            reply,
+            "grid_reference_frame",
+            raw_mode,
+            f"Grid Frame Learned ({fr.name})",
+            {"grid_ingestion": outcome.to_dict(), "frame": fr.to_dict()},
+        )
+
+    def _try_grid_frame_query(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
+        """Answer operator, stepping, and distance queries strictly via learned Grid-Cell Frames (0 LLM, 0 SymPy)."""
+        import re
+
+        if not self.grid_memory.frames:
+            return None
+        clean = text.strip().rstrip("?!.")
+        low = clean.lower()
+
+        # 1. Binary operator query: e.g. "What is 14 + 9?", "What is 6 times 7?", "What is 19 - 7?"
+        op_alias = {
+            "+": "add",
+            "plus": "add",
+            "-": "subtract",
+            "minus": "subtract",
+            "*": "multiply",
+            "×": "multiply",
+            "times": "multiply",
+        }
+        bin_matches: list[tuple[str, str, str]] = [
+            (m.group(1), m.group(2), m.group(3))
+            for m in re.finditer(r"\b([a-z0-9_]+)\s*(\+|\-|\*|×)\s*([a-z0-9_]+)\b", low)
+        ] + [
+            (m.group(1), m.group(2), m.group(3))
+            for m in re.finditer(r"\b([a-z0-9_]+)\s+([a-z][a-z0-9_]{2,15})\s+([a-z0-9_]+)\b", low)
+        ]
+        for a_lbl, raw_op, b_lbl in bin_matches:
+            op_name = op_alias.get(raw_op, raw_op)
+            fr = self.grid_memory.find_frame_with_operator(op_name, a_lbl, b_lbl)
+            if fr is not None:
+                tr = fr.execute(op_name, a_lbl, b_lbl, record_visited=True)
+                if tr.output is not None:
+                    reply = (
+                        f"[Cortical Grid Frame '{fr.name}' · {tr.operator} ({tr.operator_kind}), 0 LLM, 0 SymPy] "
+                        f"{a_lbl} {raw_op} {b_lbl} = {tr.output} (motor_steps={tr.motor_steps})."
+                    )
+                    return self._answer(
+                        text,
+                        reply,
+                        "grid_reference_frame",
+                        raw_mode,
+                        f"Grid Operator ({fr.name}.{tr.operator})",
+                        {"grid_trace": tr.to_dict()},
+                    )
+            # Zero-shot inverse fallback for '-' / 'minus' / 'subtract' from learned 'add'!
+            if op_name == "subtract":
+                fr_add = self.grid_memory.find_frame_with_operator("add", a_lbl, b_lbl)
+                if fr_add is not None:
+                    tr = fr_add.execute_inverse("add", a_lbl, b_lbl)
+                    if tr.output is not None:
+                        reply = (
+                            f"[Cortical Grid Frame '{fr_add.name}' · zero-shot inverse(add), 0 LLM, 0 SymPy] "
+                            f"{a_lbl} - {b_lbl} = {tr.output} (pure reverse grid-cell phase roll)."
+                        )
+                        return self._answer(
+                            text,
+                            reply,
+                            "grid_reference_frame",
+                            raw_mode,
+                            f"Grid Inverse ({fr_add.name}.add)",
+                            {"grid_trace": tr.to_dict()},
+                        )
+
+        # 2. Relative motor stepping: "What is 3 days after Friday?" / "What is 4 steps before B4?"
+        m_step = re.search(
+            r"\b(\d+)\s+(?:[a-z]+\s+)?(after|past|ahead\s+of|from|before|earlier\s+than)\s+([a-z0-9_]+)\b",
+            low,
+        )
+        if m_step:
+            steps = int(m_step.group(1))
+            dir_word = m_step.group(2)
+            anchor = m_step.group(3)
+            fr = self.grid_memory.find_frame_for_concepts(anchor)
+            if fr is not None:
+                signed = -steps if dir_word.startswith(("before", "earlier")) else steps
+                tr = fr.walk_steps(anchor, signed)
+                if tr.output is not None:
+                    reply = (
+                        f"[Cortical Grid Frame '{fr.name}' · grid-cell motor walk, 0 LLM, 0 SymPy] "
+                        f"{steps} step(s) {dir_word} '{anchor}' -> {tr.output} "
+                        f"(path: {' -> '.join(tr.visited_states)})."
+                    )
+                    return self._answer(
+                        text,
+                        reply,
+                        "grid_reference_frame",
+                        raw_mode,
+                        f"Grid Motor Walk ({fr.name})",
+                        {"grid_trace": tr.to_dict()},
+                    )
+
+        # 3. Distance / interval between two anchored concepts: "How many days from Tuesday to Saturday?"
+        m_dist = re.search(
+            r"\b(?:how\s+many|distance|interval|steps?)\b.*?\bfrom\s+([a-z0-9_]+)\s+to\s+([a-z0-9_]+)\b",
+            low,
+        )
+        if m_dist:
+            src_lbl, dst_lbl = m_dist.group(1), m_dist.group(2)
+            fr = self.grid_memory.find_frame_for_concepts(src_lbl, dst_lbl)
+            if fr is not None:
+                dist = fr.distance_steps(src_lbl, dst_lbl)
+                if dist is not None:
+                    reply = (
+                        f"[Cortical Grid Frame '{fr.name}' · grid displacement distance, 0 LLM, 0 SymPy] "
+                        f"From '{src_lbl}' to '{dst_lbl}' is {dist} forward step(s)."
+                    )
+                    return self._answer(
+                        text,
+                        reply,
+                        "grid_reference_frame",
+                        raw_mode,
+                        f"Grid Distance ({fr.name})",
+                        {"frame_name": fr.name, "src": src_lbl, "dst": dst_lbl, "distance_steps": dist},
+                    )
+
+        return None
 
     def _teach(self, text: str, percept: Percept, raw_mode: bool) -> ChatTurnResult:
         """One-shot learning, with contradictions quarantined instead of overwriting memory."""
