@@ -464,19 +464,68 @@ def mine_entity_schemas(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class SuperSchema:
+    """Level-3+ Recursive Super-Schema grouping related Level-2 Entity Schemas (0 LLM)."""
+
+    super_id: str
+    level: int
+    name: str
+    child_schema_ids: list[str]
+    shared_relations: list[tuple[str, float]]
+    shared_type_keywords: list[str]
+    total_members: int
+    coherence: float
+    prototype_sdr: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "super_id": self.super_id,
+            "level": self.level,
+            "name": self.name,
+            "child_schema_ids": list(self.child_schema_ids),
+            "shared_relations": [[r, p] for r, p in self.shared_relations],
+            "shared_type_keywords": list(self.shared_type_keywords),
+            "total_members": self.total_members,
+            "coherence": self.coherence,
+            "prototype_sdr": list(self.prototype_sdr),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> SuperSchema:
+        return cls(
+            super_id=str(d["super_id"]),
+            level=int(d.get("level", 3)),
+            name=str(d["name"]),
+            child_schema_ids=[str(x) for x in d.get("child_schema_ids", [])],
+            shared_relations=[(str(r), float(p)) for r, p in d.get("shared_relations", [])],
+            shared_type_keywords=[str(w) for w in d.get("shared_type_keywords", [])],
+            total_members=int(d.get("total_members", 0)),
+            coherence=float(d.get("coherence", 0.0)),
+            prototype_sdr=[int(b) for b in d.get("prototype_sdr", [])],
+        )
+
+
 class EntitySchemaIndex:
-    """In-memory index over REM-mined Level-2 Entity Schemas, persisted in ``CorticalStore`` meta."""
+    """In-memory index over REM-mined Level-2 & Level-3+ Entity Schemas, persisted in ``CorticalStore`` meta."""
 
     def __init__(
         self,
         schemas: list[EntitySchema],
         concept_to_schema: dict[str, str],
         *,
+        super_schemas: list[SuperSchema] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.schemas: list[EntitySchema] = list(schemas)
         self.by_id: dict[str, EntitySchema] = {s.schema_id: s for s in self.schemas}
         self.concept_to_schema: dict[str, str] = dict(concept_to_schema)
+        self.super_schemas: list[SuperSchema] = list(super_schemas or [])
+        self.schema_to_super: dict[str, str] = {
+            cid: sup.super_id
+            for sup in self.super_schemas
+            for cid in sup.child_schema_ids
+        }
         self.metadata: dict[str, Any] = dict(metadata or {})
 
         # Precompute global relation -> schema prevalence map for category-mismatch sanity checks
@@ -500,6 +549,7 @@ class EntitySchemaIndex:
             return
         payload = {
             "schemas": [s.to_dict() for s in self.schemas],
+            "super_schemas": [sup.to_dict() for sup in self.super_schemas],
             "concept_to_schema": self.concept_to_schema,
             "metadata": self.metadata,
         }
@@ -515,13 +565,176 @@ class EntitySchemaIndex:
             schemas = [EntitySchema.from_dict(x) for x in data.get("schemas", [])]
             if not schemas:
                 return None
+            supers = [SuperSchema.from_dict(x) for x in data.get("super_schemas", [])]
             return cls(
                 schemas=schemas,
                 concept_to_schema=dict(data.get("concept_to_schema", {})),
+                super_schemas=supers,
                 metadata=dict(data.get("metadata", {})),
             )
         except (ValueError, TypeError, KeyError):
             return None
+
+    def mine_schema_hierarchy(
+        self,
+        *,
+        num_super_schemas: int = 8,
+        max_iters: int = 15,
+    ) -> list[SuperSchema]:
+        """Unlock 2: Recursively cluster Level-2 Entity Schemas into Level-3 Super-Schemas (0 LLM).
+
+        Represents each Level-2 schema as a unit vector over its shared typed-relation stems,
+        type keywords, and expected actions (zero hardcoded class names!) and runs deterministic
+        farthest-first spherical k-means to crystallize higher-level abstract super-categories.
+        """
+        n_s = len(self.schemas)
+        if n_s < 2:
+            self.super_schemas = []
+            self.schema_to_super = {}
+            return []
+
+        k = max(2, min(int(num_super_schemas), max(2, n_s // 2)))
+        # Build feature vocabulary over relations, relation stems, type keywords, and actions
+        vocab: dict[str, int] = {}
+        schema_feats: list[dict[str, float]] = []
+        for s in self.schemas:
+            f: dict[str, float] = {}
+            for rel, prev in s.expected_relations:
+                f[f"rel:{rel}"] = f.get(f"rel:{rel}", 0.0) + prev * 1.4
+                for pt in rel.split("_"):
+                    if len(pt) >= 3:
+                        st = _simple_stem(pt)
+                        f[f"rstem:{st}"] = max(f.get(f"rstem:{st}", 0.0), prev * 0.9)
+            for idx_t, kw in enumerate(s.type_keywords[:8]):
+                st = _simple_stem(kw)
+                if len(st) >= 3:
+                    w = 1.1 / (1.0 + 0.25 * idx_t)
+                    f[f"type:{st}"] = max(f.get(f"type:{st}", 0.0), w)
+            for act, prev in s.expected_actions[:6]:
+                f[f"act:{_simple_stem(act)}"] = prev * 0.8
+            for feat_key in f:
+                if feat_key not in vocab:
+                    vocab[feat_key] = len(vocab)
+            schema_feats.append(f)
+
+        dim = len(vocab)
+        if dim == 0:
+            return []
+
+        mat = np.zeros((n_s, dim), dtype=np.float32)
+        for i, f in enumerate(schema_feats):
+            for feat_key, w in f.items():
+                mat[i, vocab[feat_key]] = float(w)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-8, norms, 1.0)
+        mat = mat / norms
+
+        # Deterministic member-weighted farthest-first initialization
+        member_w = np.log1p(np.array([s.member_count for s in self.schemas], dtype=np.float32))
+        chosen = [int(np.argmax(member_w))]
+        while len(chosen) < k:
+            sims = mat @ mat[chosen].T
+            max_sim = sims.max(axis=1)
+            scores = (1.0 - max_sim) * member_w
+            for c in chosen:
+                scores[c] = -1.0
+            nxt = int(np.argmax(scores))
+            if scores[nxt] <= 0.0:
+                break
+            chosen.append(nxt)
+
+        centers = mat[chosen].copy()
+        labels = np.zeros(n_s, dtype=np.int32)
+        for _ in range(max_iters):
+            sims = mat @ centers.T
+            new_labels = np.argmax(sims, axis=1).astype(np.int32)
+            if np.array_equal(new_labels, labels):
+                break
+            labels = new_labels
+            for ci in range(centers.shape[0]):
+                idx_m = np.flatnonzero(labels == ci)
+                if idx_m.size > 0:
+                    cvec = mat[idx_m].mean(axis=0)
+                    cn = float(np.linalg.norm(cvec))
+                    if cn > 1e-8:
+                        centers[ci] = cvec / cn
+
+        supers: list[SuperSchema] = []
+        for ci in range(centers.shape[0]):
+            idx_m = np.flatnonzero(labels == ci)
+            if idx_m.size == 0:
+                continue
+            children = [self.schemas[i] for i in idx_m.tolist()]
+            children.sort(key=lambda s: -s.member_count)
+            total_m = sum(s.member_count for s in children)
+            rel_agg: Counter[str] = Counter()
+            kw_agg: Counter[str] = Counter()
+            for ch in children:
+                for r, p in ch.expected_relations[:6]:
+                    rel_agg[r] += p
+                for kw in ch.type_keywords[:4]:
+                    kw_agg[kw] += 1
+            n_ch = max(1, len(children))
+            shared_rels = [(r, round(val / n_ch, 3)) for r, val in rel_agg.most_common(6)]
+            shared_kws = [w for w, _ in kw_agg.most_common(6)]
+            coh = float((mat[idx_m] @ centers[ci]).mean())
+            head_lbl = " / ".join(w.replace("_", " ").title() for w in shared_kws[:3])
+            if not head_lbl:
+                head_lbl = " / ".join(ch.name.split("(")[0].strip() for ch in children[:2])
+            sid = f"super_l3_{ci:02d}"
+            sdr_toks = [f"rel:{r}" for r, _ in shared_rels] + [f"type:{_simple_stem(w)}" for w in shared_kws]
+            supers.append(
+                SuperSchema(
+                    super_id=sid,
+                    level=3,
+                    name=f"L3: {head_lbl}",
+                    child_schema_ids=[ch.schema_id for ch in children],
+                    shared_relations=shared_rels,
+                    shared_type_keywords=shared_kws,
+                    total_members=total_m,
+                    coherence=round(coh, 4),
+                    prototype_sdr=_encode_schema_sdr(sdr_toks),
+                )
+            )
+
+        supers.sort(key=lambda sup: -sup.total_members)
+        self.super_schemas = supers
+        self.schema_to_super = {
+            cid: sup.super_id for sup in supers for cid in sup.child_schema_ids
+        }
+        self.metadata["num_super_schemas_l3"] = len(supers)
+        return supers
+
+    def super_schema_of(self, schema_id: str) -> SuperSchema | None:
+        sup_id = self.schema_to_super.get(schema_id)
+        if not sup_id:
+            return None
+        for sup in self.super_schemas:
+            if sup.super_id == sup_id:
+                return sup
+        return None
+
+    def concept_hierarchy(self, store: Any, cid: str) -> dict[str, Any]:
+        """Return the full 3-level cortical abstraction path (L1 Concept -> L2 Schema -> L3 Super-Schema)."""
+        inferred = self.infer_schema(store, cid)
+        if inferred is None:
+            return {"concept": cid, "level2_schema": None, "level3_super_schema": None}
+        l2, conf, method = inferred
+        l3 = self.super_schema_of(l2.schema_id)
+        return {
+            "concept": cid,
+            "level2_schema": l2.name,
+            "level2_id": l2.schema_id,
+            "level2_confidence": conf,
+            "level2_method": method,
+            "level3_super_schema": l3.name if l3 else None,
+            "level3_id": l3.super_id if l3 else None,
+            "sibling_l2_schemas": (
+                [self.by_id[sid].name for sid in l3.child_schema_ids if sid in self.by_id][:6]
+                if l3
+                else []
+            ),
+        }
 
     def infer_schema(self, store: Any, cid: str) -> tuple[EntitySchema, float, str] | None:
         """Infer the best Level-2 Entity Schema for known OR brand-new novel concept ``cid`` (0 LLM)."""

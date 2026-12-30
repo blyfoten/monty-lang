@@ -159,9 +159,10 @@
       <div class="kpi green"><div class="k-lbl">Concepts in LTM</div><div class="k-val" id="kpiConcepts">—</div></div>
       <div class="kpi"><div class="k-lbl">Associative Synapses</div><div class="k-val" id="kpiSynapses">—</div></div>
       <div class="kpi"><div class="k-lbl">Typed + IS-A Synapses</div><div class="k-val" id="kpiTyped">—</div></div>
-      <div class="kpi purple"><div class="k-lbl">L2 Entity Schemas</div><div class="k-val" id="kpiSchemas">—</div></div>
+      <div class="kpi purple"><div class="k-lbl">L2 → L3 Schemas</div><div class="k-val" id="kpiSchemas">—</div></div>
       <div class="kpi cyan"><div class="k-lbl">Grid-Cell Frames</div><div class="k-val" id="kpiGridFrames">—</div></div>
       <div class="kpi cyan"><div class="k-lbl">Grid-Anchored Concepts</div><div class="k-val" id="kpiGridConcepts">—</div></div>
+      <div class="kpi purple"><div class="k-lbl">Stage 4 Nested / Pred Sleep</div><div class="k-val" id="kpiUnlocks" style="font-size:13px;line-height:1.4;">—</div></div>
       <div class="kpi green"><div class="k-lbl">LLM Chat Calls</div><div class="k-val" id="kpiLlm">0</div></div>
       <div class="kpi amber"><div class="k-lbl">Tab 7 Teacher Only</div><div class="k-val" id="kpiTeacher" style="font-size:12px;line-height:1.4;">—</div></div>
     </div>
@@ -605,9 +606,14 @@ fetch('/api/state').then(r => r.json()).then(st => {
   document.getElementById('kpiConcepts').textContent = fmt(st.concepts_count);
   document.getElementById('kpiSynapses').textContent = fmt(st.synapses_count);
   document.getElementById('kpiTyped').textContent = fmt(st.typed_synapses_count);
-  document.getElementById('kpiSchemas').textContent = fmt(st.entity_schemas_count);
+  document.getElementById('kpiSchemas').textContent =
+    `${fmt(st.entity_schemas_count)} → ${fmt(st.super_schemas_count || 0)} L3`;
   document.getElementById('kpiGridFrames').textContent = fmt(st.grid_frames_count);
   document.getElementById('kpiGridConcepts').textContent = fmt(st.grid_anchored_concepts);
+  const ps = st.predictive_sleep;
+  const psTxt = ps ? `+${ps.top1_gain_pts}pts sleep` : 'ready';
+  document.getElementById('kpiUnlocks').textContent =
+    `${fmt(st.nested_propositions_count || 0)} nested · ${psTxt}`;
   document.getElementById('kpiLlm').textContent = fmt(st.llm_chat_calls);
   document.getElementById('kpiTeacher').textContent = st.teacher_available ? st.teacher_model : 'Offline';
   document.getElementById('tblGridSummary').textContent =

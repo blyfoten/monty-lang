@@ -51,6 +51,8 @@ from monty_lang.learning.cortical_reader import (
 )
 from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
+from monty_lang.learning.nested_frames import NestedPropositionStore
+from monty_lang.learning.predictive_sleep import PredictiveSleepModel
 from monty_lang.learning.sleep import SleepConsolidator
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.llm_bridge.config import LLMBridgeConfig
@@ -416,7 +418,10 @@ class PlaygroundSession:
         schemas = [s.to_summary_dict() for s in self.brain.schemas.values()]
         ent_idx = EntitySchemaIndex.from_store(store)
         ent_schemas = ent_idx.schemas if ent_idx is not None else []
+        super_schemas = ent_idx.super_schemas if ent_idx is not None else []
         grid_mem = CorticalGridMemory.from_store(store)
+        nested_st = NestedPropositionStore.from_store(store)
+        pred_sleep = PredictiveSleepModel.from_store(store)
         return {
             "brain_path": self.brain_path,
             "available_brains": _discover_brain_files(self.runs_root),
@@ -450,6 +455,9 @@ class PlaygroundSession:
             "schemas_count": len(schemas),
             "schemas": schemas,
             "entity_schemas_count": len(ent_schemas),
+            "super_schemas_count": len(super_schemas),
+            "nested_propositions_count": len(nested_st.propositions),
+            "predictive_sleep": pred_sleep.metadata if pred_sleep is not None else None,
             "entity_schemas": [
                 {
                     "schema_id": s.schema_id,

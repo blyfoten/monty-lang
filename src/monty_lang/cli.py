@@ -2614,5 +2614,87 @@ def mine_grid_frames_cmd(
     console.print(t)
 
 
+@app.command("abstraction-proof")
+def abstraction_proof_cmd(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory (e.g. runs/brains/simplewiki-prose-full)."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the 3-Unlock Deeper Abstraction Proof report."),
+    ] = Path("runs/abstraction_unlocks_proof_report.json"),
+) -> None:
+    """Run all 3 falsifiable Abstraction Unlock Proofs on a brain (0 LLM, 0 SymPy)."""
+    from monty_lang.eval.abstraction_unlocks_proof import run_abstraction_unlocks_proof
+    from monty_lang.storage import CorticalStore
+
+    store = CorticalStore(store_dir)
+    try:
+        rep = run_abstraction_unlocks_proof(store, persist_to_store=True)
+    finally:
+        store.close()
+
+    u1 = rep.unlock1_nested_frames
+    u2 = rep.unlock2_recursive_hierarchy
+    u3 = rep.unlock3_predictive_sleep
+    console.rule("[bold cyan]Falsifiable Proof: 3 Deeper Abstraction Unlocks (0 LLM, 0 SymPy)")
+    t = Table(title=f"Abstraction Unlocks on {store_dir}")
+    t.add_column("Unlock")
+    t.add_column("Result")
+    t.add_column("Measured Evidence")
+    for title, ok, ev in (
+        (
+            "1. Nested EventFrames (65k SDR)",
+            u1["passed"],
+            (
+                f"{u1['propositions_bound']} bound, min_SDR={u1['min_65k_sdr_unbinding_containment']}, "
+                f"2-hop='{u1['two_hop_chain_effect']}', UNLESS_blocked={u1['unless_guard_suppressed']}"
+            ),
+        ),
+        (
+            "2. Recursive Level-N & Depth-3 Grid",
+            u2["passed"],
+            (
+                f"{u2['level2_schemas']} L2 -> {u2['level3_super_schemas']} L3 Super-Schemas; "
+                f"Depth-3 power={u2['power_unseen_passed']}; coupled velocity={u2['coupled_velocity_rate']['quotient_steps']}"
+            ),
+        ),
+        (
+            "3. Predictive Sleep (Tactile Walls)",
+            u3["passed"],
+            (
+                f"Held-out ({u3['heldout_test_facts']} unseen facts): "
+                f"Top-1 {u3['before_sleep']['top1_acc']*100:.1f}% -> {u3['after_sleep']['top1_acc']*100:.1f}% "
+                f"({u3['top1_gain_pts']:+.1f} pts), MRR {u3['before_sleep']['mrr']:.3f} -> {u3['after_sleep']['mrr']:.3f}"
+            ),
+        ),
+    ):
+        badge = "[bold green]PASS[/bold green]" if ok else "[bold red]FAIL[/bold red]"
+        t.add_row(title, badge, ev)
+    console.print(t)
+
+    if u2.get("top_super_schemas"):
+        console.print("\n[bold]Level-3 Super-Schemas Crystallized (0 LLM):[/bold]")
+        for s in u2["top_super_schemas"][:8]:
+            console.print(f"  - {s['name']} ({s['children']} L2 schemas, {s['members']:,} members, coh={s['coherence']})")
+
+    if u3.get("sample_predictions"):
+        console.print("\n[bold]Held-Out Unseen Entities Fixed by Predictive Sleep (Before -> After):[/bold]")
+        for sp in u3["sample_predictions"][:5]:
+            console.print(
+                f"  - {sp['entity']}.{sp['masked_relation']}: "
+                f"[red]{sp['before_sleep']}[/red] -> [green]{sp['after_sleep']}[/green] (gold={sp['gold']})"
+            )
+
+    console.print(
+        f"\n[bold]OVERALL 3-UNLOCK ABSTRACTION PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'} "
+        f"({rep.elapsed_seconds:.2f}s, 0 LLM calls)"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
 if __name__ == "__main__":
     app()

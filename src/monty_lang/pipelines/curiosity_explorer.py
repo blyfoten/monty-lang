@@ -474,7 +474,7 @@ class CuriosityExplorer:
             for tgt in targets[:4]:
                 if (is_pos_causal or is_neg_causal) and (src, tgt) not in seen_causal:
                     pol = 1 if is_pos_causal else -1
-                    if rev.negated:
+                    if getattr(rev, "polarity", 1) < 0:
                         pol = -pol
                     seen_causal.add((src, tgt))
                     causal_edges.append(

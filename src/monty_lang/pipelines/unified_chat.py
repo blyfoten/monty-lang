@@ -56,6 +56,10 @@ from monty_lang.learning.dialogue_agency import (
     TurnEvidenceSignals,
 )
 from monty_lang.learning.entity_schemas import EntitySchemaIndex
+from monty_lang.learning.nested_frames import (
+    NestedPropositionStore,
+    extract_nested_propositions,
+)
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
 
@@ -70,6 +74,7 @@ CognitiveOrgan = Literal[
     "multihop_reason",
     "tactile_check",
     "grid_reference_frame",
+    "nested_proposition",
     "sympy_solver",
     "auto_curiosity_learn",
     "honest_unknown",
@@ -201,6 +206,7 @@ class UnifiedMontyChat:
         self._last_decision: PolicyDecision | None = None
         self.entity_schemas: EntitySchemaIndex | None = EntitySchemaIndex.from_store(self.brain.store)
         self.grid_memory: CorticalGridMemory = CorticalGridMemory.from_store(self.brain.store)
+        self.nested_store: NestedPropositionStore = NestedPropositionStore.from_store(self.brain.store)
         self.working_memory = WorkingMemory()
         self.facts_taught_since_sleep: int = 0
         self.reset_conversation()
@@ -439,7 +445,7 @@ class UnifiedMontyChat:
             percept = follow_up(self.brain, percept, stm)
         self._percept = percept
 
-        # Direct imperative teaching & cortical grid-cell reference frame rules/queries
+        # Direct imperative teaching & cortical grid-cell / nested-proposition rules & queries
         grid_taught = self._try_grid_frame_teach(clean, raw_mode)
         if grid_taught is not None:
             self._last_decision = self.agency.select_action(
@@ -448,6 +454,14 @@ class UnifiedMontyChat:
                 apply_drives=False,
             )
             return grid_taught
+        nested_taught = self._try_nested_proposition_teach(clean, raw_mode)
+        if nested_taught is not None:
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                allowed_actions=("ANSWER",),
+                apply_drives=False,
+            )
+            return nested_taught
         if percept.action == "teach":
             self.agency.drives.on_novel_memory(0.22)
             self._last_decision = self.agency.select_action(
@@ -465,6 +479,14 @@ class UnifiedMontyChat:
                 apply_drives=False,
             )
             return grid_ans
+        nested_ans = self._try_nested_proposition_query(clean, raw_mode)
+        if nested_ans is not None:
+            self._last_decision = self.agency.select_action(
+                TurnEvidenceSignals(clear_memory_score=1.0, can_sleep=False),
+                allowed_actions=("ANSWER",),
+                apply_drives=False,
+            )
+            return nested_ans
         equation = extract_equation(clean)
         if equation and self.solve_fn is not None:
             solved = self._solve(clean, *equation, raw_mode)
@@ -748,10 +770,13 @@ class UnifiedMontyChat:
             "*": "multiply",
             "×": "multiply",
             "times": "multiply",
+            "^": "power",
+            "**": "power",
+            "pow": "power",
         }
         bin_matches: list[tuple[str, str, str]] = [
             (m.group(1), m.group(2), m.group(3))
-            for m in re.finditer(r"\b([a-z0-9_]+)\s*(\+|\-|\*|×)\s*([a-z0-9_]+)\b", low)
+            for m in re.finditer(r"\b([a-z0-9_]+)\s*(\*\*|\^|\+|\-|\*|×)\s*([a-z0-9_]+)\b", low)
         ] + [
             (m.group(1), m.group(2), m.group(3))
             for m in re.finditer(r"\b([a-z0-9_]+)\s+([a-z][a-z0-9_]{2,15})\s+([a-z0-9_]+)\b", low)
@@ -849,6 +874,145 @@ class UnifiedMontyChat:
                         f"Grid Distance ({fr.name})",
                         {"frame_name": fr.name, "src": src_lbl, "dst": dst_lbl, "distance_steps": dist},
                     )
+
+        return None
+
+    def _try_nested_proposition_teach(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
+        """Bind multi-clause conditional/epistemic/rule sentences into Stage 4 Nested EventFrames (0 LLM)."""
+        import re
+
+        if text.strip().endswith("?"):
+            return None
+        low = text.strip().lower()
+        # Require explicit teaching prefix OR a higher-order subordinator (if/when/until/unless/because/that)
+        has_teach_prefix = bool(re.match(r"^(?:please\s+)?(?:remember|learn|note)\s+(?:that\s+)?", low))
+        has_subord = bool(
+            re.search(
+                r"\b(?:if\s+.+(?:,|then)|when|until|unless|because|although|"
+                r"(?:prove[ds]?|believe[ds]?|show(?:ed|s|n)?|know[ns]?|knew|claim(?:ed|s)?|discover(?:ed|s)?)\s+that)\b",
+                low,
+            )
+        )
+        if not (has_teach_prefix and has_subord):
+            return None
+
+        props = extract_nested_propositions(text, grammar=self.grammar)
+        if not props:
+            return None
+        added = self.nested_store.add(props)
+        self.nested_store.save_to_store(self.brain.store)
+        rendered = "; ".join(p.render() for p in props)
+        unbind_checks = [p.verify_sdr_unbinding(self.nested_store.role_table) for p in props]
+        reply = (
+            f"[Stage 4 Nested EventFrame · 65k-bit Role Binding, 0 LLM] Bound +{added} nested proposition(s): "
+            f"{rendered}."
+        )
+        return self._answer(
+            text,
+            reply,
+            "nested_proposition",
+            raw_mode,
+            f"Nested EventFrame Bound (+{added})",
+            {
+                "propositions": [p.to_dict() for p in props],
+                "sdr_unbinding": unbind_checks,
+            },
+        )
+
+    def _try_nested_proposition_query(self, text: str, raw_mode: bool) -> ChatTurnResult | None:
+        """Evaluate conditional forward-chaining, UNLESS guards, WHEN/UNTIL, and THAT unbinding (0 LLM)."""
+        import re
+
+        if not self.nested_store.propositions:
+            return None
+        clean = text.strip().rstrip("?!.")
+        low = clean.lower()
+
+        # 1. Conditional query: "What happens if X [and Y]?"
+        m_if = re.search(r"\bif\s+(.+)$", clean, flags=re.IGNORECASE)
+        if m_if and any(w in low for w in ("what", "happen", "occur", "result", "does", "will")):
+            cond_body = m_if.group(1).strip()
+            cond_part, ctx_part = cond_body, ""
+            if " and " in cond_body.lower():
+                parts = re.split(r"\s+and\s+", cond_body, maxsplit=1, flags=re.IGNORECASE)
+                cond_part, ctx_part = parts[0].strip(), parts[1].strip()
+            res = self.nested_store.forward_chain_if(
+                cond_part,
+                active_context_text=ctx_part,
+                grammar=self.grammar,
+            )
+            if res["found"]:
+                if res["suppressed"]:
+                    reply = (
+                        f"[Stage 4 Nested EventFrame · UNLESS Guard Active, 0 LLM] "
+                        f"Effect suppressed because [{res['blocked_by']}] holds."
+                    )
+                else:
+                    steps_str = " ⇒ ".join(
+                        [res["chain"][0]["condition"], *[c["effect"] for c in res["chain"]]]
+                    )
+                    unless_notes = [c["unless"] for c in res["chain"] if c.get("unless")]
+                    caveat = f" (unless [{'; '.join(unless_notes)}])" if unless_notes else ""
+                    reply = (
+                        f"[Stage 4 Nested EventFrame · {res['hops']}-Hop Forward Chain, 0 LLM] "
+                        f"{steps_str}{caveat}."
+                    )
+                return self._answer(
+                    text,
+                    reply,
+                    "nested_proposition",
+                    raw_mode,
+                    f"Nested Conditional ({res['hops']} hop)",
+                    {"nested_eval": res},
+                )
+
+        # 2. Epistemic THAT content unbinding: "What did Galileo prove?"
+        m_that = re.match(
+            r"^(?:what\s+(?:did|does|do)\s+(.+?)\s+(prove|believe|show|know|state|claim|discover|predict|mean))\b",
+            low,
+        )
+        if m_that:
+            ans = self.nested_store.query_epistemic_content(
+                f"{m_that.group(1)} {m_that.group(2)}",
+                action_hint=m_that.group(2),
+            )
+            if ans is not None:
+                reply = (
+                    f"[Stage 4 Nested EventFrame · Unbound THAT Content, 0 LLM] "
+                    f"{ans['outer']} THAT [{ans['content']}]."
+                )
+                return self._answer(
+                    text,
+                    reply,
+                    "nested_proposition",
+                    raw_mode,
+                    "Nested Epistemic Unbinding",
+                    {"nested_content": ans},
+                )
+
+        # 3. Mechanism WHEN / UNTIL unbinding: "When does recursion happen?" / "What stops recursion?"
+        if re.match(r"^(?:when\b|why\b|until\s+when\b|what\s+stops?\b)", low):
+            ans_w = self.nested_store.query_when_until(clean)
+            if ans_w is not None:
+                if low.startswith(("until", "what stop")) and ans_w.get("guard"):
+                    reply = (
+                        f"[Stage 4 Nested EventFrame · Unbound {ans_w['guard_kind']} Guard, 0 LLM] "
+                        f"[{ans_w['outer']}] {ans_w['guard_kind']} [{ans_w['guard']}]."
+                    )
+                else:
+                    guard_txt = f" {ans_w['guard_kind']} [{ans_w['guard']}]" if ans_w.get("guard") else ""
+                    reply = (
+                        f"[Stage 4 Nested EventFrame · Unbound {ans_w['relation']}, 0 LLM] "
+                        f"[{ans_w['outer']}] {ans_w['relation']} [{ans_w['inner']}]{guard_txt}."
+                    )
+                return self._answer(
+                    text,
+                    reply,
+                    "nested_proposition",
+                    raw_mode,
+                    f"Nested {ans_w['relation']} Unbinding",
+                    {"nested_when": ans_w},
+                )
 
         return None
 

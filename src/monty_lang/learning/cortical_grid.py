@@ -156,6 +156,8 @@ class CorticalOperator:
     kind: OperatorKind
     axis: int = 0
     sub_operator: str = ""  # Used when kind == "iterative_repeat_subop"
+    init_label: str = ""  # Starting accumulator anchor (e.g. '0' for multiply, '1' for power)
+    recursion_depth: int = 1  # 1=base, 2=multiply(add), 3=power(multiply), ...
     verified_examples: int = 0
     tactile_walls_during_induction: int = 0
     grounded_from_english: bool = False
@@ -167,6 +169,8 @@ class CorticalOperator:
             "kind": self.kind,
             "axis": self.axis,
             "sub_operator": self.sub_operator,
+            "init_label": self.init_label,
+            "recursion_depth": self.recursion_depth,
             "verified_examples": self.verified_examples,
             "tactile_walls_during_induction": self.tactile_walls_during_induction,
             "grounded_from_english": self.grounded_from_english,
@@ -180,6 +184,8 @@ class CorticalOperator:
             kind=d["kind"],
             axis=int(d.get("axis", 0)),
             sub_operator=str(d.get("sub_operator", "")),
+            init_label=str(d.get("init_label", "")),
+            recursion_depth=int(d.get("recursion_depth", 1)),
             verified_examples=int(d.get("verified_examples", 0)),
             tactile_walls_during_induction=int(d.get("tactile_walls_during_induction", 0)),
             grounded_from_english=bool(d.get("grounded_from_english", False)),
@@ -498,8 +504,10 @@ class CorticalGridFrame:
         *,
         axis: int = 0,
         sub_operator: str = "",
+        init_label: str = "",
         max_steps: int = 256,
         record_visited: bool = False,
+        _depth: int = 0,
     ) -> ExecutionTrace:
         """Execute one generic domain-agnostic cortical reference-frame program (0 LLM)."""
         if self.origin_label is None:
@@ -575,14 +583,18 @@ class CorticalGridFrame:
             )
 
         if kind == "iterative_repeat_subop":
-            # Level-2 Hierarchical Composition: start acc = origin, apply learned sub_op(acc, A)
+            # Recursive Level-N Composition (depth 2=multiply, depth 3=power, ... up to depth 4!):
+            # Start acc = init_label (default origin), apply learned sub_op(acc, A) recursively
             # while stepping counter B backward until B == origin!
             sub_op = self.operators.get(sub_operator)
-            if sub_op is None or sub_op.kind == "iterative_repeat_subop":
+            if sub_op is None or _depth >= 4:
                 return ExecutionTrace(self.name, kind, (a_label, b_label), None, kind, 0)
-            acc_lbl: str | None = self.origin_label
+            start_acc = _norm_label(init_label) if init_label else self.origin_label
+            if not start_acc or start_acc not in self.label_to_state:
+                return ExecutionTrace(self.name, kind, (a_label, b_label), None, kind, 0)
+            acc_lbl: str | None = start_acc
             cur_b = b_st
-            visited = [self.origin_label] if record_visited else []
+            visited = [start_acc] if record_visited else []
             total_steps = 0
             outer_iters = 0
             while not is_same_grid_state(cur_b, origin_st) and outer_iters < max_steps:
@@ -593,8 +605,11 @@ class CorticalGridFrame:
                     acc_lbl,
                     a_label,
                     axis=sub_op.axis,
+                    sub_operator=sub_op.sub_operator,
+                    init_label=sub_op.init_label,
                     max_steps=max_steps,
                     record_visited=False,
+                    _depth=_depth + 1,
                 )
                 acc_lbl = sub_tr.output
                 total_steps += max(1, sub_tr.motor_steps)
@@ -608,7 +623,7 @@ class CorticalGridFrame:
                 operator=kind,
                 inputs=(a_label, b_label),
                 output=out_lbl,
-                operator_kind=f"{kind}({sub_operator})",
+                operator_kind=f"{kind}({sub_operator}, init={start_acc})",
                 motor_steps=total_steps,
                 visited_states=visited,
             )
@@ -621,52 +636,69 @@ class CorticalGridFrame:
         examples: list[tuple[str, str, str]],
         *,
         axis: int = 0,
-        preferred_candidates: list[tuple[OperatorKind, str]] | None = None,
+        preferred_candidates: list[tuple[OperatorKind, str]] | list[tuple[OperatorKind, str, str]] | None = None,
         rule_text: str = "",
     ) -> CorticalOperator | None:
-        """Induce a cortical operator purely by tactile trial-and-error over generic motor programs.
-
-        Tests candidate reference-frame programs on ``examples`` (``(a, b, expected_out)``).
-        Any mismatch hits a tactile wall and eliminates that hypothesis. Only a program
-        with **0 tactile walls across all examples** is crystallized into the column.
-        """
+        """Induce a cortical operator (arbitrary recursion depth!) purely by tactile trial-and-error."""
         if not examples:
             return None
 
-        # Candidate order: English-grounded hypotheses first (if any), then generic TBP primitives
-        candidates: list[tuple[OperatorKind, str]] = list(preferred_candidates or [])
-        base_cands: list[tuple[OperatorKind, str]] = [
-            ("compose_displacement", ""),
-            ("invert_displacement", ""),
-            ("iterative_dual_step", ""),
+        # Normalize preferred candidates to 3-tuples (kind, sub_op, init_label)
+        candidates: list[tuple[OperatorKind, str, str]] = []
+        for item in preferred_candidates or []:
+            if len(item) == 3:
+                candidates.append((item[0], item[1], item[2]))
+            else:
+                candidates.append((item[0], item[1], ""))
+
+        base_cands: list[tuple[OperatorKind, str, str]] = [
+            ("compose_displacement", "", ""),
+            ("invert_displacement", "", ""),
+            ("iterative_dual_step", "", ""),
         ]
-        # Hierarchical Level-2 composition over any already-learned Level-1 operators!
+        # Candidate starting anchors: origin (0) and step_fwd(origin) (1) for recursive Level-N ops!
+        init_anchors: list[str] = [""]
+        if self.origin_label is not None:
+            o_st = self.encode(self.origin_label)
+            if o_st is not None:
+                unit_lbl = self.decode(self.step_state(o_st, axis=axis, direction=+1))
+                if unit_lbl:
+                    init_anchors.append(unit_lbl)
+
+        # Recursive Level-N composition over ANY already-learned operator (depth 1 -> 2 -> 3 -> 4!)
         for existing_name, existing_op in self.operators.items():
-            if existing_name != op_name and existing_op.kind != "iterative_repeat_subop":
-                base_cands.append(("iterative_repeat_subop", existing_name))
+            if existing_name != op_name and existing_op.recursion_depth < 4:
+                for init_lbl in init_anchors:
+                    base_cands.append(("iterative_repeat_subop", existing_name, init_lbl))
 
         for cand in base_cands:
             if cand not in candidates:
                 candidates.append(cand)
 
+        pref_set = set(candidates[: len(preferred_candidates or [])])
         walls_hit = 0
-        for kind, sub_op in candidates:
+        for kind, sub_op, init_lbl in candidates:
             ok_all = True
             for a, b, want in examples:
-                tr = self._run_candidate_program(kind, a, b, axis=axis, sub_operator=sub_op)
+                tr = self._run_candidate_program(
+                    kind, a, b, axis=axis, sub_operator=sub_op, init_label=init_lbl
+                )
                 if tr.output != _norm_label(want):
                     ok_all = False
                     walls_hit += 1
                     break
             if ok_all:
+                parent_depth = self.operators[sub_op].recursion_depth if sub_op in self.operators else 0
                 op = CorticalOperator(
                     name=_norm_label(op_name),
                     kind=kind,
                     axis=axis,
                     sub_operator=sub_op,
+                    init_label=init_lbl,
+                    recursion_depth=(parent_depth + 1) if kind == "iterative_repeat_subop" else 1,
                     verified_examples=len(examples),
                     tactile_walls_during_induction=walls_hit,
-                    grounded_from_english=bool(preferred_candidates and (kind, sub_op) in preferred_candidates),
+                    grounded_from_english=(kind, sub_op, init_lbl) in pref_set,
                     rule_text=rule_text,
                 )
                 self.operators[op.name] = op
@@ -702,6 +734,7 @@ class CorticalGridFrame:
             b_label,
             axis=op.axis,
             sub_operator=op.sub_operator,
+            init_label=op.init_label,
             record_visited=record_visited,
         )
         tr.operator = op.name
@@ -883,19 +916,19 @@ def _ground_procedural_rule_from_events(
         if existing != op_name and re.search(rf"\b{re.escape(existing)}\b", low)
     ]
 
-    ranked: list[tuple[OperatorKind, str]] = []
+    # Optional explicit starting accumulator ("starting from 1" / "from 0")
+    m_init = re.search(r"\b(?:starting\s+from|from)\s+([a-z0-9_]+)\b", low)
+    init_lbl = _norm_label(m_init.group(1)) if m_init else ""
+
+    ranked: list[tuple[OperatorKind, str, str]] = []
     if has_repeat and referenced_subops:
         for sub in referenced_subops:
-            ranked.append(("iterative_repeat_subop", sub))
-    elif has_forward and has_backward:
-        # "step A forward and step B backward until B reaches origin"
-        ranked.append(("compose_displacement", ""))
-        ranked.append(("iterative_dual_step", ""))
-    elif has_forward and not has_backward:
-        ranked.append(("compose_displacement", ""))
-        ranked.append(("iterative_dual_step", ""))
+            ranked.append(("iterative_repeat_subop", sub, init_lbl))
+    elif has_forward:
+        ranked.append(("compose_displacement", "", ""))
+        ranked.append(("iterative_dual_step", "", ""))
     elif has_backward and not has_forward:
-        ranked.append(("invert_displacement", ""))
+        ranked.append(("invert_displacement", "", ""))
 
     return (op_name, ranked) if ranked else None
 
@@ -1086,13 +1119,16 @@ class CorticalGridMemory:
                     if op is not None:
                         out.operators_grounded.append(op.name)
                 elif ranked_hyps:
-                    top_kind, top_sub = ranked_hyps[0]
+                    top_kind, top_sub, top_init = ranked_hyps[0]
+                    parent_depth = frame.operators[top_sub].recursion_depth if top_sub in frame.operators else 0
                     frame.register_operator(
                         CorticalOperator(
                             name=op_name,
                             kind=top_kind,
                             axis=axis,
                             sub_operator=top_sub,
+                            init_label=top_init,
+                            recursion_depth=(parent_depth + 1) if top_kind == "iterative_repeat_subop" else 1,
                             grounded_from_english=True,
                             rule_text=sent,
                         )
@@ -1102,6 +1138,51 @@ class CorticalGridMemory:
         out.cycle_period_detected = frame.axis_periods[axis]
         self._invalidate_index()
         return out
+
+    def compute_coupled_rate(
+        self,
+        num_frame_name: str,
+        num_src: str,
+        num_dst: str,
+        den_frame_name: str,
+        den_src: str,
+        den_dst: str,
+    ) -> dict[str, Any]:
+        """Unlock 2: Couple two orthogonal Grid-Cell Frames into a derived rate (e.g. velocity = Δd / Δt).
+
+        Measures step displacements on each grid frame independently and computes the quotient &
+        remainder strictly via repeated reverse grid-cell stepping on the numerator frame — zero
+        Python ``/`` or SymPy!
+        """
+        f_num = self.frames.get(_norm_label(num_frame_name).replace(" ", "_")) or self.frames.get(num_frame_name)
+        f_den = self.frames.get(_norm_label(den_frame_name).replace(" ", "_")) or self.frames.get(den_frame_name)
+        if f_num is None or f_den is None:
+            return {"found": False, "error": "missing_frame"}
+        d_num = f_num.distance_steps(num_src, num_dst)
+        d_den = f_den.distance_steps(den_src, den_dst)
+        if d_num is None or d_den is None or d_den <= 0:
+            return {"found": False, "error": "invalid_displacement"}
+
+        # Compute quotient by repeated inverse motor stepping of size d_den on f_num!
+        cur_st = f_num.encode(num_dst)
+        src_st = f_num.encode(num_src)
+        assert cur_st is not None and src_st is not None
+        quotient = 0
+        remaining = d_num
+        while remaining >= d_den:
+            for _ in range(d_den):
+                cur_st = f_num.step_state(cur_st, axis=0, direction=-1)
+            quotient += 1
+            remaining -= d_den
+        return {
+            "found": True,
+            "numerator_frame": f_num.name,
+            "denominator_frame": f_den.name,
+            "delta_numerator": d_num,
+            "delta_denominator": d_den,
+            "quotient_steps": quotient,
+            "remainder_steps": remaining,
+        }
 
     def save_to_store(self, store: Any) -> None:
         payload = {k: fr.to_dict() for k, fr in self.frames.items()}
