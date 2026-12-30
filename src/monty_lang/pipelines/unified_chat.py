@@ -54,6 +54,7 @@ from monty_lang.learning.dialogue_agency import (
     PolicyDecision,
     TurnEvidenceSignals,
 )
+from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.naming import slugify as _slugify
 from monty_lang.pipelines.causal_skills import follow_up, reason
 
@@ -196,6 +197,7 @@ class UnifiedMontyChat:
         self._ortho_count: int = -1
         self.agency = ActiveDialoguePolicy.from_cortical_store(self.brain.store)
         self._last_decision: PolicyDecision | None = None
+        self.entity_schemas: EntitySchemaIndex | None = EntitySchemaIndex.from_store(self.brain.store)
         self.working_memory = WorkingMemory()
         self.facts_taught_since_sleep: int = 0
         self.reset_conversation()
@@ -691,13 +693,32 @@ class UnifiedMontyChat:
         links = ", ".join(
             f"{e['source']} --[{e['relation']}, {e['polarity']:+d}]--> {e['target']}" for e in edges
         )
+        schema_note = ""
+        schema_trace: dict[str, Any] | None = None
+        if self.entity_schemas is not None:
+            sc, missing = self.entity_schemas.missing_expected_slots(store, cid, top_k=5)
+            if sc is not None:
+                miss_names = [r.replace("_", " ") for r, _ in missing]
+                schema_trace = {
+                    "schema_id": sc.schema_id,
+                    "schema_name": sc.name,
+                    "missing_expected_slots": [r for r, _ in missing],
+                }
+                if miss_names:
+                    schema_note = (
+                        f" Matched Level-2 Schema '{sc.name}' — expected slots I can explore next: "
+                        + ", ".join(miss_names)
+                        + "."
+                    )
         reply = (
             f"Got it — committed to Monty's Long-Term Memory in 1 shot under '{cid}'"
             + (f" with causal link(s): {links}." if links else ".")
+            + schema_note
         )
         trace = {
             "concept_id": cid, "stored_fact": fact,
             "causal_edges_committed": read.edges_committed, "causal_edges_reinforced": read.edges_reinforced,
+            **({"entity_schema": schema_trace} if schema_trace is not None else {}),
         }
         note = f"1-Shot Learned ({len(read.edges_committed)} edges)"
         return self._answer(text, reply, "one_shot_teach", raw_mode, note, trace)
@@ -877,8 +898,13 @@ class UnifiedMontyChat:
             orig_forms = [text[t.start : t.end] for t in tokens]
             q_upos = self.grammar.predict_upos(orig_forms)
             _, _, q_clauses = self.grammar.parse_tokens(orig_forms)
+            _interrog_cop = {
+                "what", "who", "whom", "which", "where", "when", "why", "how",
+                "be", "is", "are", "was", "were", "been", "being", "do", "does", "did",
+            }
             for cl in q_clauses:
-                if cl.predicate_stem:
+                surf = orig_forms[cl.predicate_idx].lower() if 0 <= cl.predicate_idx < len(orig_forms) else ""
+                if cl.predicate_stem and surf not in _interrog_cop:
                     q_action_stems.add(cl.predicate_stem)
             for t, u in zip(tokens, q_upos):
                 if not t.text or not t.text[0].isalnum():
@@ -1718,13 +1744,30 @@ class UnifiedMontyChat:
                         )
                         self.agency.persist_to_cortical_store(self.brain.store)
                         attr_str = ", ".join(asked_attrs[:3])
+                        schema_check: dict[str, Any] | None = None
+                        mismatch_txt = ""
+                        if self.entity_schemas is not None:
+                            schema_check = self.entity_schemas.check_slot_compatibility(
+                                self.brain.store, anchor_cid, asked_attrs[0]
+                            )
+                            if schema_check.get("status") == "SCHEMA_MISMATCH":
+                                mismatch_txt = (
+                                    f" (Category check: '{anchor_cid.replace('_', ' ')}' matches schema "
+                                    f"'{schema_check['schema_name']}', whereas '{asked_attrs[0]}' typically "
+                                    f"belongs to '{schema_check['expected_by_schema']}'.)"
+                                )
                         self._socratic_roles = set()
                         self._attend(anchor_cid)
                         reply = (
                             f"[{anchor_cid} | {self._family(anchor_cid)}] I know '{anchor_cid.replace('_', ' ')}', "
-                            f"but I don't have a stored fact about '{attr_str}' for it in Long-Term Memory yet."
+                            f"but I don't have a stored fact about '{attr_str}' for it in Long-Term Memory yet.{mismatch_txt}"
                         )
-                        trace = {"status": "missing_attribute", "concept_id": anchor_cid, "asked_attributes": asked_attrs}
+                        trace = {
+                            "status": "missing_attribute",
+                            "concept_id": anchor_cid,
+                            "asked_attributes": asked_attrs,
+                            **({"schema_check": schema_check} if schema_check is not None else {}),
+                        }
                         return self._answer(
                             text,
                             reply,

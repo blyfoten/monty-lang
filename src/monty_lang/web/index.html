@@ -759,17 +759,18 @@ Later, polonium was isolated by her in the laboratory. She did not patent the ra
     <div id="tabExplore" class="tab-pane">
       <div class="card">
         <h3>
-          <span>Autonomous Curious Monty (Self-Directed Q&amp;A + Counterfactual Verification)</span>
+          <span>Autonomous Curious Monty (Self-Directed Q&amp;A + Level-2 Entity Schema Slots)</span>
+          <span class="badge badge-fam" id="teacherStatusBadge">Checking teacher...</span>
         </h3>
         <div class="muted" style="margin-bottom:8px;">
-          Give Monty a topic and a strict turn budget. Monty autonomously identifies frontier gaps, asks follow-up causal questions, double-checks tentative edges with flipped counterfactuals before locking them into LTM, prunes off-topic rabbit holes, takes micro-NREM naps, and commits verified knowledge straight into your live brain!
+          Give Monty a topic and a strict turn budget. If the entity matches one of Monty's unsupervised <b>Level-2 Entity Schemas</b> (e.g. Country, Author, City), Monty asks targeted questions strictly for its missing expected slots and parses tutor answers with its own <b>0-LLM Wernicke reader</b> into typed synapses. Otherwise it runs bounded causal exploration with counterfactual verification. <b>Chat stays strictly 0-LLM.</b>
         </div>
         <div class="row" style="margin-bottom:8px;">
           <span class="muted">Topics:</span>
+          <button class="sm" onclick="document.getElementById('expTopic').value='Marie Curie'">Marie Curie (Schema Slots)</button>
+          <button class="sm" onclick="document.getElementById('expTopic').value='Zorblaxia'">Zorblaxia (Novel Country)</button>
           <button class="sm" onclick="document.getElementById('expTopic').value='turbocharged internal combustion engine'">Turbocharged Engine</button>
-          <button class="sm" onclick="document.getElementById('expTopic').value='brushless electric motor'">Brushless Electric Motor</button>
           <button class="sm purple" onclick="document.getElementById('expTopic').value='brain motor control of vocal cords'">1. Vocal Cords</button>
-          <button class="sm purple" onclick="document.getElementById('expTopic').value='brain motor control of human hands'">2. Hands</button>
           <button class="sm green" onclick="document.getElementById('expTopic').value='brain motor control of human feet'">3. Feet (L2 Transfer!)</button>
         </div>
         <div class="row">
@@ -1015,6 +1016,20 @@ function renderState(st) {
   const btnBroca = document.getElementById('btnBroca');
   btnBroca.disabled = !st.voice_available;
   btnBroca.title = st.voice_available ? '' : 'The local backend is embedding-only: there is no LLM voice.';
+
+  const tBadge = document.getElementById('teacherStatusBadge');
+  if (tBadge) {
+    const l2Cnt = st.entity_schemas_count || 0;
+    if (st.teacher_available) {
+      tBadge.textContent = `Teacher Ready: ${st.teacher_model} · ${l2Cnt} L2 Schemas · Chat 0 LLM`;
+      tBadge.style.color = '#6ee7b7';
+      tBadge.style.border = '1px solid var(--green)';
+    } else {
+      tBadge.textContent = `Offline (No Teacher LLM) · ${l2Cnt} L2 Schemas`;
+      tBadge.style.color = 'var(--muted)';
+      tBadge.style.border = '1px solid var(--border)';
+    }
+  }
 
   // Mode toggle
   document.getElementById('btnRaw').className = st.raw_mode ? 'active-raw' : '';
@@ -1942,17 +1957,21 @@ async function runCuriousExplore() {
     const xferBadge = rep.schema_transfer_used
       ? `<span class="badge" style="border:1px solid var(--purple);color:#d8b4fe;">LEVEL-2 SCHEMA TRANSFER (Saved ~${rep.turns_saved_estimate} turns!)</span>`
       : '';
+    const entSchemaBadge = rep.entity_schema_matched
+      ? `<span class="badge" style="border:1px solid #22d3ee;color:#67e8f9;">L2 ENTITY SCHEMA: ${esc(rep.entity_schema_matched)} (${esc((rep.entity_schema_slots_filled || []).join(', '))}) · 0-LLM Wernicke: ${rep.wernicke_clauses_parsed || 0} clauses</span>`
+      : '';
     document.getElementById('exploreSummary').innerHTML = `
       <div class="verdict CONFIRMED">
-        <b>Exploration Complete (${rep.turns_executed} turns on "${esc(rep.goal_topic)}")</b> ${xferBadge}
+        <b>Exploration Complete (${rep.turns_executed} turns on "${esc(rep.goal_topic)}")</b> ${entSchemaBadge} ${xferBadge}
         <div class="muted" style="font-family:var(--mono);margin-top:4px;">
-          New Concepts Learned: <b>${rep.new_concepts_learned.length}</b> |
-          Verified Signed Edges: <b>${rep.verified_edges_added}</b> |
-          Self-Contradictions Caught: <b>${rep.self_contradictions_caught}</b> |
-          Rabbit Holes Pruned: <b>${rep.rabbit_holes_pruned}</b> |
-          Level-2 Schemas: <b>${(rep.schemas_mined_after || []).length}</b>
+          Tutor: <b>${esc(rep.tutor_model || 'n/a')}</b> |
+          Stop: <b>${esc(rep.stop_reason || 'done')}</b> |
+          New Concepts: <b>${rep.new_concepts_learned.length}</b> |
+          Verified Edges: <b>${rep.verified_edges_added}</b> |
+          Contradictions Caught: <b>${rep.self_contradictions_caught}</b> |
+          L2 Entity Slots Filled: <b>${(rep.entity_schema_slots_filled || []).length}</b>
         </div>
-        <div style="margin-top:6px;font-size:12px;">All verified concepts, causal links &amp; induced Level-2 schemas are now live in <b>Chat with Monty</b> and <b>6. Read &amp; Multi-Hop</b>!</div>
+        <div style="margin-top:6px;font-size:12px;">All verified concepts, typed schema slots &amp; causal links are now live in <b>Chat with Monty</b> (0 LLM)!</div>
       </div>`;
 
     let schBoxHtml = '';
@@ -1988,6 +2007,7 @@ async function runCuriousExplore() {
     }
 
     const driveColor = {
+      entity_schema_slot: '#22d3ee',
       schema_slot_fill: '#c084fc',
       frontier_gap: '#38bdf8',
       causal_probe: '#a78bfa',

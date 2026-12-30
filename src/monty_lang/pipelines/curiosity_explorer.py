@@ -27,7 +27,12 @@ import numpy as np
 
 from monty_lang.learning.cortical_brain import CorticalBrain
 from monty_lang.learning.cortical_intent import Mention, Token, tokenize
+from monty_lang.learning.cortical_reader import (
+    CorticalGrammarModel,
+    CorticalReadingSession,
+)
 from monty_lang.learning.cortical_views import CausalEdge
+from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import _parse_json_list
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
 from monty_lang.naming import slugify as _slugify
@@ -38,6 +43,7 @@ _MAX_NAP_CONCEPTS = 50_000
 CuriosityDrive = Literal[
     "frontier_gap",
     "schema_slot_fill",
+    "entity_schema_slot",
     "causal_probe",
     "context_probe",
     "verify_counterfactual",
@@ -95,6 +101,9 @@ class ExplorationReport:
     schemas_mined_after: list[dict[str, Any]] = field(default_factory=list)
     stop_reason: str = "budget_reached"
     tutor_model: str = ""
+    entity_schema_matched: str = ""
+    entity_schema_slots_filled: list[str] = field(default_factory=list)
+    wernicke_clauses_parsed: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -110,6 +119,17 @@ def _mock_explore_answer(task: CuriosityTask, goal_topic: str) -> str:
     c = task.concept_id
     # Deterministic rich mini-domain for offline tests ("electric_motor" / generic topic)
     c_clean = c.replace("_", " ")
+    if task.drive == "entity_schema_slot" and task.secondary_id:
+        slot_clean = task.secondary_id.replace("_", " ")
+        mock_vals = {
+            "capital": "Valoria",
+            "currency": "Kronar",
+            "languages": "Valoric",
+            "birth_place": "Oakhaven",
+            "awards": "Golden Quill Prize",
+        }
+        val = mock_vals.get(task.secondary_id, "Valoria")
+        return f"The {slot_clean} of {c_clean.title()} is {val}."
     if task.drive == "schema_slot_fill" and task.hypothesis:
         slug = _slugify(goal_topic)
         slots = task.hypothesis.get("predicted_slots") or []
@@ -201,16 +221,22 @@ class CuriosityExplorer:
         *,
         tutor_bridge: LLMBridge | None = None,
         brain: CorticalBrain | None = None,
+        grammar: CorticalGrammarModel | None = None,
         relevance_threshold: float = 0.36,
         max_depth: int = 3,
         seed: int = 42,
     ) -> None:
         self.bridge = bridge
         # Separate Tutor LLM bridge lets forked Monty brains learn from DIFFERENT LLMs
-        # (e.g. gemini-helium vs gemini-3-flash-preview vs local Ollama) while sharing
-        # the EXACT same embedding bridge (self.bridge) so SDR coordinates stay aligned!
+        # (e.g. gemini-3.1-flash-lite) while sharing the EXACT same local embedding bridge!
         self.tutor_bridge = tutor_bridge or bridge
         self.brain = brain if brain is not None else CorticalBrain(bridge, seed=seed)
+        if grammar is not None:
+            self.grammar: CorticalGrammarModel | None = grammar
+        else:
+            default_g = CorticalGrammarModel.discover_default()
+            self.grammar = CorticalGrammarModel.load(default_g) if default_g is not None else None
+        self.entity_schemas: EntitySchemaIndex | None = EntitySchemaIndex.from_store(self.brain.store)
         self.relevance_threshold = relevance_threshold
         self.max_depth = max_depth
 
@@ -331,7 +357,15 @@ class CuriosityExplorer:
         c = task.concept_id.replace("_", " ")
         ctx_clean = context_hint.strip()
         topic_ref = f"{goal_topic} ({ctx_clean})" if ctx_clean else goal_topic
-        if task.drive == "schema_slot_fill" and task.hypothesis:
+        if task.drive == "entity_schema_slot" and task.secondary_id:
+            slot_clean = task.secondary_id.replace("_", " ")
+            sc_name = str((task.hypothesis or {}).get("schema_name", "entity"))
+            q = (
+                f"Schema-guided curiosity check for '{c}' (matched Level-2 Schema '{sc_name}'): "
+                f"my memory is missing its expected '{slot_clean}' attribute. "
+                f"What is the {slot_clean} of {c}? Answer concisely in 1-2 factual sentences naming the exact entity or value."
+            )
+        elif task.drive == "schema_slot_fill" and task.hypothesis:
             tmpl = str(task.hypothesis.get("template", ""))
             missing = [
                 f"[{s['slot_type']}] (analogous to {', '.join(s.get('analogies') or [])})"
@@ -483,11 +517,37 @@ class CuriosityExplorer:
         context_stored = False
 
         seed_id = _slugify(topic)
+        entity_schema_matched = ""
+        entity_schema_slots_filled: list[str] = []
+        wernicke_clauses_parsed = 0
 
-        # --- LEVEL-2 SCHEMA TRANSFER CHECK (0 LLM chat calls!) ---
+        # --- LEVEL-2 ENTITY SCHEMA SLOT CHECK (0 LLM!) ---
+        # If this entity already matches an unsupervised REM Level-2 Entity Schema (e.g. Country,
+        # City, Author, Landmark), queue targeted questions strictly for its missing expected slots!
+        entity_slot_tasks_queued = 0
+        if self.entity_schemas is not None and seed_id in self.brain.store:
+            sc_match, missing_slots = self.entity_schemas.missing_expected_slots(
+                self.brain.store, seed_id, top_k=min(3, max(1, budget - 1))
+            )
+            if sc_match is not None and missing_slots:
+                entity_schema_matched = sc_match.name
+                for slot_idx, (rel_name, prev) in enumerate(missing_slots):
+                    self._enqueue(
+                        CuriosityTask(
+                            priority=11.5 - 0.2 * slot_idx,
+                            drive="entity_schema_slot",
+                            concept_id=seed_id,
+                            secondary_id=rel_name,
+                            hypothesis={"schema_name": sc_match.name, "slot": rel_name, "prevalence": prev},
+                            depth=0,
+                        )
+                    )
+                    entity_slot_tasks_queued += 1
+
+        # --- LEVEL-2 CAUSAL SCHEMA TRANSFER CHECK (0 LLM chat calls!) ---
         # Before exploring blindly from scratch, check if Monty already induced a
         # higher-level Level-2 causal schema from related prior topics!
-        hyp = self.brain.propose_schema_hypothesis(anchor_text)
+        hyp = self.brain.propose_schema_hypothesis(anchor_text) if entity_slot_tasks_queued == 0 else None
         schema_transfer_used = False
         pre_llm_hypothesis: dict[str, Any] | None = None
         if hyp is not None and hyp.matched:
@@ -502,15 +562,18 @@ class CuriosityExplorer:
                     depth=0,
                 )
             )
-        else:
+        elif entity_slot_tasks_queued == 0:
             self._enqueue(
                 CuriosityTask(priority=10.0, drive="frontier_gap", concept_id=seed_id, depth=0)
             )
 
         for turn_idx in range(1, budget + 1):
-            # In schema-transfer mode, stop early once the filled hypothesis edges are verified!
+            # In schema-transfer or entity-schema-slot mode, stop early once queued slots finish!
             if schema_transfer_used and not self._queue and turn_idx > 1:
                 stop_reason = "schema_transfer_converged"
+                break
+            if entity_slot_tasks_queued > 0 and not self._queue and turn_idx > 1:
+                stop_reason = "entity_schema_slots_filled"
                 break
 
             # Dynamic Convergence Stopping (0 LLM!): stop early when verification debt is 0
@@ -562,7 +625,7 @@ class CuriosityExplorer:
             # Measure Monty's surprise (prediction error) BEFORE updating LTM
             pred_err = (
                 self.brain.prediction_error(task.concept_id, "define", answer)
-                if task.concept_id in self.brain.known_concepts
+                if task.concept_id in self.brain.store
                 else 1.0
             )
 
@@ -604,6 +667,53 @@ class CuriosityExplorer:
                     contradictions_caught += 1
                     turn_contra += 1
                     action_taken = f"REJECTED self-contradicting claim: {src} -> {tgt}"
+
+            elif task.drive == "entity_schema_slot" and task.secondary_id:
+                slot_rel = task.secondary_id
+                self._commit_concept(
+                    task.concept_id, role=slot_rel, text=answer, family=family_tag
+                )
+                entity_schema_slots_filled.append(slot_rel)
+                # Digest the tutor's answer through Monty's own Round-2 0-LLM Wernicke!
+                parsed_targets: list[str] = []
+                slot_words = set(slot_rel.split("_")) | {
+                    "the", "a", "an", "is", "are", "was", "were",
+                    "it", "its", "he", "she", "they", "which", "that", "who",
+                }
+                subj_words = set(task.concept_id.split("_"))
+                if self.grammar is not None:
+                    rsess = CorticalReadingSession(self.grammar)
+                    rsess.stm.observe(
+                        task.concept_id.replace("_", " "),
+                        upos="PROPN",
+                        role="AGENT",
+                        sentence_idx=-1,
+                    )
+                    revents = rsess.read_passage(answer)
+                    wernicke_clauses_parsed += len(revents)
+                    for rev in revents:
+                        for cand_span in (rev.patient, *(sp for _, sp in rev.obliques), rev.agent):
+                            c_slug = _slugify(cand_span)
+                            if not c_slug or c_slug == task.concept_id or c_slug == slot_rel:
+                                continue
+                            c_parts = set(c_slug.split("_"))
+                            if c_parts <= (slot_words | subj_words | {"of", "in", "for", "s"}):
+                                continue
+                            if c_slug not in parsed_targets:
+                                parsed_targets.append(c_slug)
+                # Commit calibrated typed synapses for targets that exist (or create them cleanly)
+                typed_added: list[str] = []
+                for tgt_slug in parsed_targets[:3]:
+                    if tgt_slug not in self.brain.store:
+                        self._commit_concept(tgt_slug, role="identity", text=f"Related {slot_rel.replace('_', ' ')} of {task.concept_id.replace('_', ' ')}.", family=family_tag)
+                        turn_new.append(tgt_slug)
+                        new_concepts_total.append(tgt_slug)
+                    self.brain.store.add_typed_synapses([(task.concept_id, slot_rel, tgt_slug, 0.92, 1)])
+                    typed_added.append(tgt_slug)
+                action_taken = (
+                    f"Filled Level-2 Schema slot '{task.concept_id}.{slot_rel}' via 0-LLM Wernicke "
+                    + (f"-> typed synapse(s): {', '.join(typed_added)}" if typed_added else "(stored in LTM)")
+                )
 
             elif task.drive == "context_probe":
                 self._commit_concept(
@@ -843,16 +953,20 @@ class CuriosityExplorer:
                 self.brain.run_nrem_sleep()
                 nrem_naps += 1
 
-        # Final consolidation nap + 0-LLM REM Schema Mining!
+        # Final consolidation nap + 0-LLM REM Schema Mining (only when causal edges were added)!
         if 4 <= self.brain.num_concepts <= _MAX_NAP_CONCEPTS:
             self.brain.run_nrem_sleep()
             nrem_naps += 1
-        schemas_after = self.brain.run_rem_schema_mining()
+        schemas_after = (
+            self.brain.run_rem_schema_mining()
+            if verified_added > 0
+            else [s.to_summary_dict() for s in self.brain.schemas.values()]
+        )
 
         if save_path is not None:
             self.brain.save(save_path)
 
-        chains = self._discover_new_multihop_chains()
+        chains = self._discover_new_multihop_chains() if verified_added > 0 else []
         turns_saved = (
             max(0, budget - len(turn_logs))
             if (schema_transfer_used or stop_reason.startswith("converged_"))
@@ -878,4 +992,7 @@ class CuriosityExplorer:
             schemas_mined_after=schemas_after,
             stop_reason=stop_reason,
             tutor_model=tutor_model_name,
+            entity_schema_matched=entity_schema_matched,
+            entity_schema_slots_filled=entity_schema_slots_filled,
+            wernicke_clauses_parsed=wernicke_clauses_parsed,
         )

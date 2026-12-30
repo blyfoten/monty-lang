@@ -1049,6 +1049,16 @@ def playground(
         Path | None,
         typer.Option(help="Initial brain directory; auto-discovers runs/ if omitted."),
     ] = None,
+    teacher_backend: Annotated[
+        str,
+        typer.Option(
+            help="Optional decoupled Teacher LLM backend for Tab 7 Curious Explorer only: auto, vertex, gemini, openai_compat, mock, or none. Chat stays 0-LLM."
+        ),
+    ] = "auto",
+    teacher_model: Annotated[
+        str,
+        typer.Option(help="Teacher LLM model for Tab 7 Curious Explorer (default: gemini-3.1-flash-lite)."),
+    ] = "gemini-3.1-flash-lite",
     understanding: Annotated[
         bool,
         typer.Option(help="Auto-load the swarm-fused causal + REM schema brain on first chat."),
@@ -1057,6 +1067,8 @@ def playground(
     port: Annotated[int, typer.Option(help="HTTP port.")] = 8765,
 ) -> None:
     """Launch the local Monty Glass-Box Web Playground in your browser."""
+    from monty_lang.llm_bridge.config import default_gcp_project
+
     cfg = LLMBridgeConfig(
         backend=backend,
         project=project,
@@ -1066,8 +1078,35 @@ def playground(
         embedding_dim=256,
         base_url=base_url,
     )
+    tb = teacher_backend.strip().lower()
+    teacher_cfg: LLMBridgeConfig | None = None
+    if tb == "auto":
+        if cfg.is_local:
+            gcp_proj = project or default_gcp_project()
+            if gcp_proj:
+                teacher_cfg = LLMBridgeConfig(
+                    backend="vertex",
+                    project=gcp_proj,
+                    location=location,
+                    chat_model=teacher_model,
+                    embedding_dim=256,
+                )
+    elif tb not in ("none", "off", ""):
+        teacher_cfg = LLMBridgeConfig(
+            backend=tb,  # type: ignore[arg-type]
+            project=project,
+            location=location,
+            chat_model=teacher_model,
+            embedding_dim=256,
+            base_url=base_url,
+        )
     try:
-        session = PlaygroundSession(cfg, initial_brain=brain, auto_load_understanding=understanding)
+        session = PlaygroundSession(
+            cfg,
+            teacher_cfg=teacher_cfg,
+            initial_brain=brain,
+            auto_load_understanding=understanding,
+        )
     except (LocalEncoderUnavailableError, IncompatibleBrainError, StorageError, ValueError) as exc:
         console.print(f"[red]Cannot start playground:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -1077,13 +1116,19 @@ def playground(
     console.print(
         f"URL: [bold cyan]http://{host}:{port}[/bold cyan]\n"
         f"Loaded Brain: [bold]{st['brain_path'] or '(fresh in-memory)'}[/bold] "
-        f"({st['concepts_count']} concepts, {st['novel_count']} novel, {st['num_lms']} LMs, d={st['embedding_dim']})\n"
+        f"({st['concepts_count']} concepts, {st['novel_count']} novel, "
+        f"{st['entity_schemas_count']} L2 entity schemas, {st['num_lms']} LMs, d={st['embedding_dim']})\n"
         f"Default Mode: [bold green]RAW MONTY (0 LLM Chat Calls)[/bold green] — press Ctrl+C to stop."
     )
     if st["local_encoder"]:
         console.print(
             f"Embeddings: [bold green]100% offline local encoder[/bold green] "
             f"({st['local_encoder']['name']}, 0 cloud calls)"
+        )
+    if st["teacher_available"]:
+        console.print(
+            f"Curious Explorer Teacher (Tab 7 only): [bold cyan]{st['teacher_model']}[/bold cyan] "
+            "(Chat remains strictly 0-LLM)"
         )
     try:
         server.serve_forever()
@@ -2318,6 +2363,102 @@ def tutor_proof(
 
     console.print(
         f"\n[bold]OVERALL TUTOR DISTILLATION PROOF:[/bold] "
+        f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(rep.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+@app.command("mine-schemas")
+def mine_schemas_cmd(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory (e.g. runs/brains/simplewiki-prose-full)."),
+    ],
+    wordnet_xml: Annotated[
+        Path | None,
+        typer.Option(help="Optional English WordNet XML (.xml.gz) to ingest IS-A hypernyms first."),
+    ] = Path("runs/corpora/english-wordnet-2024.xml.gz"),
+    k_clusters: Annotated[int, typer.Option(help="Target number of unsupervised REM Entity Schemas.")] = 36,
+) -> None:
+    """Ingest WordNet IS-A hypernyms and mine unsupervised REM Level-2 Entity Schemas (0 LLM)."""
+    from monty_lang.learning.entity_schemas import (
+        ingest_wordnet_taxonomy,
+        mine_entity_schemas,
+    )
+    from monty_lang.storage import CorticalStore
+
+    store = CorticalStore(store_dir)
+    try:
+        if wordnet_xml is not None and wordnet_xml.exists():
+            wn = ingest_wordnet_taxonomy(store, wordnet_xml)
+            console.print(
+                f"[green]WordNet IS-A:[/green] committed [bold]{wn['is_a_edges_added']:,}[/bold] hypernym synapses "
+                f"(extracted {wn['hypernyms_extracted']:,} in {wn['elapsed_seconds']:.2f}s)"
+            )
+        idx = mine_entity_schemas(store, num_schemas=k_clusters)
+        idx.save_to_store(store)
+        console.print(
+            f"[green]REM Entity Schemas:[/green] crystallized [bold]{len(idx.schemas)}[/bold] Level-2 schemas "
+            f"covering [bold]{len(idx.concept_to_schema):,}[/bold] concepts "
+            f"(mean coherence={idx.metadata.get('mean_coherence', 0.0):.3f}, {idx.metadata.get('elapsed_seconds', 0.0):.2f}s)"
+        )
+        t = Table(title="Top Unsupervised Level-2 Entity Schemas (0 LLM)")
+        t.add_column("Schema")
+        t.add_column("Members", justify="right")
+        t.add_column("Expected Typed Slots")
+        for sc in idx.schemas[:15]:
+            t.add_row(
+                sc.name,
+                f"{sc.member_count:,}",
+                ", ".join(f"{r} ({p:.0%})" for r, p in sc.expected_relations[:5]),
+            )
+        console.print(t)
+    finally:
+        store.close()
+
+
+@app.command("schema-proof")
+def schema_proof_cmd(
+    store_dir: Annotated[
+        Path,
+        typer.Argument(help="CorticalStore brain directory with mined Level-2 Entity Schemas."),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option(help="JSON output path for the falsifiable Level-2 Schema Proof report."),
+    ] = Path("runs/schema_proof_report.json"),
+) -> None:
+    """Run the falsifiable 0-LLM Level-2 Entity Schema & Category-Mismatch Proof."""
+    from monty_lang.eval.schema_proof import run_schema_proof
+    from monty_lang.storage import CorticalStore
+
+    store = CorticalStore(store_dir)
+    try:
+        rep = run_schema_proof(store)
+    finally:
+        store.close()
+
+    console.rule("[bold cyan]Falsifiable Proof: Unsupervised REM Level-2 Entity Schemas (0 LLM)")
+    console.print(
+        f"Schemas: [bold]{rep.num_schemas}[/bold] | Covered: [bold]{rep.concepts_covered:,}[/bold] | "
+        f"Mean Coherence: [bold]{rep.mean_coherence:.4f}[/bold]"
+    )
+    for p in rep.zero_shot_probes:
+        badge = "[green]PASS[/green]" if p["passed"] else "[red]FAIL[/red]"
+        console.print(
+            f"  {badge} Zero-shot '{p['novel_concept']}' -> {p['inferred_schema']} "
+            f"(missing: {p['predicted_missing_slots'][:5]})"
+        )
+    for c in rep.sanity_checks:
+        badge = "[green]PASS[/green]" if c["passed"] else "[red]FAIL[/red]"
+        res = c.get("result") or {}
+        console.print(
+            f"  {badge} Sanity '{c['concept']}.{c['attribute']}' -> {res.get('status')} "
+            f"(schema={res.get('schema_name')})"
+        )
+    console.print(
+        f"\n[bold]OVERALL LEVEL-2 SCHEMA PROOF:[/bold] "
         f"{'[bold green]PASS[/bold green]' if rep.passed else '[bold red]FAIL[/bold red]'}"
     )
     output.parent.mkdir(parents=True, exist_ok=True)

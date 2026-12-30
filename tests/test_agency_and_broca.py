@@ -381,3 +381,125 @@ def test_round2_relative_pronouns_numbers_and_broca_tutor_enrichment(tmp_path: P
             "Tony Blair is a British politician who served as Prime Minister of the United Kingdom."
         )
         assert any(ev.action_stem == "serve" and "blair" in ev.agent.lower() for ev in evs)
+
+
+def _seed_two_archetype_brain(tmp_path: Path, backend: str = "mock") -> tuple[CorticalBrain, Path]:
+    """Create a synthetic brain with distinct Country and Author entity archetypes."""
+    from monty_lang.learning.entity_schemas import mine_entity_schemas
+
+    cfg = LLMBridgeConfig(backend=backend, embedding_dim=64)  # type: ignore[arg-type]
+    bridge = LLMBridge(cfg)
+    brain_dir = tmp_path / f"schema_brain_{backend}"
+    brain = CorticalBrain(bridge, path=brain_dir)
+    store = brain.store
+    with store.transaction():
+        store.upsert("country", description="A country is a sovereign state.", family="wikipedia")
+        store.upsert("writer", description="A writer is a person who writes books.", family="wikipedia")
+        for i, name in enumerate(("spain", "france", "italy", "japan", "brazil")):
+            cap = f"capital_{i}"
+            lang = f"lang_{i}"
+            cur = f"currency_{i}"
+            store.upsert(name, description=f"{name.title()} is a country in the world.", family="wikipedia")
+            store.upsert(cap, description=f"{cap} is a capital city.", family="wikipedia")
+            store.upsert(lang, description=f"{lang} is a language.", family="wikipedia")
+            store.upsert(cur, description=f"{cur} is a currency.", family="wikipedia")
+            store.add_typed_synapses(
+                [
+                    (name, "is_a", "country", 0.99, 1),
+                    (name, "capital", cap, 0.99, 1),
+                    (name, "languages", lang, 0.99, 1),
+                    (name, "currency", cur, 0.99, 1),
+                ]
+            )
+        for i, name in enumerate(("jane_austen", "mark_twain", "leo_tolstoy", "george_orwell", "virginia_woolf")):
+            bp = f"town_{i}"
+            aw = f"prize_{i}"
+            wk = f"novel_{i}"
+            store.upsert(name, description=f"{name.replace('_', ' ').title()} was an author and writer.", family="wikipedia")
+            store.upsert(bp, description=f"{bp} is a birthplace town.", family="wikipedia")
+            store.upsert(aw, description=f"{aw} is a literary award.", family="wikipedia")
+            store.upsert(wk, description=f"{wk} is a famous book.", family="wikipedia")
+            store.add_typed_synapses(
+                [
+                    (name, "is_a", "writer", 0.99, 1),
+                    (name, "birth_place", bp, 0.99, 1),
+                    (name, "awards", aw, 0.99, 1),
+                    (name, "notable_works", wk, 0.99, 1),
+                ]
+            )
+        # Seed a novel country with zero typed slots yet
+        store.upsert("zorblaxia", description="Zorblaxia is a country in Northern Europe.", family="custom", is_novel=True)
+
+    idx = mine_entity_schemas(store, num_schemas=2, min_cluster_size=3)
+    assert len(idx.schemas) == 2
+    idx.save_to_store(store)
+    return brain, brain_dir
+
+
+def test_entity_schema_mining_zero_shot_and_chat_mismatch(tmp_path: Path) -> None:
+    """Unsupervised REM Entity Schemas predict missing slots zero-shot and detect category mismatches."""
+    from monty_lang.learning.entity_schemas import EntitySchemaIndex
+
+    brain, _ = _seed_two_archetype_brain(tmp_path, backend="mock")
+    try:
+        idx = EntitySchemaIndex.from_store(brain.store)
+        assert len(idx.schemas) == 2
+
+        # Zero-shot novel entity prediction (0 LLM)
+        sc, missing = idx.missing_expected_slots(brain.store, "zorblaxia", top_k=4)
+        assert sc is not None
+        missing_rels = [r for r, _ in missing]
+        assert "capital" in missing_rels
+
+        # Category mismatch sanity check
+        ok_chk = idx.check_slot_compatibility(brain.store, "spain", "capital")
+        assert ok_chk["status"] == "COMPATIBLE"
+        bad_chk = idx.check_slot_compatibility(brain.store, "spain", "awards")
+        assert bad_chk["status"] == "SCHEMA_MISMATCH"
+
+        # Chat integration: teach reports Level-2 schema & missing slots
+        chat = UnifiedMontyChat(brain, solve_fn=lambda **_: {}, sleep_fn=dict, use_default_grammar=False)
+        t_res = chat.handle_message("Remember that Valoria is a country in Europe.", raw_mode=True)
+        assert t_res.organ == "one_shot_teach"
+        assert "entity_schema" in t_res.brain_trace
+        assert "capital" in t_res.brain_trace["entity_schema"]["missing_expected_slots"]
+    finally:
+        brain.close()
+
+
+def test_curiosity_explorer_entity_schema_slots_and_decoupled_teacher(tmp_path: Path) -> None:
+    """Tab 7 Curious Explorer works with a decoupled teacher while Chat stays strictly 0-LLM."""
+    from monty_lang.web.server import PlaygroundSession
+
+    brain, brain_dir = _seed_two_archetype_brain(tmp_path, backend="local")
+    brain.close()
+
+    session = PlaygroundSession(
+        LLMBridgeConfig(backend="local", embedding_dim=64),
+        teacher_cfg=LLMBridgeConfig(backend="mock", embedding_dim=64),
+        initial_brain=brain_dir,
+        runs_root=tmp_path,
+        auto_load_understanding=False,
+    )
+    try:
+        st = session.get_state()
+        assert st["voice_available"] is False  # Chat stays strictly 0-LLM
+        assert st["teacher_available"] is True
+        assert st["teacher_model"].startswith("mock:")
+        assert st["entity_schemas_count"] == 2
+        assert st["llm_chat_calls"] == 0
+
+        res = session.run_curiosity_explore(topic="zorblaxia", max_turns=3)
+        rep = res["report"]
+        assert rep["entity_schema_matched"]
+        assert len(rep["entity_schema_slots_filled"]) >= 1
+        assert rep["stop_reason"] in ("entity_schema_slots_filled", "budget_reached")
+        assert session.llm_chat_calls == 0
+
+        # Filled slot should now be stored as a typed synapse in CorticalStore (when Wernicke is present)
+        if rep["wernicke_clauses_parsed"] > 0:
+            filled_slot = rep["entity_schema_slots_filled"][0]
+            hits = session.brain.store.step_typed("zorblaxia", filled_slot, top_k=3)
+            assert hits, f"Expected typed synapse for zorblaxia.{filled_slot}"
+    finally:
+        session.close()

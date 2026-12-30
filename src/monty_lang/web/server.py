@@ -48,6 +48,7 @@ from monty_lang.learning.cortical_reader import (
     CorticalGrammarModel,
     CorticalReadingSession,
 )
+from monty_lang.learning.entity_schemas import EntitySchemaIndex
 from monty_lang.learning.knowledge_graph_lm import verbalize_proof_with_broca
 from monty_lang.learning.sleep import SleepConsolidator
 from monty_lang.llm_bridge.client import LLMBridge, LocalGenerationUnavailableError
@@ -201,6 +202,7 @@ class PlaygroundSession:
         self,
         bridge_cfg: LLMBridgeConfig,
         *,
+        teacher_cfg: LLMBridgeConfig | None = None,
         initial_brain: str | Path | None = None,
         runs_root: str | Path = Path("runs"),
         auto_load_understanding: bool = True,
@@ -208,8 +210,14 @@ class PlaygroundSession:
     ) -> None:
         self._lock = threading.Lock()
         self.base_cfg = bridge_cfg
+        self.teacher_cfg = teacher_cfg
         self.runs_root = Path(runs_root)
         self.bridge = LLMBridge(bridge_cfg)
+        self.teacher_bridge: LLMBridge | None = (
+            LLMBridge(teacher_cfg)
+            if teacher_cfg is not None and not teacher_cfg.is_local
+            else None
+        )
         self.raw_mode: bool = True  # Honest default: 0 LLM chat calls!
         self.llm_chat_calls: int = 0
 
@@ -251,17 +259,40 @@ class PlaygroundSession:
         """False on embedding-only local backends, where Broca has no LLM to speak through."""
         return not self.bridge.config.is_local
 
+    @property
+    def teacher_available(self) -> bool:
+        """True when a Teacher LLM is configured for Tab 7 Curious Explorer (Chat stays 0-LLM)."""
+        return (
+            self.teacher_bridge is not None and not self.teacher_bridge.config.is_local
+        ) or (not self.bridge.config.is_local)
+
+    @property
+    def teacher_model(self) -> str:
+        """Active Teacher LLM descriptor (e.g. ``vertex:gemini-3.1-flash-lite``) or empty."""
+        active = (
+            self.teacher_bridge
+            if (self.teacher_bridge is not None and not self.teacher_bridge.config.is_local)
+            else (self.bridge if not self.bridge.config.is_local else None)
+        )
+        if active is None:
+            return ""
+        return f"{active.config.backend}:{active.config.chat_model}"
+
     def set_raw_mode(self, raw_mode: bool) -> dict[str, Any]:
         self.raw_mode = raw_mode or not self.voice_available
         return self.get_state()
 
-    def _require_teacher_llm(self) -> None:
-        if self.bridge.config.is_local:
-            raise LocalGenerationUnavailableError(
-                "Curiosity learning needs a teacher LLM, and the "
-                f"'{self.bridge.config.backend}' backend is 100% offline. "
-                "Teach Monty directly instead ('Remember that <concept> is ...')."
-            )
+    def _require_teacher_llm(self) -> LLMBridge:
+        if self.teacher_bridge is not None and not self.teacher_bridge.config.is_local:
+            return self.teacher_bridge
+        if not self.bridge.config.is_local:
+            return self.bridge
+        raise LocalGenerationUnavailableError(
+            "Curiosity learning needs a teacher LLM, and the "
+            f"'{self.bridge.config.backend}' backend is 100% offline with no teacher configured. "
+            "Launch with `--teacher-backend vertex --teacher-model gemini-3.1-flash-lite`, "
+            "or teach Monty directly ('Remember that <concept> is ...')."
+        )
 
     def _ensure_motor_agent(self) -> MotorMathAgent:
         if self.motor_agent is not None:
@@ -380,6 +411,8 @@ class PlaygroundSession:
         )
         domains = store.families()
         schemas = [s.to_summary_dict() for s in self.brain.schemas.values()]
+        ent_idx = EntitySchemaIndex.from_store(store)
+        ent_schemas = ent_idx.schemas if ent_idx is not None else []
         return {
             "brain_path": self.brain_path,
             "available_brains": _discover_brain_files(self.runs_root),
@@ -395,6 +428,8 @@ class PlaygroundSession:
             "sibling_planes": total_planes,
             "raw_mode": self.raw_mode,
             "voice_available": self.voice_available,
+            "teacher_available": self.teacher_available,
+            "teacher_model": self.teacher_model,
             "local_encoder": self._local_encoder_status(),
             "llm_chat_calls": self.llm_chat_calls,
             "clue_history": self.clue_history,
@@ -410,6 +445,16 @@ class PlaygroundSession:
             },
             "schemas_count": len(schemas),
             "schemas": schemas,
+            "entity_schemas_count": len(ent_schemas),
+            "entity_schemas": [
+                {
+                    "schema_id": s.schema_id,
+                    "name": s.name,
+                    "member_count": s.member_count,
+                    "expected_relations": [r for r, _ in s.expected_relations[:6]],
+                }
+                for s in ent_schemas[:16]
+            ],
         }
 
     def _local_encoder_status(self) -> dict[str, Any] | None:
@@ -1180,10 +1225,18 @@ class PlaygroundSession:
         topic: str,
         max_turns: int = 8,
     ) -> dict[str, Any]:
-        self._require_teacher_llm()
+        teacher = self._require_teacher_llm()
         brain = self._ensure_demo()
-        explorer = CuriosityExplorer(self.bridge, brain=brain, seed=42)
+        explorer = CuriosityExplorer(
+            self.bridge,
+            tutor_bridge=teacher,
+            brain=brain,
+            grammar=self.cortical_grammar,
+            seed=42,
+        )
         rep = explorer.explore(topic, max_turns=max_turns)
+        if self.unified_chat is not None:
+            self.unified_chat.entity_schemas = EntitySchemaIndex.from_store(brain.store)
         return {
             "report": rep.to_dict(),
             "state": self.get_state(),
@@ -1237,11 +1290,12 @@ class PlaygroundSession:
         focus_topic: str = "",
         tutor_models: list[str] | None = None,
     ) -> dict[str, Any]:
-        self._require_teacher_llm()
+        teacher = self._require_teacher_llm()
         brain = self._ensure_demo()
         if self.forager is None or not self.forager.status.running:
             self.forager = ContinuousCuriosityForager(
                 bridge=self.bridge,
+                tutor_bridge=teacher,
                 brain=brain,
                 lock=self._lock,
             )
@@ -1253,7 +1307,7 @@ class PlaygroundSession:
             cooldown_seconds=max(0.0, min(float(cooldown_seconds), 60.0)),
             forage_mode=mode_clean,  # type: ignore[arg-type]
             focus_topic=focus_topic.strip(),
-            tutor_models=tutor_models or [self.bridge.config.chat_model],
+            tutor_models=tutor_models or [teacher.config.chat_model],
             # A saved brain is durable already; only a scratch brain needs copies.
             autosave_path=(
                 str(self.runs_root / "brains" / "forager_autosave") if self.brain_path is None else None

@@ -730,9 +730,16 @@ class CorticalBrain(SynapticReasoning, ColumnStack):
         write_schemas(self.store, schemas)
 
     def run_rem_schema_mining(self) -> list[dict[str, Any]]:
-        """REM: lift motifs that recur among the most reinforced synapses into Level-2 columns."""
+        """REM: lift motifs that recur among the most reinforced causal synapses into Level-2 columns."""
         assert self.bridge is not None
-        edges = [to_edge(e) for e in self.store.strongest_edges(_REM_EDGES)]
+        non_causal = {"wikilink", "category", "see_also", "redirect", "is_a", "related"}
+        edges = [
+            to_edge(e)
+            for e in self.store.strongest_edges(_REM_EDGES)
+            if (e.relation or "").strip().lower() not in non_causal
+        ]
+        if not edges:
+            return [s.to_summary_dict() for s in self.schemas.values()]
         nodes = list(dict.fromkeys(n for e in edges for n in (e.source, e.target)))
         records = {n: r for n in nodes if (r := self.store.get(n)) is not None}
         sample = _GraphSample(

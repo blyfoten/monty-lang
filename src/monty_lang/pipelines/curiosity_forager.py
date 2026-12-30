@@ -308,9 +308,11 @@ class ContinuousCuriosityForager:
         *,
         bridge: LLMBridge,
         brain: CorticalBrain,
+        tutor_bridge: LLMBridge | None = None,
         lock: threading.Lock | None = None,
     ) -> None:
         self.bridge = bridge
+        self.tutor_bridge = tutor_bridge
         self.brain = brain
         self._lock = lock
 
@@ -331,18 +333,19 @@ class ContinuousCuriosityForager:
         )
 
     def _build_tutor_for_model(self, model_name: str) -> LLMBridge:
-        if self.bridge.config.is_offline or model_name == self.bridge.config.chat_model:
-            return self.bridge
+        base = self.tutor_bridge or self.bridge
+        if base.config.is_offline or model_name == base.config.chat_model:
+            return base
         return LLMBridge(
             LLMBridgeConfig(
-                backend=self.bridge.config.backend,
-                project=self.bridge.config.project,
-                location=self.bridge.config.location,
+                backend=base.config.backend,
+                project=base.config.project,
+                location=base.config.location,
                 chat_model=model_name,
-                embedding_model=self.bridge.config.embedding_model,
-                embedding_dim=self.bridge.config.embedding_dim,
-                base_url=self.bridge.config.base_url,
-                seed=self.bridge.config.seed,
+                embedding_model=base.config.embedding_model,
+                embedding_dim=base.config.embedding_dim,
+                base_url=base.config.base_url,
+                seed=base.config.seed,
             )
         )
 
